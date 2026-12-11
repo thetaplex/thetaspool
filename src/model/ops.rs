@@ -14,6 +14,7 @@ use std::io;
 #[derive(Clone, Copy)]
 pub(super) enum Act {
     /// `silu(gate) * up`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SwiGlu,
     /// gpt-oss: gate clamped above, up clamped both ways (`swiglu_oai`).
     SwiGluOai { alpha: f32, limit: f32 },

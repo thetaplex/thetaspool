@@ -79,9 +79,9 @@ Measured numbers are in [the benchmark report](../reference/benchmarks/2026-12-0
 
 ## GPU or CPU
 
-On Apple silicon ThetaSpool runs Qwen4 on the GPU (Metal) and says
-`backend: metal` at start. Other models and other machines use the CPU. Force
-the CPU with `--cpu`. On the CPU, `--threads N` sets the compute threads; the
+On Apple silicon ThetaSpool runs on the GPU (Metal) and says
+`backend: metal` at start. Other machines use the CPU by default (or CUDA when
+built with `--features cuda`, below). Force the CPU with `--cpu`. On the CPU, `--threads N` sets the compute threads; the
 default is the performance cores on Apple silicon and all CPUs elsewhere.
 
 ```bash

@@ -523,6 +523,7 @@ impl Model {
 
     /// Each expert's SwiGLU on its tokens: `users[i]` lists the rows of `xs`
     /// routed to `experts[i]`. Output per expert, per user.
+    #[cfg(target_os = "macos")]
     fn run_experts(
         &self,
         experts: &[Arc<crate::experts::Expert>],

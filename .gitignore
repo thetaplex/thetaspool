@@ -1,3 +1,4 @@
 /target
 .serena/
 /models
+.DS_Store

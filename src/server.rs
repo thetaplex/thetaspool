@@ -541,21 +541,7 @@ impl Engine {
         mut sse: Option<&mut dyn FnMut(&Value) -> bool>,
     ) -> io::Result<Value> {
         let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
-        // OpenAI clients send tool-call arguments as a JSON string; the template wants a map.
-        for m in messages.as_array_mut().into_iter().flatten() {
-            for c in m
-                .get_mut("tool_calls")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(a) = c.pointer_mut("/function/arguments")
-                    && let Some(parsed) = a.as_str().and_then(|s| serde_json::from_str(s).ok())
-                {
-                    *a = parsed;
-                }
-            }
-        }
+        normalize_messages(&mut messages);
         let tools = req.get("tools").cloned().unwrap_or(json!([]));
         let mut opts = req
             .get("chat_template_kwargs")
@@ -681,6 +667,66 @@ impl Engine {
                   "usage": usage}),
         )
     }
+}
+
+/// Extract plain text from a message's `content` (string or OpenAI content-part array).
+fn message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Normalize OpenAI-format `messages` for strict GGUF chat templates:
+/// - Parse JSON-stringified tool-call arguments into objects.
+/// - Merge any multiple or non-leading `system` messages into a single leading
+///   `system` message (templates like Qwen reject `system` past index 0).
+fn normalize_messages(messages: &mut Value) {
+    let Some(arr) = messages.as_array_mut() else {
+        return;
+    };
+    for m in arr.iter_mut() {
+        for c in m
+            .get_mut("tool_calls")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(a) = c.pointer_mut("/function/arguments")
+                && let Some(parsed) = a.as_str().and_then(|s| serde_json::from_str(s).ok())
+            {
+                *a = parsed;
+            }
+        }
+    }
+    let has_late_system = arr
+        .iter()
+        .skip(1)
+        .any(|m| m.get("role").and_then(Value::as_str) == Some("system"));
+    if !has_late_system {
+        return;
+    }
+    let mut sys_parts = Vec::new();
+    let mut rest = Vec::with_capacity(arr.len());
+    for m in arr.drain(..) {
+        if m.get("role").and_then(Value::as_str) == Some("system") {
+            let text = message_text(m.get("content"));
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                sys_parts.push(trimmed.to_string());
+            }
+        } else {
+            rest.push(m);
+        }
+    }
+    if !sys_parts.is_empty() {
+        arr.push(json!({"role": "system", "content": sys_parts.join("\n\n")}));
+    }
+    arr.extend(rest);
 }
 
 /// Send `field` with what `now` adds to `sent`, if `now` extends it. Returns
@@ -1036,5 +1082,66 @@ mod tests {
         let mut big = b"GET / HTTP/1.1\r\nX: ".to_vec();
         big.resize(200_000, b'a');
         assert!(req(&big).is_err());
+    }
+
+    #[test]
+    fn normalizes_multiple_and_late_system_messages() {
+        // Multiple leading system messages (including array content) merge into one.
+        let mut msgs = json!([
+            {"role": "system", "content": [{"type": "text", "text": "Base rules."}]},
+            {"role": "system", "content": "Extra context."},
+            {"role": "user", "content": "Hi"}
+        ]);
+        normalize_messages(&mut msgs);
+        assert_eq!(
+            msgs,
+            json!([
+                {"role": "system", "content": "Base rules.\n\nExtra context."},
+                {"role": "user", "content": "Hi"}
+            ])
+        );
+
+        // Mid-conversation system messages hoist to the front and merge.
+        let mut msgs = json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Next"}
+        ]);
+        normalize_messages(&mut msgs);
+        assert_eq!(
+            msgs,
+            json!([
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "user", "content": "Next"}
+            ])
+        );
+
+        // A strict Qwen-like template succeeds after normalization.
+        let tpl = ChatTemplate::new(
+            "{%- for m in messages %}\
+             {%- if m.role == 'system' %}\
+                 {%- if not loop.first %}{{ raise_exception('System message must be at the beginning.') }}{% endif %}\
+                 [SYS:{{ m.content }}]\
+             {%- else %}[{{ m.role }}:{{ m.content }}]{% endif %}\
+             {%- endfor %}",
+        )
+        .unwrap();
+        let rendered = tpl.render(&msgs, &Value::Null, &Value::Null).unwrap();
+        assert_eq!(
+            rendered,
+            "[SYS:Be brief.][user:Hi][assistant:Hello][user:Next]"
+        );
+
+        // Single leading system message is untouched.
+        let mut single = json!([
+            {"role": "system", "content": "Only one."},
+            {"role": "user", "content": "Hi"}
+        ]);
+        let before = single.clone();
+        normalize_messages(&mut single);
+        assert_eq!(single, before);
     }
 }

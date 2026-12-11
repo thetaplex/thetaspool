@@ -525,6 +525,9 @@ fn gpu_matches_cpu() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+// Truncating a memory-mapped file to inject an I/O error is disallowed on
+// Windows (ERROR_USER_MAPPED_FILE).
+#[cfg(unix)]
 #[test]
 fn failed_expert_load_is_retried() {
     let dir = tmpdir("retry");

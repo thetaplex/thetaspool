@@ -1,7 +1,7 @@
 # ThetaSpool
 
-[![CI](https://github.com/haraprasadj/thetaspool/actions/workflows/ci.yml/badge.svg)](https://github.com/haraprasadj/thetaspool/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![CI](https://github.com/thetaplex/thetaspool/actions/workflows/ci.yml/badge.svg)](https://github.com/thetaplex/thetaspool/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
 
 ThetaSpool runs large sparse Mixture-of-Experts language models on machines
 with little RAM. It keeps the dense trunk of the model in memory and streams
@@ -39,7 +39,7 @@ Prerequisites: [Rust](https://rustup.rs) 1.98 or newer, and
 [just](https://github.com/casey/just#installation) for the recipes below.
 
 ```bash
-git clone https://github.com/haraprasadj/thetaspool
+git clone https://github.com/thetaplex/thetaspool
 cd thetaspool
 just setup
 ```
@@ -80,8 +80,9 @@ just setup
    curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
    ```
 
-On Apple silicon ThetaSpool uses the GPU (Metal) for Qwen4 and the CPU
-elsewhere; `--cpu` forces the CPU. ThetaSpool sizes its expert memory from
+On Apple silicon ThetaSpool uses the GPU (Metal) automatically; on Linux and
+Windows with an NVIDIA GPU, build with `cargo build --release --features cuda`
+to use CUDA. Other machines use the CPU, and `--cpu` forces the CPU. ThetaSpool sizes its expert memory from
 the memory free at start: when every expert fits, it reads them all into RAM and
 pins them there, so nothing streams. For memory settings on 8 and 16 GB machines, faster
 replies with Qwen4's MTP file, and connecting agents, see
@@ -111,6 +112,8 @@ See [docs/reference/cli.md](docs/reference/cli.md) for every option.
 - [Benchmark ThetaSpool](docs/how-to/benchmark.md)
 - [CLI reference](docs/reference/cli.md)
 - [Architecture decisions](docs/adr/)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## Acknowledgements
 
@@ -118,4 +121,4 @@ The Qwen4 implementation follows the mlx-lm reference port.
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Metal: Qwen3.8-Flash-Next runs on the GPU: split tensors and Q5_K weights have GPU kernels.
+- CUDA: split tensors on the Qwen4 layer path; the older per-op path hands split files to the CPU.
+- Qwen3.8-Flash-Next (177B, about 6B active, `qwen4exp`) runs on the CPU; the loader accepts split tensors (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`, `hc_*_down` + `hc_*_inject`) besides the fused ones, and takes the layer kinds from `full_attention_interval` when `attention.recurrent_layers` is missing (ADR 16).
+- `scripts/aws-bench/qwen.sh` takes `MODEL=m/<dir>`.
+- CUDA: Qwen4's layers run on the GPU with one wait per layer (ADR 15); on a T4, decode 18 tokens/s fresh and 30.5 warm.
+- One way to name the model for every command: a Hugging Face repo in the local cache (`owner/repo[:QUANT]`), a `.gguf` file (a split part brings its siblings) or a folder. `--mtp auto` finds the MTP file next to the model.
+- How-to guide: run a model, memory settings for 8 and 16 GB, GPU or CPU, MTP, serving agents.
+- `serve` names the model after the GGUF's `general.name` by default.
+- GGUF loader with ggml quant formats Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, F16, BF16, F32. Companion `mtp-*`/`mmproj-*` files in a model folder are skipped.
+- Uncached direct reads on macOS (`F_NOCACHE`), Linux (`O_DIRECT`) and Windows (`FILE_FLAG_NO_BUFFERING`).
+- Expert LRU cache with a byte budget and background loads.
+- Qwen4-35B-A3B (`qwen4exp`) forward pass: Gated DeltaNet, QSA sparse attention, MoE, hyper-connections, n-gram embeddings.
+- Tokenizer built from the GGUF vocabulary.
+- `thetaspool run`, `bench-io`, `inspect` and `tokenize` commands.
+- Batched prompt processing (`--batch`, default 512): each weight and expert is read once per batch.
+- `--threads` option and `perplexity` command.
+- `thetaspool serve`: OpenAI-compatible chat server with tool calls, streaming and prompt-state reuse.
+- `scripts/agent_bench.py`: time per agent turn.
+- gpt-oss (`gpt-oss` architecture): sliding-window attention with sinks, YaRN RoPE, biased MoE; the architecture is chosen from the GGUF.
+- Quant types MXFP4, Q4_0, Q4_1, Q5_0, Q5_1; integer dot paths for MXFP4, Q4_0, Q5_0 and Q6_K.
+- o200k tokenizer (`gpt-4o` pre type), harmony reply format (reasoning, content, tool calls) in `serve`, `strftime_now` in chat templates.
+- `run` renders the prompt with the GGUF's chat template (Qwen4 keeps its bare prompt).
+- Speculative decoding with the model's MTP block (`--mtp`, `--draft`): drafts several tokens, verifies them in one batch, keeps the output identical.
+- `scripts/agent_bench.py --task code`: a longer agent session over `src/` (17k-token context).
+- SIMD 8-bit dot products: NEON dot product on ARM64, AVX2 on x86-64, chosen at run time.
+- Metal backend on Apple silicon, chosen at start-up when a unified-memory GPU is found; `--cpu` forces the CPU path. See ADR 4.
+- Every architecture on the GPU through shared ops, with a CPU fallback per op; gpt-oss runs on Metal. GPU kernels for MXFP4, Q4_0, Q5_0 and Q6_K. Top-k routing on the GPU when every expert is in RAM. See ADR 6.
+- CUDA backend for NVIDIA GPUs (feature `cuda`): driver and NVRTC loaded at run time, kernels for 14 weight types, experts cached in VRAM and streamed from RAM or SSD, CPU fallback when no GPU is found. See ADR 7.
+- NEON unpacking of MXFP4, IQ4_NL and Q4_0 weights: gpt-oss decodes about 2.5 times faster on the CPU.
+- ARM int8 matrix multiply (`smmla`, chosen at run time where the CPU has it) for prompt batches on the CPU; it rounds as the dot product kernel does, so a token gives the same result in a batch and alone.
+- `--repeat N` for `thetaspool run`: runs the prompt and generation `N` times in one process with a fresh state each time, printing per-repetition stats and the generated text once.
+
+### Changed
+
+- GPU attention for Qwen4 batches runs 8 tokens per threadgroup over the union of their keys; PLE reads each n-gram row once and mixes tokens in parallel; past the QSA budget the CPU picks keys while the GPU computes Q, K and V. 4.6k-token prompts are about 20% faster on an M3 Pro.
+- Faster GPU decode when every expert is in RAM: about a third fewer serial GPU steps per token. Expert gate, up and activation run as one kernel; the shared expert runs beside the routed experts; the stream update and the next RMSNorm are one kernel; the hyper-connection gate input comes out of its matrix product; indexer keys are read after the token instead of with a wait.
+- The expert cache size defaults to the memory free at start less 5 GB, at least 3 GB, instead of 3 GB. When every expert fits, all are read at start and pinned in RAM (ADR 5).
+- The default expert cache is the memory free at start less the model's trunk and 1 GB, at least 1 GB (ADR 8). On 8 GB machines that is about 3.8 GB for Qwen4 and 5.2 GB for gpt-oss, instead of 3 GB.
+- Faster prompt processing on the GPU (Metal) when every expert is in RAM, with output unchanged (ADR 9). All of a layer's routed experts run as one tiled product per projection; with every expert in RAM, a batch is routed and grouped by expert on the GPU, so layers no longer wait for the CPU; the DeltaNet recurrence keeps its state in registers; attention over 8 or more queries uses matrix products (flash attention); GPU buffers are reused as soon as the work that used them completes.
+- Faster long prompts on the GPU (ADR 10), output unchanged: QSA attention past 2,048 tokens uses matrix products shared by each key group's 8 heads; QSA key selection runs in parallel and vectorised; prompt batches default to 2048 tokens on the GPU (512 on the CPU); routed-expert tiles hold 32 users at every batch size; n-gram rows are read while the GPU runs earlier layers. Qwen4 on an M3 Pro: 197 → 344 tokens/s at 4.6k tokens, 323 → 376 at 673.
+- Faster CPU matrix products: integer dots run 4 rows at a time and reduce each row once instead of once per block; half-precision scales convert in one instruction on ARM64; BF16 rows run 4 at a time.
+- CPU MoE computes each expert as soon as its own load finishes instead of waiting for every expert in the layer first, with bit-identical output.
+- When every expert fits the budget, they are read in the background and locked as they arrive, so generation starts at once instead of after all are read (ADR 12).
+- Single-token Q4K products on ARM64 keep weights in registers; small matrices split into smaller row chunks; the hyper-connection mix and DeltaNet convolution run in parallel. Results unchanged.
+- Each model file is mapped once for the whole run and experts are windows into it, so expert misses no longer map and unmap memory.
+- Single-token MXFP4 and Q8_0 products on ARM64 keep weights and scales in registers: 11–17 % faster per core, results unchanged.
+- On Linux and macOS, experts are mapped from the page cache, so a restart finds them in memory instead of reading the SSD again; `--direct-io` keeps uncached reads (ADR 13).
+- The default expert cache leaves 0.5 GB of free memory instead of 1 GB (ADR 12).
+
+### Fixed
+
+- CUDA: experts dropped from VRAM are no longer copied back to RAM; restarts keep the model in the page cache (Qwen3.8-Flash-Next on a T4: restart reply 1.6 → 3.0 tok/s).
+- Linux: weight mappings no longer use `MADV_RANDOM`, which made the kernel evict the trunk under a streaming expert cache; the trunk is prefetched instead.
+- `run` renders Qwen4 prompts with the GGUF's chat template; it used a hand-built prompt without the template's system turn.
+- Direct reads stop at the end of the file instead of asking for an unaligned read that `O_DIRECT` and `FILE_FLAG_NO_BUFFERING` refuse; a read past the end is an error instead of an underflow.
+- Windows reads are overlapped, so the I/O threads read side by side; a synchronous handle serialized them.
+- `serve` streaming: with thinking off the reply is streamed once, as `content` (it was sent as `reasoning_content` and then again as `content`); a character split across tokens no longer panics the stream and locks up the server.
+- `serve` reads chunked request bodies and limits request headers to 64 KiB.
+- `run` and `serve` skip the forward pass after the last token.
+- Metal: constant tensors no longer leak the buffer pool; state memory a batch may still use is freed only once its work is done.
+- `--cpu`, `--raw` and `--think` no longer take the next word as their value.
+- Default expert budget: Windows reads free and total RAM; Linux honours the limits of the process's own cgroup and the ones above it.
+- `bench-io` works for gpt-oss; split-file names with multi-byte characters, `general.alignment` 0 and a missing `recurrent_layers` are errors, not panics.
+- A failed expert load is retried instead of cached.
+- The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.

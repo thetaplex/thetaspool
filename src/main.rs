@@ -1,0 +1,697 @@
+//! `thetaspool` command line: run a GGUF model, inspect a file, benchmark streaming.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use thetaspool::experts::{ExpertCache, ExpertStore};
+use thetaspool::gguf::Gguf;
+use thetaspool::model::{Model, argmax};
+use thetaspool::tokenizer::Tokenizer;
+
+const USAGE: &str = "usage:
+  thetaspool run <model.gguf|dir> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--raw] [--think] [--mtp FILE] [--draft N] [--repeat N]
+  thetaspool serve <model.gguf|dir> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
+  thetaspool bench-io <model.gguf|dir> [--budget-gb GB] [--tokens N] [--io-threads N] [--direct-io]
+  thetaspool inspect <model.gguf|dir>
+  thetaspool tokenize <model.gguf|dir> TEXT
+  thetaspool next <model.gguf|dir> TEXT      (top-10 next-token probabilities, raw text)
+  thetaspool perplexity <model.gguf|dir> -f FILE [--ctx N] [--chunks N]
+  thetaspool probe <model.gguf|dir> TEXT     (per-layer sums)";
+
+struct Args {
+    pos: Vec<String>,
+    flags: BTreeMap<String, String>,
+}
+
+/// Flags that never take a value, so the word after them stays positional.
+const SWITCHES: [&str; 4] = ["cpu", "raw", "think", "direct-io"];
+
+impl Args {
+    fn parse() -> Self {
+        Self::from(std::env::args().skip(1))
+    }
+
+    fn from(args: impl Iterator<Item = String>) -> Self {
+        let mut pos = Vec::new();
+        let mut flags = BTreeMap::new();
+        let mut it = args.peekable();
+        while let Some(a) = it.next() {
+            if let Some(k) = a
+                .strip_prefix("--")
+                .or_else(|| a.strip_prefix('-').filter(|k| k.len() == 1))
+            {
+                let v = match it.peek() {
+                    _ if SWITCHES.contains(&k) => String::new(),
+                    Some(v) if !v.starts_with('-') || v.parse::<f64>().is_ok() => {
+                        it.next().unwrap()
+                    }
+                    _ => String::new(),
+                };
+                flags.insert(k.to_string(), v);
+            } else {
+                pos.push(a);
+            }
+        }
+        Self { pos, flags }
+    }
+    fn get<T: std::str::FromStr>(&self, k: &str, default: T) -> T {
+        self.flags
+            .get(k)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+    fn has(&self, k: &str) -> bool {
+        self.flags.contains_key(k)
+    }
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1)
+}
+
+fn main() {
+    let a = Args::parse();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(a.get("threads", default_threads()))
+        .build_global()
+        .unwrap_or_else(|e| die(e));
+    let path = a.pos.get(1).map(PathBuf::from);
+    match (a.pos.first().map(String::as_str), path) {
+        (Some("run"), Some(p)) => run(&p, &a),
+        (Some("bench-io"), Some(p)) => bench_io(&p, &a),
+        (Some("inspect"), Some(p)) => inspect(&p),
+        (Some("next"), Some(p)) => next(&p, &a),
+        (Some("probe"), Some(p)) => probe(&p, &a),
+        (Some("perplexity"), Some(p)) => perplexity(&p, &a),
+        (Some("serve"), Some(p)) => {
+            let model = open_model(&p, &a).unwrap_or_else(|e| die(e));
+            // Default name: the GGUF's general.name, lower-cased with dashes.
+            let default_name = model
+                .g
+                .meta
+                .get("general.name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("model")
+                .to_lowercase()
+                .replace(' ', "-");
+            let name = a.get("alias", default_name);
+            let bt = batch(&a, &model);
+            let engine = thetaspool::server::Engine::new(model, a.get("states", 3), bt, name)
+                .unwrap_or_else(|e| die(e));
+            let mut engine = engine;
+            engine.draft = if engine.model.mtp {
+                a.get("draft", 3)
+            } else {
+                0
+            };
+            let addr = format!(
+                "{}:{}",
+                a.get("host", "127.0.0.1".to_string()),
+                a.get("port", 8080)
+            );
+            thetaspool::server::serve(engine, &addr).unwrap_or_else(|e| die(e));
+        }
+        (Some("tokenize"), Some(p)) => {
+            let g = Gguf::open_header(&p).unwrap_or_else(|e| die(e));
+            let t = Tokenizer::from_gguf(&g).unwrap_or_else(|e| die(e));
+            let ids = t.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
+            println!("{ids:?}\n{:?}", t.decode(&ids));
+        }
+        _ => die(USAGE),
+    }
+}
+
+/// Compute threads: the performance cores on Apple silicon (efficiency cores
+/// slow down every parallel step), otherwise all logical CPUs.
+fn default_threads() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let (mut n, mut len) = (0i32, size_of::<i32>());
+        let name = c"hw.perflevel0.physicalcpu";
+        let ok = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut n).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 && n > 0 {
+            return n as usize;
+        }
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// Prompt tokens per batch: `--batch`, else 2048 on the GPU (fuller expert
+/// tiles) and 512 on the CPU (less memory).
+fn batch(a: &Args, m: &Model) -> usize {
+    let d = if m.backend() == "metal" { 2048 } else { 512 };
+    a.get("batch", d).max(1)
+}
+
+/// Run the prompt in batches of `--batch` tokens; returns the last logits.
+fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Args) -> Vec<f32> {
+    let batch = batch(a, model);
+    let mut logits = Vec::new();
+    for chunk in ids.chunks(batch) {
+        logits = model
+            .forward_batch(st, chunk, None)
+            .unwrap_or_else(|e| die(e));
+    }
+    logits
+}
+
+/// The expert cache budget in bytes: `--budget-gb`, or the default for a
+/// model whose trunk (see `trunk_bytes`) takes `trunk` bytes.
+fn gb(a: &Args, trunk: u64) -> usize {
+    (a.get("budget-gb", default_budget_gb(trunk)) * 1e9) as usize
+}
+
+/// Expert memory without `--budget-gb`: the memory free now less the model's
+/// trunk and 0.5 GB for the sequence state, buffers and what other programs
+/// grow into; at least 1 GB. Where free memory is unknown, half the RAM less
+/// 4 GB, within 3–24 GB. A Linux cgroup limit bounds both.
+fn default_budget_gb(trunk: u64) -> f64 {
+    if let Some(avail) = available_bytes() {
+        return ((avail as f64 - trunk as f64) / 1e9 - 0.5).max(1.0);
+    }
+    let Some(ram) = ram_bytes() else { return 3.0 };
+    (ram as f64 / 1e9 / 2.0 - 4.0).clamp(3.0, 24.0)
+}
+
+/// Bytes of the weights read for every token besides the experts: all
+/// tensors but the experts and the embedding tables, of which a token reads
+/// one row (the input embedding counts when it doubles as the output matrix).
+fn trunk_bytes(g: &Gguf) -> u64 {
+    let tied = !g.tensors.contains_key("output.weight");
+    g.tensors
+        .iter()
+        .filter(|(n, _)| {
+            !n.contains("_exps.")
+                && !n.ends_with("per_layer_token_embd.weight")
+                && (tied || n.as_str() != "token_embd.weight")
+        })
+        .map(|(_, t)| t.nbytes)
+        .sum()
+}
+
+/// Memory the OS can give without swapping: free, file cache and purgeable
+/// pages on macOS; `MemAvailable` on Linux, within a cgroup's limit.
+fn available_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut v: libc::vm_statistics64 = std::mem::zeroed();
+        let mut n = libc::HOST_VM_INFO64_COUNT;
+        #[allow(deprecated)]
+        let host = libc::mach_host_self();
+        let ok = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut v as *mut libc::vm_statistics64).cast(),
+            &mut n,
+        ) == 0;
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as u64;
+        ok.then(|| {
+            (v.free_count as u64 + v.external_page_count as u64 + v.purgeable_count as u64) * page
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        let avail = read("/proc/meminfo")?
+            .lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse::<u64>()
+            .ok()?
+            * 1024;
+        Some(
+            cgroups()
+                .filter_map(|d| {
+                    Some(cg_u64(&d, "memory.max")?.saturating_sub(cg_u64(&d, "memory.current")?))
+                })
+                .fold(avail, u64::min),
+        )
+    }
+    #[cfg(windows)]
+    {
+        memory_status().map(|m| m.ullAvailPhys)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    None
+}
+
+/// This process's cgroup (v2) directory and each one above it: a limit on
+/// any of them applies. On a host, the process sits deep in the tree
+/// (`/sys/fs/cgroup/user.slice/...`), not at its root.
+#[cfg(target_os = "linux")]
+fn cgroups() -> impl Iterator<Item = PathBuf> {
+    let rel = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
+        })
+        .unwrap_or_default();
+    let leaf = Path::new("/sys/fs/cgroup").join(rel.trim().trim_start_matches('/'));
+    leaf.ancestors()
+        .take_while(|p| p.starts_with("/sys/fs/cgroup"))
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// A number in a cgroup file (`max` means no limit: `None`).
+#[cfg(target_os = "linux")]
+fn cg_u64(dir: &Path, file: &str) -> Option<u64> {
+    std::fs::read_to_string(dir.join(file))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(windows)]
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
+fn ram_bytes() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let ram = (pages > 0 && size > 0).then(|| pages as u64 * size as u64)?;
+        #[cfg(target_os = "linux")]
+        let ram = cgroups()
+            .filter_map(|d| cg_u64(&d, "memory.max"))
+            .fold(ram, u64::min);
+        Some(ram)
+    }
+    #[cfg(windows)]
+    {
+        memory_status().map(|m| m.ullTotalPhys)
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
+/// Peak resident memory in bytes, where the OS reports it.
+fn peak_rss() -> Option<u64> {
+    #[cfg(unix)]
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut u);
+        // macOS reports bytes, Linux kilobytes.
+        let v = u.ru_maxrss as u64;
+        Some(if cfg!(target_os = "macos") {
+            v
+        } else {
+            v * 1024
+        })
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
+    // `--mtp auto` (or a bare `--mtp`): the mtp-*.gguf next to the model's files.
+    let mtp = match a.flags.get("mtp").map(String::as_str) {
+        None => None,
+        Some("" | "auto") => Some(
+            thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?).ok_or_else(|| {
+                std::io::Error::other("--mtp auto: no mtp-*.gguf next to the model")
+            })?,
+        ),
+        Some(f) => Some(PathBuf::from(f)),
+    };
+    let mut m = Model::open(path, mtp.as_deref(), 0, a.get("io-threads", 16))?;
+    let budget = gb(a, trunk_bytes(&m.g));
+    m.experts.set_budget(budget);
+    if a.has("direct-io") {
+        m.experts.set_direct();
+    }
+    if a.has("cpu") {
+        m.force_cpu();
+    }
+    // When every expert fits in the budget, start reading them all in the background.
+    let total = m.experts.total_bytes();
+    if budget >= total {
+        m.experts.prefetch_all();
+        eprintln!(
+            "backend: {}, all experts in RAM ({:.1} GB, loading in background)",
+            m.backend(),
+            total as f64 / 1e9,
+        );
+    } else {
+        eprintln!(
+            "backend: {}, expert cache {:.1} GB of {:.1} GB",
+            m.backend(),
+            budget as f64 / 1e9,
+            total as f64 / 1e9
+        );
+    }
+    Ok(m)
+}
+
+fn run(path: &Path, a: &Args) {
+    let t0 = Instant::now();
+    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let prompt = a
+        .flags
+        .get("p")
+        .cloned()
+        .unwrap_or_else(|| "Write a haiku about SSDs.".into());
+    let text = if a.has("raw") {
+        prompt
+    } else {
+        // The GGUF's own chat template.
+        let think = a.has("think");
+        thetaspool::server::ChatTemplate::from_model(&model)
+            .and_then(|t| {
+                t.render(
+                    &serde_json::json!([{"role": "user", "content": prompt}]),
+                    &serde_json::Value::Null,
+                    &serde_json::json!({"enable_thinking": think}),
+                )
+            })
+            .unwrap_or_else(|e| die(e))
+    };
+    let ids = tok.encode(&text).unwrap_or_else(|e| die(e));
+    let stop = thetaspool::server::stop_tokens(&model, &tok);
+    eprintln!(
+        "loaded in {:.1}s; prompt {} tokens; expert cache {} experts",
+        t0.elapsed().as_secs_f64(),
+        ids.len(),
+        model.experts.capacity()
+    );
+
+    let n: usize = a.get("n", 128);
+    let drafts: usize = if model.mtp { a.get("draft", 3) } else { 0 };
+    let is_stop = |t: u32| stop.contains(&t);
+    let repeats: usize = a.get("repeat", 1).max(1);
+    for rep in 0..repeats {
+        let s0 = model.experts.stats();
+        let mut st = model.new_state();
+        let t1 = Instant::now();
+        let mut logits = prefill(&model, &mut st, &ids, a);
+        let prefill = t1.elapsed().as_secs_f64();
+
+        let t2 = Instant::now();
+        let mut out = Vec::new();
+        let mut printed = 0;
+        let mut emit = |out: &[u32]| {
+            if rep > 0 {
+                return;
+            }
+            // Print only whole UTF-8: decode all, emit the new tail.
+            let s = tok.decode(out);
+            if !s.ends_with('\u{fffd}') {
+                print!("{}", &s[printed..]);
+                std::io::stdout().flush().ok();
+                printed = s.len();
+            }
+        };
+        let (mut drafted, mut accepted) = (0, 0);
+        let mut next = argmax(&logits);
+        while out.len() < n && !is_stop(next) {
+            out.push(next);
+            emit(&out);
+            if out.len() == n {
+                break;
+            }
+            if drafts == 0 {
+                logits = model
+                    .forward(&mut st, next, None)
+                    .unwrap_or_else(|e| die(e));
+                next = argmax(&logits);
+                continue;
+            }
+            let d = model
+                .draft(&mut st, next, drafts)
+                .unwrap_or_else(|e| die(e));
+            let got = model
+                .verify(&mut st, next, &d, &mut |lg| argmax(lg), &is_stop)
+                .unwrap_or_else(|e| die(e));
+            drafted += d.len();
+            accepted += got.len() - 1;
+            let (&last, kept) = got.split_last().unwrap();
+            for &t in kept.iter().take(n - out.len()) {
+                out.push(t);
+                emit(&out);
+            }
+            next = last;
+        }
+        if drafted > 0 {
+            eprintln!(
+                "drafts accepted {accepted}/{drafted} ({:.0}%)",
+                100.0 * accepted as f64 / drafted as f64
+            );
+        }
+        if rep == 0 {
+            println!();
+        }
+        let decode = t2.elapsed().as_secs_f64();
+        let s = model.experts.stats();
+        let (hits, misses) = (s.hits - s0.hits, s.misses - s0.misses);
+        eprintln!(
+            "prefill {:.2} tok/s ({} tokens), decode {:.2} tok/s ({} tokens); expert hit rate {:.1}% ({} hits, {} misses); state {:.1} MB; peak RSS {}",
+            ids.len() as f64 / prefill,
+            ids.len(),
+            out.len() as f64 / decode,
+            out.len(),
+            100.0 * hits as f64 / (hits + misses).max(1) as f64,
+            hits,
+            misses,
+            st.bytes() as f64 / 1e6,
+            peak_rss().map_or("n/a".into(), |b| format!("{:.2} GB", b as f64 / 1e9)),
+        );
+    }
+    for (label, secs) in thetaspool::model::profile_report() {
+        eprintln!("  {label:<20} {secs:>8.3} s");
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("THETASPOOL_PROFILE").is_some() {
+        let (secs, n) = thetaspool::metal::busy();
+        eprintln!("  GPU busy {secs:.3} s over {n} submissions");
+        let mut tr = thetaspool::metal::trace();
+        tr.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (k, secs, n) in tr.iter().take(25) {
+            eprintln!(
+                "    {k:<32} {:>8.1} ms  {n:>6}  {:>7.1} us each",
+                secs * 1e3,
+                secs * 1e6 / *n as f64
+            );
+        }
+    }
+}
+
+/// Print the top-10 next tokens after raw `TEXT`.
+fn next(path: &Path, a: &Args) {
+    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let ids = tok.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
+    let mut st = model.new_state();
+    let logits = prefill(&model, &mut st, &ids, a);
+    let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let z: f32 = logits.iter().map(|l| (l - m).exp()).sum();
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&x, &y| logits[y].total_cmp(&logits[x]));
+    for &i in &idx[..10] {
+        println!(
+            "{:8} {:.4} {:?}",
+            i,
+            (logits[i] - m).exp() / z,
+            tok.decode(&[i as u32])
+        );
+    }
+}
+
+/// Perplexity over consecutive `--ctx`-token chunks of a text file, scoring the
+/// second half of each chunk.
+fn perplexity(path: &Path, a: &Args) {
+    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let file: String = a.get("f", String::new());
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| die(format!("{file}: {e}")));
+    let ids = tok.encode(&text).unwrap_or_else(|e| die(e));
+    let ctx: usize = a.get("ctx", 512);
+    let chunks = (ids.len() / ctx).min(a.get("chunks", usize::MAX));
+    let (mut nll, mut n) = (0f64, 0usize);
+    for (i, chunk) in ids.chunks_exact(ctx).take(chunks).enumerate() {
+        let mut st = model.new_state();
+        let half = ctx / 2;
+        prefill(&model, &mut st, &chunk[..half], a);
+        // Logits for the scored half, 128 tokens at a time (a vocabulary row is ~1 MB).
+        let mut logits = Vec::new();
+        for sub in chunk[half..].chunks(128) {
+            logits.extend(model.forward_all(&mut st, sub).unwrap_or_else(|e| die(e)));
+        }
+        for t in half..ctx - 1 {
+            let l = &logits[t - half];
+            let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let z: f64 = l.iter().map(|&v| ((v - m) as f64).exp()).sum();
+            nll += z.ln() - (l[chunk[t + 1] as usize] - m) as f64;
+            n += 1;
+        }
+        println!("[{}] {:.4}", i + 1, (nll / n as f64).exp());
+    }
+    println!(
+        "perplexity {:.4} over {n} tokens",
+        (nll / n.max(1) as f64).exp()
+    );
+}
+
+/// Per layer: the sum of the hyper-connection state over all prompt tokens
+/// and token 0's first values.
+fn probe(path: &Path, a: &Args) {
+    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let ids = tok.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
+    let mut st = model.new_state();
+    let mut sums = vec![0f64; model.cfg.layers];
+    let mut first = vec![Vec::new(); model.cfg.layers];
+    let mut f = |l: usize, h: &[f32]| {
+        sums[l] += h.iter().map(|&v| v as f64).sum::<f64>();
+        if first[l].is_empty() {
+            first[l] = h[..3].to_vec();
+        }
+    };
+    model
+        .forward_batch(&mut st, &ids, Some(&mut f))
+        .unwrap_or_else(|e| die(e));
+    for l in 0..model.cfg.layers {
+        println!("{l:2} sum {:12.6} tok0 {:?}", sums[l], first[l]);
+    }
+}
+
+/// Stream experts with uniformly random routing (no compute): the raw SSD side
+/// of a token, a worst case for the cache since real routing repeats experts.
+fn bench_io(path: &Path, a: &Args) {
+    let g = Gguf::open(path).unwrap_or_else(|e| die(e));
+    let arch = g
+        .meta
+        .get("general.architecture")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("qwen4exp");
+    let layers = g
+        .meta_u64(&format!("{arch}.block_count"))
+        .unwrap_or_else(|e| die(e)) as usize;
+    let top_k = g
+        .meta_u64(&format!("{arch}.expert_used_count"))
+        .unwrap_or(8) as usize;
+    let store = ExpertStore::open(&g, layers).unwrap_or_else(|e| die(e));
+    let expert_layers: Vec<usize> = (0..layers).filter(|&l| store.has_experts(l)).collect();
+    let (num_experts, expert_bytes) = (store.num_experts, store.expert_bytes);
+    let mut cache = ExpertCache::new(
+        Arc::new(store),
+        gb(a, trunk_bytes(&g)),
+        a.get("io-threads", 16),
+    );
+    if a.has("direct-io") {
+        cache.set_direct();
+    }
+    let tokens: usize = a.get("tokens", 20);
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % n as u64) as usize
+    };
+    let t = Instant::now();
+    for _ in 0..tokens {
+        for &l in &expert_layers {
+            let mut ids: Vec<usize> = Vec::new();
+            while ids.len() < top_k {
+                let e = next(num_experts);
+                if !ids.contains(&e) {
+                    ids.push(e);
+                }
+            }
+            cache.get(l, &ids).unwrap_or_else(|e| die(e));
+        }
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let s = cache.stats();
+    let bytes = s.misses as f64 * expert_bytes as f64;
+    println!(
+        "{tokens} tokens in {secs:.2}s: {:.1} ms/token, {:.2} GB/s from SSD (~{:.0} MB/token), hit rate {:.1}%",
+        1e3 * secs / tokens as f64,
+        bytes / secs / 1e9,
+        bytes / tokens as f64 / 1e6,
+        100.0 * s.hits as f64 / (s.hits + s.misses).max(1) as f64
+    );
+}
+
+/// Print metadata (short values) and a tensor-type summary by name pattern.
+fn inspect(path: &Path) {
+    let g = Gguf::open_header(path).unwrap_or_else(|e| die(e));
+    let mut keys: Vec<_> = g.meta.iter().collect();
+    keys.sort_by_key(|(k, _)| *k);
+    for (k, v) in keys {
+        let s = v.to_string();
+        if s.len() < 200 {
+            println!("{k} = {s}");
+        } else {
+            println!("{k} = <{} chars>", s.len());
+        }
+    }
+    let mut pat: BTreeMap<(String, String), (usize, u64, Vec<u64>)> = BTreeMap::new();
+    for (name, t) in &g.tensors {
+        let p: String = name
+            .split('.')
+            .map(|s| if s.parse::<u32>().is_ok() { "N" } else { s })
+            .collect::<Vec<_>>()
+            .join(".");
+        let e = pat
+            .entry((p, format!("{:?}", t.ty)))
+            .or_insert((0, 0, t.dims.clone()));
+        e.0 += 1;
+        e.1 += t.nbytes;
+    }
+    let total: u64 = g.tensors.values().map(|t| t.nbytes).sum();
+    for ((p, ty), (n, b, dims)) in pat {
+        println!("{n:4} {ty:7} {:9.1} MB {dims:?} {p}", b as f64 / 1e6);
+    }
+    println!("{} tensors, {:.2} GB", g.tensors.len(), total as f64 / 1e9);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_leave_the_next_word_positional() {
+        let a = Args::from(
+            [
+                "run",
+                "--cpu",
+                "--direct-io",
+                "m.gguf",
+                "-n",
+                "4",
+                "--mtp",
+                "auto",
+                "--think",
+            ]
+            .map(String::from)
+            .into_iter(),
+        );
+        assert_eq!(a.pos, ["run", "m.gguf"]);
+        assert!(a.has("cpu") && a.has("direct-io") && a.has("think"));
+        assert_eq!(a.get("n", 0), 4);
+        assert_eq!(a.flags["mtp"], "auto");
+    }
+}

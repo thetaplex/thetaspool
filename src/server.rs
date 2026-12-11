@@ -1,0 +1,1040 @@
+//! OpenAI-compatible chat server with prompt-state reuse.
+//!
+//! An agent resends the whole conversation every turn. The server keeps the
+//! model state at the end of recent prompts and replies, and runs only the
+//! tokens past the longest cached prefix. State cannot be rewound (DeltaNet
+//! layers are recurrent), so snapshots are taken where the next request is
+//! likely to diverge: at the start of the reply, and after the reply ends.
+
+use crate::model::{Model, State};
+use crate::tokenizer::Tokenizer;
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// The GGUF's Jinja chat template.
+pub struct ChatTemplate {
+    env: minijinja::Environment<'static>,
+}
+
+impl ChatTemplate {
+    pub fn new(source: &str) -> io::Result<Self> {
+        // `{% generation %}` is a Hugging Face extension for loss masks; drop it.
+        let source = source
+            .replace("{%- generation -%}", "")
+            .replace("{%- endgeneration -%}", "");
+        let mut env = minijinja::Environment::new();
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function(
+            "raise_exception",
+            |msg: String| -> Result<String, minijinja::Error> {
+                Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    msg,
+                ))
+            },
+        );
+        env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
+        env.add_template_owned("chat", source)
+            .map_err(|e| io::Error::other(format!("chat template: {e}")))?;
+        Ok(Self { env })
+    }
+
+    pub fn from_model(m: &Model) -> io::Result<Self> {
+        let src =
+            m.g.meta
+                .get("tokenizer.chat_template")
+                .and_then(Value::as_str)
+                .ok_or_else(|| io::Error::other("the GGUF has no tokenizer.chat_template"))?;
+        Self::new(src)
+    }
+
+    /// Render a conversation. `opts` carries the request's template options
+    /// (`reasoning_effort`, `enable_thinking`, ...).
+    pub fn render(&self, messages: &Value, tools: &Value, opts: &Value) -> io::Result<String> {
+        let mut ctx = json!({ "messages": messages, "add_generation_prompt": true });
+        if tools.as_array().is_some_and(|t| !t.is_empty()) {
+            ctx["tools"] = tools.clone();
+        }
+        if let Some(o) = opts.as_object() {
+            for (k, v) in o {
+                ctx[k] = v.clone();
+            }
+        }
+        self.env
+            .get_template("chat")
+            .and_then(|t| t.render(minijinja::value::Serde(&ctx)))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+    }
+}
+
+/// The current UTC time formatted with `%Y %m %d %H %M %S %b %B` (the
+/// subset chat templates use; other `%` codes pass through).
+fn strftime_now(fmt: &str) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month = MONTHS[(m - 1) as usize];
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('Y') => out += &y.to_string(),
+            Some('m') => out += &format!("{m:02}"),
+            Some('d') => out += &format!("{d:02}"),
+            Some('H') => out += &format!("{:02}", sod / 3600),
+            Some('M') => out += &format!("{:02}", sod / 60 % 60),
+            Some('S') => out += &format!("{:02}", sod % 60),
+            Some('b') => out += &month[..3],
+            Some('B') => out += month,
+            Some(o) => {
+                out.push('%');
+                out.push(o);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// A reply split into its parts.
+#[derive(Debug, Default, PartialEq)]
+pub struct Reply {
+    pub reasoning: String,
+    pub content: String,
+    pub tool_calls: Vec<(String, Value)>,
+}
+
+/// Whether a rendered prompt leaves the reply inside an open `<think>` block.
+/// With thinking off, templates close it in the prompt (`<think>\n\n</think>`).
+pub fn opens_thinking(prompt: &str) -> bool {
+    prompt.rfind("<think>") > prompt.rfind("</think>")
+}
+
+/// Split generated text into reasoning, content and Qwen-style tool calls.
+/// `thinking`: the text starts inside `<think>` (see [`opens_thinking`]);
+/// otherwise it is all content and tool calls. Tool calls look like
+/// `<tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>`.
+/// Parameter values whose schema type is not `string` are parsed as JSON.
+pub fn parse_reply(text: &str, tools: &Value, thinking: bool) -> Reply {
+    if is_harmony(text) {
+        return parse_harmony(text, true);
+    }
+    let (reasoning, rest) = match text.split_once("</think>") {
+        _ if !thinking => (String::new(), text),
+        Some((r, c)) => (r.trim().to_string(), c),
+        // Cut off while thinking: it is all reasoning, as it was streamed.
+        None => (text.trim().to_string(), ""),
+    };
+    let (content, calls) = match rest.find("<tool_call>") {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let mut tool_calls = Vec::new();
+    for call in calls.split("<tool_call>").skip(1) {
+        let Some(f) = call.split_once("<function=") else {
+            continue;
+        };
+        let Some((name, body)) = f.1.split_once('>') else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        let mut args = serde_json::Map::new();
+        for p in body.split("<parameter=").skip(1) {
+            let Some((pname, v)) = p.split_once('>') else {
+                continue;
+            };
+            let v = v.split("</parameter>").next().unwrap_or("");
+            let v = v.strip_prefix('\n').unwrap_or(v);
+            let v = v.strip_suffix('\n').unwrap_or(v);
+            let is_string = param_type(tools, &name, pname) == Some("string");
+            let val = match serde_json::from_str::<Value>(v) {
+                Ok(j) if !is_string => j,
+                _ => Value::String(v.to_string()),
+            };
+            args.insert(pname.to_string(), val);
+        }
+        tool_calls.push((name, Value::Object(args)));
+    }
+    Reply {
+        reasoning,
+        content: content.trim().to_string(),
+        tool_calls,
+    }
+}
+
+/// gpt-oss replies use the harmony format: messages of
+/// `[<|start|>assistant][ to=functions.NAME]<|channel|>CHANNEL[ ...]<|message|>BODY[<|end|>]`.
+fn is_harmony(text: &str) -> bool {
+    text.starts_with("<|channel|>") || text.contains("<|message|>")
+}
+
+/// Harmony reply: `analysis` is reasoning, `final` (and `commentary` with no
+/// recipient) is content, a `functions.NAME` recipient is a tool call with
+/// JSON arguments. With `done` false the last message may be cut off and is
+/// not taken as a tool call yet.
+fn parse_harmony(text: &str, done: bool) -> Reply {
+    let mut r = Reply::default();
+    let msgs: Vec<&str> = text.split("<|start|>").collect();
+    let n = msgs.len();
+    for (i, m) in msgs.into_iter().enumerate() {
+        let m = m.strip_prefix("assistant").unwrap_or(m);
+        let Some((header, body)) = m.split_once("<|message|>") else {
+            continue;
+        };
+        let body = body.split("<|end|>").next().unwrap_or("").trim();
+        let channel = header
+            .split_once("<|channel|>")
+            .map_or("", |c| c.1.split([' ', '<']).next().unwrap_or(""));
+        let to = header
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("to=functions."))
+            .map(|w| w.split('<').next().unwrap_or(w));
+        let push = |s: &mut String| {
+            if !body.is_empty() {
+                if !s.is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(body);
+            }
+        };
+        match (to, channel) {
+            (Some(name), _) if done || i + 1 < n => {
+                let args = serde_json::from_str(body).unwrap_or(Value::String(body.into()));
+                r.tool_calls.push((name.to_string(), args));
+            }
+            (Some(_), _) => {}
+            (None, "analysis") => push(&mut r.reasoning),
+            (None, _) => push(&mut r.content),
+        }
+    }
+    r
+}
+
+fn param_type<'a>(tools: &'a Value, func: &str, param: &str) -> Option<&'a str> {
+    tools.as_array()?.iter().find_map(|t| {
+        let f = t.get("function").unwrap_or(t);
+        (f.get("name")?.as_str()? == func)
+            .then(|| {
+                f.pointer(&format!("/parameters/properties/{param}/type"))?
+                    .as_str()
+            })
+            .flatten()
+    })
+}
+
+/// How to pick the next token.
+pub struct Sampler {
+    pub temperature: f32,
+    pub top_p: f32,
+    state: u64,
+}
+
+impl Sampler {
+    pub fn new(temperature: f32, top_p: f32, seed: u64) -> Self {
+        Self {
+            temperature,
+            top_p,
+            state: seed | 1,
+        }
+    }
+
+    fn uniform(&mut self) -> f32 {
+        // xorshift64*
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        (self.state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        let argmax = || {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i as u32)
+        };
+        if self.temperature <= 0.0 {
+            return argmax();
+        }
+        let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut p: Vec<(f32, u32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (((l - m) / self.temperature).exp(), i as u32))
+            .filter(|x| x.0 > 1e-8)
+            .collect();
+        p.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let total: f32 = p.iter().map(|x| x.0).sum();
+        let mut keep = 0.0;
+        let cut = p
+            .iter()
+            .position(|x| {
+                keep += x.0;
+                keep >= self.top_p * total
+            })
+            .map_or(p.len(), |i| i + 1);
+        p.truncate(cut);
+        let mut r = self.uniform() * p.iter().map(|x| x.0).sum::<f32>();
+        for &(w, i) in &p {
+            r -= w;
+            if r <= 0.0 {
+                return i;
+            }
+        }
+        p.last().map_or_else(argmax, |x| x.1)
+    }
+}
+
+/// Cached model states, each valid after exactly its token prefix.
+pub struct PrefixCache {
+    entries: Vec<(Vec<u32>, State)>,
+    max: usize,
+}
+
+impl PrefixCache {
+    pub fn new(max: usize) -> Self {
+        Self {
+            entries: vec![],
+            max,
+        }
+    }
+
+    /// The state for the longest cached proper prefix of `ids`, and its length.
+    pub fn lookup(&mut self, ids: &[u32]) -> Option<(State, usize)> {
+        let i = (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i].0;
+                e.len() < ids.len() && ids.starts_with(e)
+            })
+            .max_by_key(|&i| self.entries[i].0.len())?;
+        // Most recently used goes last.
+        let e = self.entries.remove(i);
+        let out = (e.1.clone(), e.0.len());
+        self.entries.push(e);
+        Some(out)
+    }
+
+    pub fn insert(&mut self, ids: Vec<u32>, st: State) {
+        self.entries.retain(|e| e.0 != ids);
+        self.entries.push((ids, st));
+        while self.entries.len() > self.max {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.entries.iter().map(|e| e.1.bytes()).sum()
+    }
+}
+
+/// Tokens that end a reply: the GGUF's EOS and the end-of-turn tokens of
+/// the supported chat formats.
+pub fn stop_tokens(model: &Model, tok: &Tokenizer) -> Vec<u32> {
+    let mut v: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>"]
+        .iter()
+        .filter_map(|s| tok.token_id(s))
+        .collect();
+    if let Some(e) = model
+        .g
+        .meta
+        .get("tokenizer.ggml.eos_token_id")
+        .and_then(Value::as_u64)
+    {
+        v.push(e as u32);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// One model, one conversation at a time.
+pub struct Engine {
+    pub model: Model,
+    pub tok: Tokenizer,
+    pub template: ChatTemplate,
+    pub cache: PrefixCache,
+    pub batch: usize,
+    pub name: String,
+    /// MTP draft tokens per step (0: no drafting).
+    pub draft: usize,
+    stop: Vec<u32>,
+    im_end: Option<u32>,
+}
+
+/// What one completion did, for `usage` and logs.
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub finish: &'static str,
+}
+
+impl Engine {
+    pub fn new(model: Model, states: usize, batch: usize, name: String) -> io::Result<Self> {
+        let tok = Tokenizer::from_gguf(&model.g)?;
+        let template = ChatTemplate::from_model(&model)?;
+        let stop = stop_tokens(&model, &tok);
+        let im_end = tok.token_id("<|im_end|>");
+        Ok(Self {
+            model,
+            tok,
+            template,
+            cache: PrefixCache::new(states),
+            batch,
+            name,
+            draft: 0,
+            stop,
+            im_end,
+        })
+    }
+
+    fn prefill(&self, st: &mut State, ids: &[u32]) -> io::Result<Vec<f32>> {
+        let mut logits = vec![];
+        for c in ids.chunks(self.batch.max(1)) {
+            logits = self.model.forward_batch(st, c, None)?;
+        }
+        Ok(logits)
+    }
+
+    /// Run a rendered prompt and generate. `on_text` sees the decoded text so
+    /// far after each token; returning false stops generation.
+    pub fn complete(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampler: &mut Sampler,
+        stop_strings: &[String],
+        mut on_text: impl FnMut(&str) -> bool,
+    ) -> io::Result<(String, Stats)> {
+        let ids = self.tok.encode(prompt)?;
+        let mut s = Stats {
+            prompt_tokens: ids.len(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let (mut st, done) = match self.cache.lookup(&ids) {
+            Some(x) => x,
+            None => (self.model.new_state(), 0),
+        };
+        s.cached_tokens = done;
+        // Snapshot at the start of the last message: the next request repeats
+        // everything before it even if it re-renders this reply differently.
+        let im_start = self
+            .tok
+            .token_id("<|im_start|>")
+            .or_else(|| self.tok.token_id("<|start|>"));
+        let turn = ids
+            .iter()
+            .rposition(|&t| Some(t) == im_start)
+            .filter(|&b| b > done);
+        let mut logits = match turn {
+            Some(b) => {
+                self.prefill(&mut st, &ids[done..b])?;
+                self.cache.insert(ids[..b].to_vec(), st.clone());
+                self.prefill(&mut st, &ids[b..])?
+            }
+            None => self.prefill(&mut st, &ids[done..])?,
+        };
+        s.prefill_s = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let mut out = Vec::new();
+        let mut text = String::new();
+        s.finish = "length";
+        // Picked tokens not yet emitted; all but the last are already run.
+        let mut queue = vec![sampler.sample(&logits)];
+        let mut q = 0;
+        while out.len() < max_tokens {
+            let next = queue[q];
+            q += 1;
+            if self.stop.contains(&next) {
+                s.finish = "stop";
+                if Some(next) == self.im_end {
+                    // Keep the state after the whole reply for the next turn.
+                    self.model.forward(&mut st, next, None)?;
+                    let mut all = ids.clone();
+                    all.extend(&out);
+                    all.push(next);
+                    self.cache.insert(all, st.clone());
+                }
+                break;
+            }
+            out.push(next);
+            text = self.tok.decode(&out);
+            if let Some(cut) = stop_strings
+                .iter()
+                .filter_map(|x| text.find(x.as_str()))
+                .min()
+            {
+                text.truncate(cut);
+                s.finish = "stop";
+                break;
+            }
+            if !on_text(&text) || out.len() == max_tokens {
+                break;
+            }
+            if q < queue.len() {
+                continue;
+            }
+            q = 0;
+            if self.draft == 0 {
+                logits = self.model.forward(&mut st, next, None)?;
+                queue = vec![sampler.sample(&logits)];
+                continue;
+            }
+            let d = self.model.draft(&mut st, next, self.draft)?;
+            let stop = |t: u32| self.stop.contains(&t);
+            queue = self
+                .model
+                .verify(&mut st, next, &d, &mut |lg| sampler.sample(lg), &stop)?;
+            s.drafted += d.len();
+            s.accepted += queue.len() - 1;
+        }
+        s.completion_tokens = out.len();
+        s.decode_s = t1.elapsed().as_secs_f64();
+        Ok((text, s))
+    }
+
+    /// Handle a `/v1/chat/completions` body. With `stream`, `sse` receives
+    /// each event's JSON.
+    pub fn chat(
+        &mut self,
+        req: &Value,
+        mut sse: Option<&mut dyn FnMut(&Value) -> bool>,
+    ) -> io::Result<Value> {
+        let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
+        // OpenAI clients send tool-call arguments as a JSON string; the template wants a map.
+        for m in messages.as_array_mut().into_iter().flatten() {
+            for c in m
+                .get_mut("tool_calls")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(a) = c.pointer_mut("/function/arguments")
+                    && let Some(parsed) = a.as_str().and_then(|s| serde_json::from_str(s).ok())
+                {
+                    *a = parsed;
+                }
+            }
+        }
+        let tools = req.get("tools").cloned().unwrap_or(json!([]));
+        let mut opts = req
+            .get("chat_template_kwargs")
+            .cloned()
+            .unwrap_or(json!({}));
+        if let Some(e) = req.get("reasoning_effort").filter(|v| !v.is_null()) {
+            opts["reasoning_effort"] = e.clone();
+        }
+        let prompt = self.template.render(&messages, &tools, &opts)?;
+        let thinking = opens_thinking(&prompt);
+        let max_tokens = req
+            .get("max_completion_tokens")
+            .or_else(|| req.get("max_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(4096) as usize;
+        let f = |k: &str, d: f64| req.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
+        let seed = req.get("seed").and_then(Value::as_u64).unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64)
+        });
+        let mut sampler = Sampler::new(f("temperature", 0.8), f("top_p", 0.95), seed);
+        let stops: Vec<String> = match req.get("stop") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+            _ => vec![],
+        };
+        let id = format!(
+            "chatcmpl-{:x}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let model_name = self.name.clone();
+        let chunk = |delta: Value, finish: Value| {
+            json!({"id": id, "object": "chat.completion.chunk", "created": created,
+                   "model": model_name, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+        };
+        // What has been streamed of the reasoning and the content. Each event
+        // sends only text that extends it, so an event never splits a character.
+        let (mut sent_r, mut sent_c) = (String::new(), String::new());
+        let (text, stats) = {
+            let mut on_text = |text: &str| -> bool {
+                let Some(sse) = sse.as_mut() else {
+                    return true;
+                };
+                // A character split across tokens decodes as U+FFFD until its last byte.
+                let (r, c) = streamable(text.trim_end_matches('\u{fffd}'), thinking);
+                send_new(&mut **sse, &chunk, "reasoning_content", &r, &mut sent_r)
+                    & send_new(&mut **sse, &chunk, "content", &c, &mut sent_c)
+            };
+            self.complete(&prompt, max_tokens, &mut sampler, &stops, &mut on_text)?
+        };
+        let reply = parse_reply(&text, &tools, thinking);
+        let calls: Vec<Value> = reply
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, args))| {
+                json!({"id": format!("call_{id}_{i}"), "type": "function",
+                       "function": {"name": name, "arguments": args.to_string()}})
+            })
+            .collect();
+        let finish = if calls.is_empty() {
+            stats.finish
+        } else {
+            "tool_calls"
+        };
+        let usage = json!({
+            "prompt_tokens": stats.prompt_tokens,
+            "completion_tokens": stats.completion_tokens,
+            "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": stats.cached_tokens},
+        });
+        eprintln!(
+            "chat: {} prompt tokens ({} cached) in {:.1}s, {} generated in {:.1}s ({}/{} drafts accepted), {} tool calls, cache {:.0} MB",
+            stats.prompt_tokens,
+            stats.cached_tokens,
+            stats.prefill_s,
+            stats.completion_tokens,
+            stats.decode_s,
+            stats.accepted,
+            stats.drafted,
+            calls.len(),
+            self.cache.bytes() as f64 / 1e6
+        );
+        if let Some(sse) = sse.as_mut() {
+            // Whatever the stream held back (a partial tag), then the calls.
+            send_new(
+                &mut **sse,
+                &chunk,
+                "reasoning_content",
+                &reply.reasoning,
+                &mut sent_r,
+            );
+            send_new(&mut **sse, &chunk, "content", &reply.content, &mut sent_c);
+            for (i, call) in calls.iter().enumerate() {
+                let mut call = call.clone();
+                call["index"] = json!(i);
+                sse(&chunk(json!({"tool_calls": [call]}), Value::Null));
+            }
+            let mut last = chunk(json!({}), json!(finish));
+            last["usage"] = usage.clone();
+            sse(&last);
+            return Ok(Value::Null);
+        }
+        let mut msg = json!({"role": "assistant", "content": reply.content});
+        if !reply.reasoning.is_empty() {
+            msg["reasoning_content"] = json!(reply.reasoning);
+        }
+        if !calls.is_empty() {
+            msg["tool_calls"] = json!(calls);
+        }
+        Ok(
+            json!({"id": id, "object": "chat.completion", "created": created, "model": self.name,
+                  "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                  "usage": usage}),
+        )
+    }
+}
+
+/// Send `field` with what `now` adds to `sent`, if `now` extends it. Returns
+/// false if the client has gone.
+fn send_new(
+    sse: &mut dyn FnMut(&Value) -> bool,
+    chunk: &dyn Fn(Value, Value) -> Value,
+    field: &str,
+    now: &str,
+    sent: &mut String,
+) -> bool {
+    match now.strip_prefix(sent.as_str()) {
+        Some(new) if !new.is_empty() => {
+            let ok = sse(&chunk(json!({ field: new }), Value::Null));
+            *sent = now.to_string();
+            ok
+        }
+        _ => true,
+    }
+}
+
+/// The reasoning and content of partial output that are safe to stream: text
+/// that cannot still turn into `</think>` or `<tool_call>`. `thinking` as
+/// for [`parse_reply`].
+fn streamable(text: &str, thinking: bool) -> (String, String) {
+    if is_harmony(text) {
+        // Special tokens decode whole, so no partial tag can be pending.
+        let r = parse_harmony(text, false);
+        return (r.reasoning, r.content);
+    }
+    let hold = |s: &str, tag: &str| -> usize {
+        // Longest suffix of `s` that is a prefix of `tag`.
+        (1..tag.len().min(s.len() + 1))
+            .rev()
+            .find(|&n| s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..]))
+            .unwrap_or(0)
+    };
+    let content = |c: &str| {
+        let c = c.trim_start();
+        let c = match c.find("<tool_call>") {
+            Some(i) => &c[..i],
+            None => &c[..c.len() - hold(c, "<tool_call>")],
+        };
+        c.trim_end().to_string()
+    };
+    match text.split_once("</think>") {
+        _ if !thinking => (String::new(), content(text)),
+        None => {
+            let r = text.trim_start();
+            (
+                r[..r.len() - hold(r, "</think>")].to_string(),
+                String::new(),
+            )
+        }
+        Some((r, c)) => (r.trim().to_string(), content(c)),
+    }
+}
+
+// ---------- HTTP ----------
+
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+const MAX_HEAD: u64 = 64 << 10;
+const MAX_BODY: usize = 64 << 20;
+
+fn too_large(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{what} too large"))
+}
+
+/// One line of at most `limit` bytes, newline included.
+fn read_line(s: &mut impl BufRead, limit: u64) -> io::Result<String> {
+    let mut line = String::new();
+    s.take(limit).read_line(&mut line)?;
+    if line.len() as u64 == limit && !line.ends_with('\n') {
+        return Err(too_large("request line or header"));
+    }
+    Ok(line)
+}
+
+fn read_request(s: &mut impl BufRead) -> io::Result<Request> {
+    let mut head = MAX_HEAD;
+    let mut next_line = |s: &mut _| -> io::Result<String> {
+        let l = read_line(s, head)?;
+        head -= l.len() as u64;
+        Ok(l)
+    };
+    let line = next_line(s)?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let (mut len, mut chunked) = (0usize, false);
+    loop {
+        let h = next_line(s)?;
+        if h.is_empty() || h == "\r\n" || h == "\n" {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = v.to_ascii_lowercase().contains("chunked");
+            }
+        }
+    }
+    let body = if chunked {
+        read_chunked(s)?
+    } else {
+        if len > MAX_BODY {
+            return Err(too_large("body"));
+        }
+        let mut body = vec![0; len];
+        s.read_exact(&mut body)?;
+        body
+    };
+    Ok(Request { method, path, body })
+}
+
+/// A `Transfer-Encoding: chunked` body: hex size lines, each chunk followed
+/// by CRLF, ending with a zero-size chunk and optional trailers.
+fn read_chunked(s: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_line(s, 1024)?;
+        let size = line.split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(size, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+        if n == 0 {
+            // Trailers up to the blank line.
+            while !matches!(read_line(s, MAX_HEAD)?.as_str(), "" | "\r\n" | "\n") {}
+            return Ok(body);
+        }
+        if body.len() + n > MAX_BODY {
+            return Err(too_large("body"));
+        }
+        let at = body.len();
+        body.resize(at + n, 0);
+        s.read_exact(&mut body[at..])?;
+        read_line(s, 2)?;
+    }
+}
+
+fn respond(s: &mut TcpStream, code: u16, body: &Value) -> io::Result<()> {
+    let b = body.to_string();
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    write!(
+        s,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{b}",
+        b.len()
+    )
+}
+
+fn error(s: &mut TcpStream, code: u16, msg: &str) -> io::Result<()> {
+    respond(
+        s,
+        code,
+        &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+    )
+}
+
+fn handle(engine: &Mutex<Engine>, stream: TcpStream) -> io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let req = read_request(&mut reader)?;
+    let mut s = stream;
+    let path = req.path.split('?').next().unwrap_or("");
+    match (req.method.as_str(), path) {
+        ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})),
+        ("GET", "/v1/models") => {
+            let name = engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .name
+                .clone();
+            respond(
+                &mut s,
+                200,
+                &json!({"object": "list", "data": [{"id": name, "object": "model", "owned_by": "thetaspool"}]}),
+            )
+        }
+        ("POST", "/v1/chat/completions") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return error(&mut s, 400, &format!("bad JSON: {e}")),
+            };
+            let mut engine = engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                )?;
+                let mut out = s.try_clone()?;
+                let mut send = |v: &Value| -> bool {
+                    write!(out, "data: {v}\n\n")
+                        .and_then(|_| out.flush())
+                        .is_ok()
+                };
+                match engine.chat(&body, Some(&mut send)) {
+                    Ok(_) => write!(s, "data: [DONE]\n\n"),
+                    Err(e) => write!(
+                        s,
+                        "data: {}\n\n",
+                        json!({"error": {"message": e.to_string()}})
+                    ),
+                }
+            } else {
+                match engine.chat(&body, None) {
+                    Ok(v) => respond(&mut s, 200, &v),
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                        error(&mut s, 400, &e.to_string())
+                    }
+                    Err(e) => error(&mut s, 500, &e.to_string()),
+                }
+            }
+        }
+        ("OPTIONS", _) => write!(
+            s,
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
+        ),
+        _ => error(
+            &mut s,
+            404,
+            &format!("no route for {} {}", req.method, req.path),
+        ),
+    }
+}
+
+/// Serve until the process ends. Requests run one at a time on the model;
+/// each connection gets a thread so `/health` answers during a generation.
+pub fn serve(engine: Engine, addr: &str) -> io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    eprintln!("listening on http://{addr}/v1 (model \"{}\")", engine.name);
+    let engine = Arc::new(Mutex::new(engine));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = handle(&engine, stream) {
+                eprintln!("request failed: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_reasoning_content_and_tool_calls() {
+        let tools = json!([{"type": "function", "function": {"name": "read",
+            "parameters": {"properties": {"path": {"type": "string"}, "lines": {"type": "integer"}}}}}]);
+        let text = "Need the file.\n</think>\n\nReading it.\n<tool_call>\n<function=read>\n<parameter=path>\n42\n</parameter>\n<parameter=lines>\n10\n</parameter>\n</function>\n</tool_call>";
+        let r = parse_reply(text, &tools, true);
+        assert_eq!(r.reasoning, "Need the file.");
+        assert_eq!(r.content, "Reading it.");
+        assert_eq!(
+            r.tool_calls,
+            vec![("read".into(), json!({"path": "42", "lines": 10}))]
+        );
+    }
+
+    #[test]
+    fn parses_harmony_replies() {
+        let text = "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Paris\"}";
+        let r = parse_reply(text, &Value::Null, false);
+        assert_eq!(r.reasoning, "Need the weather.");
+        assert_eq!(
+            r.tool_calls,
+            vec![("get_weather".into(), json!({"city": "Paris"}))]
+        );
+        let r = parse_reply(
+            "<|channel|>analysis<|message|>Easy.<|end|><|start|>assistant<|channel|>final<|message|>4",
+            &Value::Null,
+            false,
+        );
+        assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Easy.", "4"));
+        assert_eq!(
+            streamable("<|channel|>final<|message|>Hel", false),
+            (String::new(), "Hel".into())
+        );
+    }
+
+    #[test]
+    fn streams_nothing_that_may_be_a_tag() {
+        assert_eq!(
+            streamable("thinking</th", true),
+            ("thinking".into(), String::new())
+        );
+        assert_eq!(
+            streamable("a</think>\nhi <tool", true),
+            ("a".into(), "hi".into())
+        );
+        assert_eq!(
+            streamable("a</think>hi<tool_call>x", true),
+            ("a".into(), "hi".into())
+        );
+    }
+
+    #[test]
+    fn thinking_off_streams_content_once() {
+        assert!(opens_thinking("<|im_start|>assistant\n<think>\n"));
+        assert!(!opens_thinking(
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        ));
+        assert_eq!(
+            streamable("Hello <tool", false),
+            (String::new(), "Hello".into())
+        );
+        let r = parse_reply("Hello.", &Value::Null, false);
+        assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("", "Hello."));
+        // Cut off while thinking: reasoning, as streamed.
+        let r = parse_reply("Hmm", &Value::Null, true);
+        assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Hmm", ""));
+    }
+
+    #[test]
+    fn stream_events_never_split_characters() {
+        let mut events = vec![];
+        let mut sse = |v: &Value| {
+            events.push(v["d"]["content"].as_str().unwrap().to_string());
+            true
+        };
+        let chunk = |d: Value, _: Value| json!({ "d": d });
+        let mut sent = String::new();
+        // "é" arrives as two tokens: U+FFFD first, then the whole character.
+        for text in ["caf", "caf\u{fffd}", "café", "café!"] {
+            let (_, c) = streamable(text.trim_end_matches('\u{fffd}'), false);
+            send_new(&mut sse, &chunk, "content", &c, &mut sent);
+        }
+        assert_eq!(events, ["caf", "é", "!"]);
+    }
+
+    #[test]
+    fn reads_bounded_and_chunked_requests() {
+        let req = |raw: &[u8]| read_request(&mut io::Cursor::new(raw.to_vec()));
+        let r = req(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3;ext\r\n:1}\r\n0\r\n\r\n").unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/x"));
+        assert_eq!(r.body, br#"{"a":1}"#);
+        let r = req(b"POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!(r.body, b"{}");
+        let mut big = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        big.resize(200_000, b'a');
+        assert!(req(&big).is_err());
+    }
+}

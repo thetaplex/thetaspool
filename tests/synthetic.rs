@@ -1,0 +1,583 @@
+//! End-to-end checks on a tiny random `qwen4exp` model written as GGUF.
+//! They test the plumbing (loader, expert streaming, cache, state snapshots);
+//! numerical agreement on real weights is checked elsewhere.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use thetaspool::model::Model;
+
+// Tiny dimensions; layer 3 is full attention, the rest DeltaNet.
+const D: u64 = 64; // hidden
+const HC: u64 = 2;
+const LOWRANK: u64 = 32;
+const LAYERS: u64 = 4;
+const VOCAB: u64 = 50;
+const EXPERTS: u64 = 8;
+const FF: u64 = 32;
+const NK: u64 = 2;
+const NV: u64 = 4;
+const DK: u64 = 32;
+const HEADS: u64 = 4;
+const KV: u64 = 2;
+const HD: u64 = 32;
+const IDX_HEADS: u64 = 2;
+const IDX_DIM: u64 = 32;
+const PLE_SIZES: [u64; 4] = [11, 13, 17, 19];
+
+enum Meta {
+    U32(u32),
+    F32(f32),
+    Str(&'static str),
+    ArrU32(Vec<u32>),
+    ArrBool(Vec<bool>),
+    ArrU64(Vec<u64>),
+}
+
+fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, Vec<f32>)]) {
+    let mut b: Vec<u8> = Vec::new();
+    let s = |b: &mut Vec<u8>, x: &str| {
+        b.extend((x.len() as u64).to_le_bytes());
+        b.extend(x.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend((meta.len() as u64).to_le_bytes());
+    for (k, v) in meta {
+        s(&mut b, k);
+        match v {
+            Meta::U32(x) => {
+                b.extend(4u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+            Meta::F32(x) => {
+                b.extend(6u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+            Meta::Str(x) => {
+                b.extend(8u32.to_le_bytes());
+                s(&mut b, x);
+            }
+            Meta::ArrU32(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(4u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                a.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            }
+            Meta::ArrBool(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(7u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                a.iter().for_each(|x| b.push(*x as u8));
+            }
+            Meta::ArrU64(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(10u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                a.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            }
+        }
+    }
+    let mut off = 0u64;
+    for (name, dims, data) in tensors {
+        s(&mut b, name);
+        b.extend((dims.len() as u32).to_le_bytes());
+        dims.iter().for_each(|d| b.extend(d.to_le_bytes()));
+        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(off.to_le_bytes());
+        off += (data.len() as u64 * 4).div_ceil(32) * 32;
+    }
+    while !b.len().is_multiple_of(32) {
+        b.push(0);
+    }
+    for (_, _, data) in tensors {
+        let start = b.len();
+        data.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        while !(b.len() - start).is_multiple_of(32) {
+            b.push(0);
+        }
+    }
+    std::fs::File::create(path).unwrap().write_all(&b).unwrap();
+}
+
+/// Deterministic pseudo-random weights, scaled by fan-in.
+fn rand(n: u64, scale: f32, seed: &mut u64) -> Vec<f32> {
+    (0..n)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            ((*seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * scale
+        })
+        .collect()
+}
+
+fn build_model(dir: &Path, split: bool) -> PathBuf {
+    let mut seed = 0x9E37_79B9_7F4A_7C15;
+    let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    let mat = |t: &mut Vec<_>, name: String, cols: u64, rows: u64, seed: &mut u64| {
+        t.push((
+            name,
+            vec![cols, rows],
+            rand(cols * rows, 1.0 / (cols as f32).sqrt(), seed),
+        ));
+    };
+    let mat_split = |t: &mut Vec<_>,
+                     [fused, a, b]: [String; 3],
+                     cols: u64,
+                     (ra, rb): (u64, u64),
+                     seed: &mut u64| {
+        let data = rand(cols * (ra + rb), 1.0 / (cols as f32).sqrt(), seed);
+        if split {
+            let cut = (cols * ra) as usize;
+            t.push((a, vec![cols, ra], data[..cut].to_vec()));
+            t.push((b, vec![cols, rb], data[cut..].to_vec()));
+        } else {
+            t.push((fused, vec![cols, ra + rb], data));
+        }
+    };
+    let ones = |n: u64| vec![1.0f32; n as usize];
+    let hcd = HC * D;
+    let conv = 2 * NK * DK + NV * DK;
+    mat(&mut t, "token_embd.weight".into(), D, VOCAB, &mut seed);
+    mat(&mut t, "output.weight".into(), D, VOCAB, &mut seed);
+    t.push(("output_hc_norm.weight".into(), vec![hcd], ones(hcd)));
+    mat(
+        &mut t,
+        "output_hc_down.weight".into(),
+        hcd,
+        LOWRANK,
+        &mut seed,
+    );
+    mat(
+        &mut t,
+        "output_hc_up.weight".into(),
+        LOWRANK,
+        hcd,
+        &mut seed,
+    );
+    let ple_rows: u64 = PLE_SIZES.iter().sum();
+    t.push((
+        "per_layer_token_embd.weight".into(),
+        vec![D / 4, ple_rows],
+        rand(D / 4 * ple_rows, 1.0, &mut seed),
+    ));
+    for l in 0..LAYERS {
+        let p = format!("blk.{l}");
+        for m in ["attn", "ffn"] {
+            t.push((format!("{p}.hc_{m}_norm.weight"), vec![hcd], ones(hcd)));
+            mat_split(
+                &mut t,
+                [
+                    format!("{p}.hc_{m}_down_inject.weight"),
+                    format!("{p}.hc_{m}_down.weight"),
+                    format!("{p}.hc_{m}_inject.weight"),
+                ],
+                hcd,
+                (LOWRANK, HC),
+                &mut seed,
+            );
+            mat(
+                &mut t,
+                format!("{p}.hc_{m}_up.weight"),
+                LOWRANK,
+                hcd,
+                &mut seed,
+            );
+        }
+        if l == 3 {
+            mat(
+                &mut t,
+                format!("{p}.attn_q.weight"),
+                D,
+                2 * HEADS * HD,
+                &mut seed,
+            );
+            mat(&mut t, format!("{p}.attn_k.weight"), D, KV * HD, &mut seed);
+            mat(&mut t, format!("{p}.attn_v.weight"), D, KV * HD, &mut seed);
+            mat(
+                &mut t,
+                format!("{p}.attn_output.weight"),
+                HEADS * HD,
+                D,
+                &mut seed,
+            );
+            t.push((format!("{p}.attn_q_norm.weight"), vec![HD], ones(HD)));
+            t.push((format!("{p}.attn_k_norm.weight"), vec![HD], ones(HD)));
+            mat(
+                &mut t,
+                format!("{p}.indexer.q_proj.weight"),
+                D,
+                IDX_HEADS * IDX_DIM,
+                &mut seed,
+            );
+            mat(
+                &mut t,
+                format!("{p}.indexer.k_proj.weight"),
+                D,
+                IDX_DIM,
+                &mut seed,
+            );
+            t.push((
+                format!("{p}.indexer.q_norm.weight"),
+                vec![IDX_DIM],
+                ones(IDX_DIM),
+            ));
+            t.push((
+                format!("{p}.indexer.k_norm.weight"),
+                vec![IDX_DIM],
+                ones(IDX_DIM),
+            ));
+        } else {
+            mat_split(
+                &mut t,
+                [
+                    format!("{p}.attn_qkv_gate.weight"),
+                    format!("{p}.attn_qkv.weight"),
+                    format!("{p}.attn_gate.weight"),
+                ],
+                D,
+                (conv, NV * DK),
+                &mut seed,
+            );
+            mat_split(
+                &mut t,
+                [
+                    format!("{p}.ssm_beta_alpha.weight"),
+                    format!("{p}.ssm_beta.weight"),
+                    format!("{p}.ssm_alpha.weight"),
+                ],
+                D,
+                (NV, NV),
+                &mut seed,
+            );
+            t.push((
+                format!("{p}.ssm_conv1d.weight"),
+                vec![4, conv],
+                rand(4 * conv, 0.5, &mut seed),
+            ));
+            t.push((format!("{p}.ssm_dt.bias"), vec![NV], ones(NV)));
+            t.push((format!("{p}.ssm_a"), vec![NV], vec![-1.0; NV as usize]));
+            t.push((format!("{p}.ssm_norm.weight"), vec![DK], ones(DK)));
+            mat(&mut t, format!("{p}.ssm_out.weight"), NV * DK, D, &mut seed);
+        }
+        if l == 1 {
+            mat(&mut t, format!("{p}.ple_key.weight"), D, hcd, &mut seed);
+            mat(&mut t, format!("{p}.ple_value.weight"), D, D, &mut seed);
+            for n in ["key", "query", "conv"] {
+                t.push((format!("{p}.ple_norm_{n}.weight"), vec![hcd], ones(hcd)));
+            }
+            t.push((
+                format!("{p}.ple_conv1d.weight"),
+                vec![4, hcd],
+                rand(4 * hcd, 0.5, &mut seed),
+            ));
+        }
+        mat(
+            &mut t,
+            format!("{p}.ffn_gate_inp.weight"),
+            D,
+            EXPERTS,
+            &mut seed,
+        );
+        for (n, c, r) in [("gate", D, FF), ("up", D, FF), ("down", FF, D)] {
+            t.push((
+                format!("{p}.ffn_{n}_exps.weight"),
+                vec![c, r, EXPERTS],
+                rand(c * r * EXPERTS, 1.0 / (c as f32).sqrt(), &mut seed),
+            ));
+            mat(&mut t, format!("{p}.ffn_{n}_shexp.weight"), c, r, &mut seed);
+        }
+        t.push((
+            format!("{p}.ffn_gate_inp_shexp.weight"),
+            vec![D],
+            rand(D, 0.1, &mut seed),
+        ));
+    }
+    let mut offs = vec![0u64];
+    PLE_SIZES
+        .iter()
+        .for_each(|s| offs.push(offs.last().unwrap() + s));
+    offs.pop();
+    let a = |k: &'static str| -> &'static str { k };
+    let meta = vec![
+        ("general.architecture", Meta::Str("qwen4exp")),
+        (a("qwen4exp.block_count"), Meta::U32(LAYERS as u32)),
+        ("qwen4exp.embedding_length", Meta::U32(D as u32)),
+        ("qwen4exp.attention.layer_norm_rms_epsilon", Meta::F32(1e-6)),
+        if split {
+            ("qwen4exp.full_attention_interval", Meta::U32(4))
+        } else {
+            (
+                "qwen4exp.attention.recurrent_layers",
+                Meta::ArrBool(vec![true, true, true, false]),
+            )
+        },
+        ("qwen4exp.attention.head_count", Meta::U32(HEADS as u32)),
+        ("qwen4exp.attention.head_count_kv", Meta::U32(KV as u32)),
+        ("qwen4exp.attention.key_length", Meta::U32(HD as u32)),
+        ("qwen4exp.rope.dimension_count", Meta::U32(8)),
+        ("qwen4exp.rope.freq_base", Meta::F32(10000.0)),
+        ("qwen4exp.ssm.group_count", Meta::U32(NK as u32)),
+        ("qwen4exp.ssm.time_step_rank", Meta::U32(NV as u32)),
+        ("qwen4exp.ssm.state_size", Meta::U32(DK as u32)),
+        ("qwen4exp.ssm.conv_kernel", Meta::U32(4)),
+        ("qwen4exp.expert_count", Meta::U32(EXPERTS as u32)),
+        ("qwen4exp.expert_used_count", Meta::U32(2)),
+        ("qwen4exp.hyper_connection.count", Meta::U32(HC as u32)),
+        (
+            "qwen4exp.hyper_connection.low_rank",
+            Meta::U32(LOWRANK as u32),
+        ),
+        (
+            "qwen4exp.attention.indexer.head_count",
+            Meta::U32(IDX_HEADS as u32),
+        ),
+        (
+            "qwen4exp.attention.indexer.key_length",
+            Meta::U32(IDX_DIM as u32),
+        ),
+        // A budget of 8 tokens, so a 20-token run exercises the sparse selection.
+        ("qwen4exp.attention.indexer.top_k", Meta::U32(8)),
+        (
+            "qwen4exp.attention.compress_ratios",
+            Meta::ArrU32(vec![0, 0, 0, 4]),
+        ),
+        ("qwen4exp.ple.ngram_size", Meta::U32(3)),
+        ("qwen4exp.ple.heads_per_ngram", Meta::U32(2)),
+        (
+            "qwen4exp.embedding_length_per_layer_input",
+            Meta::U32((D / 4) as u32),
+        ),
+        ("qwen4exp.ple.layers", Meta::ArrU32(vec![1])),
+        ("qwen4exp.ple.conv_kernel", Meta::U32(4)),
+        ("qwen4exp.ple.eos_token_id", Meta::U32(1)),
+        (
+            "qwen4exp.ple.head_vocab_sizes",
+            Meta::ArrU64(PLE_SIZES.to_vec()),
+        ),
+        ("qwen4exp.ple.head_offsets", Meta::ArrU64(offs)),
+        (
+            "qwen4exp.ple.layer_multipliers",
+            Meta::ArrU64(vec![7, 11, 13]),
+        ),
+    ];
+    let path = dir.join(if split {
+        "tiny-split.gguf"
+    } else {
+        "tiny.gguf"
+    });
+    write_gguf(&path, &meta, &t);
+    path
+}
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("thetaspool-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(model: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
+    let mut st = model.new_state();
+    tokens
+        .iter()
+        .map(|&t| model.forward(&mut st, t, None).unwrap())
+        .collect()
+}
+
+#[test]
+fn runs_and_is_deterministic_across_cache_budgets() {
+    let dir = tmpdir("det");
+    let path = build_model(&dir, false);
+    let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    // A cache of 1 expert forces a re-read from disk on nearly every use.
+    let small = Model::open(&path, None, 1, 2).unwrap();
+    let big = Model::open(&path, None, 1 << 30, 2).unwrap();
+    let a = run(&small, &tokens);
+    let b = run(&big, &tokens);
+    // Close, not equal: on the GPU, with every expert cached, routing moves to
+    // the GPU and the expert kernels sum in another order.
+    let close = |x: &[Vec<f32>], y: &[Vec<f32>]| {
+        let d = x.iter().flatten().zip(y.iter().flatten());
+        d.map(|(p, q)| (p - q).abs()).fold(0.0, f32::max) < 1e-4
+    };
+    assert!(
+        close(&a, &b),
+        "streamed experts must give the same logits as cached ones"
+    );
+    assert!(a.iter().flatten().all(|x| x.is_finite()));
+    // On CUDA both read each expert once, into VRAM, which then serves it.
+    if small.backend() != "cuda" {
+        assert!(small.experts.stats().misses > big.experts.stats().misses);
+    }
+    // All experts read up front: same logits, and decoding never misses.
+    let mut all = Model::open(&path, None, 1, 2).unwrap();
+    all.experts.load_all().unwrap();
+    assert!(close(&run(&all, &tokens), &a));
+    assert_eq!(all.experts.stats().misses, 0);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn prompt_state_snapshot_resumes_exactly() {
+    let dir = tmpdir("snap");
+    let path = build_model(&dir, false);
+    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    model.force_cpu();
+    let prefix: Vec<u32> = (0..13).map(|i| (i * 5 + 2) % VOCAB as u32).collect();
+    let turn = [4u32, 9, 1, 30, 22];
+
+    let mut st = model.new_state();
+    for &t in &prefix {
+        model.forward(&mut st, t, None).unwrap();
+    }
+    let snapshot = st.clone();
+    let first: Vec<_> = turn
+        .iter()
+        .map(|&t| model.forward(&mut st, t, None).unwrap())
+        .collect();
+    let mut resumed = snapshot.clone();
+    let second: Vec<_> = turn
+        .iter()
+        .map(|&t| model.forward(&mut resumed, t, None).unwrap())
+        .collect();
+    assert_eq!(first, second);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn batched_prompt_matches_token_by_token() {
+    let dir = tmpdir("batch");
+    let path = build_model(&dir, false);
+    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    model.force_cpu();
+    let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    let one = run(&model, &tokens);
+    let mut st = model.new_state();
+    model.forward_batch(&mut st, &tokens[..9], None).unwrap();
+    let last = model.forward_batch(&mut st, &tokens[9..], None).unwrap();
+    assert_eq!(&last, one.last().unwrap());
+    // Decoding continues identically after a batched prefill.
+    let mut seq = model.new_state();
+    tokens.iter().for_each(|&t| {
+        model.forward(&mut seq, t, None).unwrap();
+    });
+    assert_eq!(
+        model.forward(&mut st, 7, None).unwrap(),
+        model.forward(&mut seq, 7, None).unwrap()
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn verify_keeps_only_accepted_drafts() {
+    let dir = tmpdir("verify");
+    let path = build_model(&dir, false);
+    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    model.force_cpu();
+    let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    let want = run(&model, &tokens);
+    let wrong = |t: u32| (t + 1) % VOCAB as u32;
+    // (drafts after tokens[9], how many the "trunk" agrees with)
+    for (drafts, ok) in [
+        (vec![tokens[10], tokens[11], wrong(tokens[12])], 2),
+        (vec![wrong(tokens[10])], 0),
+        (vec![tokens[10], tokens[11], tokens[12]], 3),
+    ] {
+        let mut st = model.new_state();
+        model.forward_batch(&mut st, &tokens[..9], None).unwrap();
+        let mut seen = vec![];
+        let mut pick = |lg: &[f32]| {
+            seen.push(lg.to_vec());
+            tokens[10 + seen.len() - 1]
+        };
+        let got = model
+            .verify(&mut st, tokens[9], &drafts, &mut pick, &|_| false)
+            .unwrap();
+        assert_eq!(got, tokens[10..11 + ok]);
+        assert_eq!(seen, want[9..10 + ok]);
+        // The state holds exactly the kept tokens: decoding continues as if sequential.
+        assert_eq!(st.pos, 10 + ok);
+        assert_eq!(
+            model.forward(&mut st, tokens[10 + ok], None).unwrap(),
+            want[10 + ok]
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn gpu_matches_cpu() {
+    let dir = tmpdir("gpu");
+    let path = build_model(&dir, false);
+    let gpu = Model::open(&path, None, 1 << 30, 2).unwrap();
+    if gpu.backend() == "cpu" {
+        eprintln!("no usable GPU; skipped");
+        return;
+    }
+    let mut cpu = Model::open(&path, None, 1 << 30, 2).unwrap();
+    cpu.force_cpu();
+    let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let (a, b) = (run(&gpu, &tokens), run(&cpu, &tokens));
+    for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+        assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn failed_expert_load_is_retried() {
+    let dir = tmpdir("retry");
+    let path = build_model(&dir, false);
+    let bytes = std::fs::read(&path).unwrap();
+    let model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    // The experts are gone from disk: the load fails...
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    assert!(model.experts.get(0, &[0]).is_err());
+    // ...and once they are back it is read again, not the cached error.
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(model.experts.get(0, &[0]).is_ok());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn split_matches_fused() {
+    let dir = tmpdir("split");
+    let fused_path = build_model(&dir, false);
+    let split_path = build_model(&dir, true);
+    let mut fused = Model::open(&fused_path, None, 1 << 30, 2).unwrap();
+    let mut split = Model::open(&split_path, None, 1 << 30, 2).unwrap();
+    assert_eq!(fused.cfg.is_linear, split.cfg.is_linear);
+    fused.force_cpu();
+    split.force_cpu();
+    let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let (a, b) = (run(&fused, &tokens), run(&split, &tokens));
+    for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+        assert!((x - y).abs() < 1e-4 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn gpu_matches_cpu_split() {
+    let dir = tmpdir("gpu-split");
+    let path = build_model(&dir, true);
+    let gpu = Model::open(&path, None, 1 << 30, 2).unwrap();
+    if gpu.backend() == "cpu" {
+        eprintln!("no usable GPU; skipped");
+        return;
+    }
+    let mut cpu = Model::open(&path, None, 1 << 30, 2).unwrap();
+    cpu.force_cpu();
+    let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let (a, b) = (run(&gpu, &tokens), run(&cpu, &tokens));
+    for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+        assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}

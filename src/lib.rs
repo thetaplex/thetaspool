@@ -1,0 +1,16 @@
+//! ThetaSpool: run large sparse Mixture-of-Experts models on low-RAM machines
+//! by streaming expert weights from SSD.
+
+#[cfg(feature = "cuda")]
+pub mod cuda;
+pub mod experts;
+pub mod gguf;
+pub mod io;
+#[cfg(target_os = "macos")]
+pub mod metal;
+pub mod quant;
+pub mod server;
+pub mod store;
+pub mod tokenizer;
+
+pub mod model;

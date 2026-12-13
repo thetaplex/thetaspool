@@ -8,6 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Vulkan backend (`--features vulkan`) for Intel Iris Xe, AMD and Qualcomm Adreno GPUs: Q8_0 and Q4_K trunk matrices run on the GPU; the loader is opened at run time (ADR 17).
 - Metal: Qwen3.8-Flash-Next runs on the GPU: split tensors and Q5_K weights have GPU kernels.
 - CUDA: split tensors on the Qwen4 layer path; the older per-op path hands split files to the CPU.
 - Qwen3.8-Flash-Next (177B, about 6B active, `qwen4exp`) runs on the CPU; the loader accepts split tensors (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`, `hc_*_down` + `hc_*_inject`) besides the fused ones, and takes the layer kinds from `full_attention_interval` when `attention.recurrent_layers` is missing (ADR 16).

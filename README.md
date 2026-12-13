@@ -82,7 +82,8 @@ just setup
 
 On Apple silicon ThetaSpool uses the GPU (Metal) automatically; on Linux and
 Windows with an NVIDIA GPU, build with `cargo build --release --features cuda`
-to use CUDA. Other machines use the CPU, and `--cpu` forces the CPU. ThetaSpool sizes its expert memory from
+to use CUDA. For Intel Iris Xe, AMD Radeon and Qualcomm Adreno GPUs, build with
+`--features vulkan` (early: part of the work runs on the GPU). Other machines use the CPU, and `--cpu` forces the CPU. ThetaSpool sizes its expert memory from
 the memory free at start: when every expert fits, it reads them all into RAM and
 pins them there, so nothing streams. For memory settings on 8 and 16 GB machines, faster
 replies with Qwen4's MTP file, and connecting agents, see

@@ -22,6 +22,13 @@ check:
     cargo check --target x86_64-unknown-linux-gnu
     cargo check --features cuda --target x86_64-unknown-linux-gnu
     cargo check --target x86_64-pc-windows-msvc
+    cargo check --features vulkan --target x86_64-pc-windows-msvc
+    cargo check --features vulkan --target aarch64-pc-windows-msvc
+
+# Compile the Vulkan shaders to the checked-in SPIR-V (needs glslangValidator)
+shaders:
+    glslangValidator -V --target-env vulkan1.1 -DQ8_0 -o src/vulkan/matvec_q8_0.spv src/vulkan/matvec.comp
+    glslangValidator -V --target-env vulkan1.1 -DQ4K -o src/vulkan/matvec_q4k.spv src/vulkan/matvec.comp
 
 # Generate text: just run path/to/model.gguf "Your prompt"
 run model prompt="Write a haiku about SSDs.":

@@ -1,0 +1,138 @@
+// Quantised matrix times f32 vectors for the Vulkan backend (ADR 17).
+// Compile once per weight type, see `just shaders`:
+//   -DQ8_0  ggml Q8_0 (34-byte blocks of 32 weights)
+//   -DQ4K   ggml Q4_K (144-byte blocks of 256 weights)
+//
+// y[t * rows + r] = sum_c W[r, c] * x[t * cols + c]
+//
+// One workgroup of 64 threads per row and per NT tokens; each thread takes
+// every 64th run of 32 weights, unpacks it once and dots it with NT tokens.
+// Weights are read as 32-bit words so the shader needs no 8- or 16-bit
+// storage extension; the buffer is padded so a word read past the end of an
+// unaligned Q8_0 row stays inside it.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform P {
+    uint rows;
+    uint cols;
+    uint row_bytes;
+    uint ntok;
+} p;
+
+#define NT 8
+#define WG 64
+
+shared float red[WG][NT];
+
+// The 32-bit little-endian word at byte offset `o`, any alignment.
+uint word_at(uint o) {
+    uint i = o >> 2;
+    uint s = (o & 3u) * 8u;
+    if (s == 0u) {
+        return w[i];
+    }
+    return (w[i] >> s) | (w[i + 1u] << (32u - s));
+}
+
+// The f16 at even byte offset `o`, widened.
+float half_at(uint o) {
+    uint v = (w[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(v).x;
+}
+
+uint byte_at(uint o) {
+    return (w[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+    if (row >= p.rows) {
+        return; // the whole workgroup, before any barrier
+    }
+    uint t0 = gl_WorkGroupID.y * NT;
+    uint nt = min(uint(NT), p.ntok - t0);
+    uint tid = gl_LocalInvocationID.x;
+    uint units = p.cols / 32u;
+    uint base = row * p.row_bytes;
+
+    float acc[NT];
+    for (uint t = 0u; t < NT; t++) {
+        acc[t] = 0.0;
+    }
+
+    for (uint u = tid; u < units; u += WG) {
+        float q[32];
+#if defined(Q8_0)
+        uint o = base + u * 34u;
+        float d = half_at(o);
+        for (uint i = 0u; i < 8u; i++) {
+            uint v = word_at(o + 2u + 4u * i);
+            for (uint k = 0u; k < 4u; k++) {
+                q[4u * i + k] = d * float(int(v << (24u - 8u * k)) >> 24);
+            }
+        }
+#elif defined(Q4K)
+        // Sub-block j of block b: 32 weights, one 6-bit scale and minimum.
+        uint b = u >> 3;
+        uint j = u & 7u;
+        uint o = base + b * 144u;
+        float d = half_at(o);
+        float dmin = half_at(o + 2u);
+        uint sc;
+        uint mn;
+        if (j < 4u) {
+            sc = byte_at(o + 4u + j) & 63u;
+            mn = byte_at(o + 8u + j) & 63u;
+        } else {
+            uint a = byte_at(o + 8u + j);
+            sc = (a & 0xFu) | ((byte_at(o + j) >> 6) << 4);
+            mn = (a >> 4) | ((byte_at(o + 4u + j) >> 6) << 4);
+        }
+        float ds = d * float(sc);
+        float dm = dmin * float(mn);
+        uint qo = o + 16u + 32u * (j >> 1);
+        uint sh = (j & 1u) * 4u;
+        for (uint i = 0u; i < 8u; i++) {
+            uint v = w[(qo >> 2) + i];
+            for (uint k = 0u; k < 4u; k++) {
+                q[4u * i + k] = ds * float((v >> (8u * k + sh)) & 0xFu) - dm;
+            }
+        }
+#else
+#error "define Q8_0 or Q4K"
+#endif
+        uint xo = u * 32u;
+        for (uint t = 0u; t < NT; t++) {
+            if (t < nt) {
+                uint xb = (t0 + t) * p.cols + xo;
+                float s = 0.0;
+                for (uint i = 0u; i < 32u; i++) {
+                    s += q[i] * x[xb + i];
+                }
+                acc[t] += s;
+            }
+        }
+    }
+
+    for (uint t = 0u; t < NT; t++) {
+        red[tid][t] = acc[t];
+    }
+    barrier();
+    for (uint s = WG / 2u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            for (uint t = 0u; t < NT; t++) {
+                red[tid][t] += red[tid + s][t];
+            }
+        }
+        barrier();
+    }
+    if (tid < nt) {
+        y[(t0 + tid) * p.rows + row] = red[0][tid];
+    }
+}

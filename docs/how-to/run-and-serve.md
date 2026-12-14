@@ -98,6 +98,17 @@ RAM or the SSD. `THETASPOOL_VRAM_GB` caps the VRAM it uses.
 cargo build --release --features cuda
 ```
 
+On other GPUs (Intel Iris Xe and Arc, AMD Radeon, Qualcomm Adreno), build with
+the `vulkan` feature. It needs only the GPU's normal driver at run time, which
+includes Vulkan on current Windows and Linux. ThetaSpool then says
+`backend: vulkan` and runs the Q8_0 and Q4_K trunk matrices on the GPU; other
+work stays on the CPU (ADR 17). `THETASPOOL_VULKAN_GB` caps the memory the
+weights take on the GPU, and `THETASPOOL_VULKAN=0` turns it off.
+
+```bash
+cargo build --release --features vulkan
+```
+
 ## Faster replies with MTP (Qwen4)
 
 Qwen4 ships a small draft block in a separate file. With it, ThetaSpool drafts

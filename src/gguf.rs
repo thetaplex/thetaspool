@@ -374,11 +374,15 @@ pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
     }
 }
 
-/// The `.gguf` files in `dir`, sorted.
+/// The `.gguf` files in `dir`, sorted, skipping hidden files.
 fn gguf_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+        })
         .collect();
     v.sort();
     Ok(v)
@@ -567,6 +571,7 @@ mod tests {
         for f in [
             "A-00001-of-00002.gguf",
             "A-00002-of-00002.gguf",
+            "._A-00001-of-00002.gguf",
             "mtp-A.gguf",
             "B.gguf",
         ] {

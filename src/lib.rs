@@ -12,5 +12,7 @@ pub mod quant;
 pub mod server;
 pub mod store;
 pub mod tokenizer;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 pub mod model;

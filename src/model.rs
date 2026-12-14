@@ -393,6 +393,8 @@ pub struct Model {
     /// The CUDA GPU, when an NVIDIA GPU, its driver and NVRTC are found.
     #[cfg(feature = "cuda")]
     cuda: Option<Arc<crate::cuda::Cuda>>,
+    #[cfg(feature = "vulkan")]
+    vulkan: Option<crate::vulkan::Vulkan>,
     pub cfg: Config,
     pub g: Gguf,
     pub experts: ExpertCache,
@@ -459,6 +461,8 @@ impl Model {
             }),
             #[cfg(feature = "cuda")]
             cuda: crate::cuda::Cuda::new(expert_bytes, trunk).map(Arc::new),
+            #[cfg(feature = "vulkan")]
+            vulkan: crate::vulkan::Vulkan::new(),
             cfg,
             g,
             experts,
@@ -466,7 +470,7 @@ impl Model {
         })
     }
 
-    /// The compute backend in use: `"metal"` or `"cpu"`.
+    /// The compute backend in use: `"metal"`, `"cuda"`, `"vulkan"` or `"cpu"`.
     pub fn backend(&self) -> &'static str {
         #[cfg(target_os = "macos")]
         if self.gpu.is_some() {
@@ -475,6 +479,10 @@ impl Model {
         #[cfg(feature = "cuda")]
         if self.cuda.is_some() {
             return "cuda";
+        }
+        #[cfg(feature = "vulkan")]
+        if self.vulkan.is_some() {
+            return "vulkan";
         }
         "cpu"
     }
@@ -488,6 +496,10 @@ impl Model {
         #[cfg(feature = "cuda")]
         {
             self.cuda = None;
+        }
+        #[cfg(feature = "vulkan")]
+        {
+            self.vulkan = None;
         }
     }
 
@@ -516,6 +528,10 @@ impl Model {
         }
         #[cfg(feature = "cuda")]
         if let Some(y) = self.cuda.as_ref().and_then(|c| c.matmul(&m, xs)) {
+            return y;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(y) = self.vulkan.as_ref().and_then(|v| v.matmul(&m, xs)) {
             return y;
         }
         m.matmul(xs)

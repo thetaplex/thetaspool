@@ -60,6 +60,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- A model folder on an exFAT or FAT drive no longer fails with "holds several models": hidden files such as macOS `._*.gguf` metadata are skipped.
 - CUDA: experts dropped from VRAM are no longer copied back to RAM; restarts keep the model in the page cache (Qwen3.8-Flash-Next on a T4: restart reply 1.6 → 3.0 tok/s).
 - Linux: weight mappings no longer use `MADV_RANDOM`, which made the kernel evict the trunk under a streaming expert cache; the trunk is prefetched instead.
 - `run` renders Qwen4 prompts with the GGUF's chat template; it used a hand-built prompt without the template's system turn.

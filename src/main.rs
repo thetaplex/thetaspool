@@ -349,7 +349,9 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
                 trunk = trunk.saturating_sub(n);
                 locked = n > 0;
             }
-            Err(e) => eprintln!("trunk lock failed ({e}); continuing without it"),
+            Err(e) => eprintln!(
+                "trunk lock failed ({e}); continuing without it. To fix, raise the memory-lock limit: see docs/how-to/run-and-serve.md#choose-memory-settings"
+            ),
         }
     }
     let budget = gb(a, trunk);

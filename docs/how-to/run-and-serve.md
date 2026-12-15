@@ -81,9 +81,14 @@ On the CPU, ThetaSpool locks the trunk in memory, so the OS does not evict it
 and read it again for each token. The first line on stderr then ends with
 `trunk locked`. The lock needs a memory-lock limit of about 3 GB. Many Linux
 systems allow only 8 MB, and then ThetaSpool prints `trunk lock failed` and
-continues without the lock. To raise the limit for one shell, run
-`sudo prlimit --pid $$ --memlock=unlimited` before you start ThetaSpool.
-`--no-lock` turns the lock off.
+continues without the lock. Raise the limit in one of these ways:
+
+- For one shell: run `sudo prlimit --pid $$ --memlock=unlimited`, then start
+  ThetaSpool from that shell.
+- For all your sessions: add the line `<your-user> - memlock 4194304` (KB) to
+  `/etc/security/limits.conf`, then log out and log in again.
+
+Check the limit with `ulimit -l`. `--no-lock` turns the lock off.
 
 ## GPU or CPU
 

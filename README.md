@@ -44,6 +44,10 @@ cd thetaspool
 just setup
 ```
 
+On Linux with 16 GB of RAM or less, raise the memory-lock limit, so that
+ThetaSpool can keep the model trunk in memory. See
+[Choose memory settings](docs/how-to/run-and-serve.md#choose-memory-settings).
+
 ## Quickstart
 
 1. Download a model into `models/<name>` with the

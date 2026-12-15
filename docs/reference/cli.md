@@ -12,7 +12,7 @@ in the local cache (`owner/repo`, or `owner/repo:QUANT` to pick one of several f
 |---|---|---|
 | `-p TEXT` | `Write a haiku about SSDs.` | Prompt |
 | `-n N` | 128 | Maximum new tokens |
-| `--budget-gb GB` | memory free at start less 5 GB, at least 3 (within a cgroup limit) | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
+| `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB, at least 1 (within a cgroup limit) | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
 | `--cpu` | off | Run on the CPU even where a Metal GPU is found (macOS) |
 | `--threads N` | performance cores on Apple silicon, else all CPUs | Compute threads (all commands) |
 | `--batch N` | 2048 on the GPU, 4096 on the CPU | Prompt tokens processed together |

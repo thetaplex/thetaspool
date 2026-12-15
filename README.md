@@ -16,9 +16,9 @@ A model such as Qwen4-35B-A3B stores about 33 GB at 4 bits but touches only
 about 3 B parameters per token. With mmap, the OS pages weights in and out
 without knowing which ones are experts. ThetaSpool instead:
 
-- reads each missing expert in one large uncached read (1.77 MB for Qwen4 Q4_K),
+- reads only the experts that a token uses (1.77 MB each for Qwen4 Q4_K),
 - keeps the most recently used experts in a cache with a fixed byte budget,
-- stops the OS page cache from competing for the same RAM.
+- on the CPU, locks the trunk in memory, so the OS does not evict it.
 
 ## Status
 
@@ -119,10 +119,6 @@ See [docs/reference/cli.md](docs/reference/cli.md) for every option.
 - [Architecture decisions](docs/adr/)
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
-
-## Acknowledgements
-
-The Qwen4 implementation follows the mlx-lm reference port.
 
 ## License
 

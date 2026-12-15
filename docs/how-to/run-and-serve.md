@@ -67,7 +67,7 @@ the cache size plus 3.5 GB, plus the saved conversation states of `serve`.
 | 32 GB and more | default | default |
 
 Without `--budget-gb`, the cache is the memory free at start less the trunk and
-1 GB, at least 1 GB; inside a container the memory limit bounds it. For `serve`
+0.5 GB, at least 1 GB; inside a container the memory limit bounds it. For `serve`
 on small machines, leave room for the saved states with a smaller budget. When every expert fits
 (18.1 GB for Qwen4, 10.2 GB for gpt-oss), ThetaSpool reads them all at start
 and pins them in RAM, and the first line on stderr says `all experts in RAM`.
@@ -76,6 +76,14 @@ least the experts' size, such as `--budget-gb 19`; close other programs first,
 or they will be pushed into swap. On 8 GB, keep `--states 1` for long agent
 sessions: each saved state of a 17k-token conversation takes about 0.6 GB.
 Measured numbers are in [the benchmark report](../reference/benchmarks/2026-12-08-m3-pro.md).
+
+On the CPU, ThetaSpool locks the trunk in memory, so the OS does not evict it
+and read it again for each token. The first line on stderr then ends with
+`trunk locked`. The lock needs a memory-lock limit of about 3 GB. Many Linux
+systems allow only 8 MB, and then ThetaSpool prints `trunk lock failed` and
+continues without the lock. To raise the limit for one shell, run
+`sudo prlimit --pid $$ --memlock=unlimited` before you start ThetaSpool.
+`--no-lock` turns the lock off.
 
 ## GPU or CPU
 
@@ -169,8 +177,12 @@ Tips for agents:
   shows how many were reused.
 - `reasoning_effort` controls thinking: `off` for Qwen4 gives the quickest
   turns; gpt-oss takes `low`, `medium` or `high`.
-- Reading new text is the slow part on 8 GB (about 14 tokens/s on 4 CPU cores),
-  so tools that return short outputs keep turns fast.
+- Reading new text is the slow part on 8 GB: each prompt reads most of the
+  model's experts from disk, so its speed follows the disk, from 1.4–2 tokens/s
+  with a 0.4 GB/s disk to 13–14 tokens/s with a 4.7 GB/s one
+  ([8 GB agent turns](../reference/benchmarks/2026-12-14-8gb-agent-turns.md),
+  [M3 Pro](../reference/benchmarks/2026-12-08-m3-pro.md)). Tools that return
+  short outputs keep turns fast.
 
 To time agent turns on your machine:
 

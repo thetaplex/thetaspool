@@ -402,6 +402,8 @@ pub struct Stats {
     pub completion_tokens: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
+    pub expert_prompt_bytes: u64,
+    pub expert_reply_bytes: u64,
     pub drafted: usize,
     pub accepted: usize,
     pub finish: &'static str,
@@ -450,6 +452,7 @@ impl Engine {
             ..Default::default()
         };
         let t0 = Instant::now();
+        let b0 = self.model.experts.stats().loaded_bytes;
         let (mut st, done) = match self.cache.lookup(&ids) {
             Some(x) => x,
             None => (self.model.new_state(), 0),
@@ -474,6 +477,8 @@ impl Engine {
             None => self.prefill(&mut st, &ids[done..])?,
         };
         s.prefill_s = t0.elapsed().as_secs_f64();
+        let b1 = self.model.experts.stats().loaded_bytes;
+        s.expert_prompt_bytes = b1 - b0;
 
         let t1 = Instant::now();
         let mut out = Vec::new();
@@ -530,6 +535,7 @@ impl Engine {
         }
         s.completion_tokens = out.len();
         s.decode_s = t1.elapsed().as_secs_f64();
+        s.expert_reply_bytes = self.model.experts.stats().loaded_bytes - b1;
         Ok((text, s))
     }
 
@@ -623,7 +629,7 @@ impl Engine {
             "prompt_tokens_details": {"cached_tokens": stats.cached_tokens},
         });
         eprintln!(
-            "chat: {} prompt tokens ({} cached) in {:.1}s, {} generated in {:.1}s ({}/{} drafts accepted), {} tool calls, cache {:.0} MB",
+            "chat: {} prompt tokens ({} cached) in {:.1}s, {} generated in {:.1}s ({}/{} drafts accepted), {} tool calls, cache {:.0} MB, experts read {:.2} GB prompt / {:.2} GB reply",
             stats.prompt_tokens,
             stats.cached_tokens,
             stats.prefill_s,
@@ -632,8 +638,15 @@ impl Engine {
             stats.accepted,
             stats.drafted,
             calls.len(),
-            self.cache.bytes() as f64 / 1e6
+            self.cache.bytes() as f64 / 1e6,
+            stats.expert_prompt_bytes as f64 / 1e9,
+            stats.expert_reply_bytes as f64 / 1e9
         );
+        if std::env::var_os("THETASPOOL_PROFILE").is_some() {
+            for (label, secs) in crate::model::profile_report() {
+                eprintln!("  {label:<20} {secs:>8.3} s");
+            }
+        }
         if let Some(sse) = sse.as_mut() {
             // Whatever the stream held back (a partial tag), then the calls.
             send_new(

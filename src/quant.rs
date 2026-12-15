@@ -390,6 +390,10 @@ impl<'a> QMatrix<'a> {
     /// of `xs` while it sits in cache. Same per-row arithmetic as `matvec`.
     pub fn matmul(&self, xs: &[impl AsRef<[f32]> + Sync]) -> Vec<Vec<f32>> {
         let t = xs.len();
+        // One chunk's activations stay in cache across all weight tiles.
+        if t > 512 {
+            return xs.chunks(512).flat_map(|c| self.matmul(c)).collect();
+        }
         let q8 = int_path(self.ty);
         if t == 1 {
             let mut y = vec![0.0; self.rows];

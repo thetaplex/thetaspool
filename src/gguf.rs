@@ -414,34 +414,69 @@ impl Gguf {
         Ok(g)
     }
 
-    /// Prefetch trunk tensors so fault-time readahead does not pull in
-    /// neighbouring expert data, without disabling reclaim recency.
-    #[cfg(target_os = "linux")]
-    fn prefetch_trunk(&self, only_shard: Option<usize>) {
+    /// Page-aligned `(shard, start, end)` byte ranges of the trunk tensors
+    /// (those every token reads), optionally of one shard only.
+    #[cfg(unix)]
+    fn trunk_ranges(&self, only_shard: Option<usize>) -> Vec<(usize, usize, usize)> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page = if page > 0 { page as usize } else { 4096 };
+        // As `trunk_bytes`: embedding tables are read a row at a time.
+        let tied = !self.tensors.contains_key("output.weight");
+        let mut v = Vec::new();
         for (name, t) in &self.tensors {
-            if only_shard.is_some_and(|s| t.shard != s) || t.nbytes == 0 {
-                continue;
-            }
-            // As `trunk_bytes`: embedding tables are read a row at a time.
-            let tied = !self.tensors.contains_key("output.weight");
-            if name.contains("_exps.")
+            if only_shard.is_some_and(|s| t.shard != s)
+                || t.nbytes == 0
+                || name.contains("_exps.")
                 || name.ends_with("per_layer_token_embd.weight")
                 || (!tied && name == "token_embd.weight")
             {
                 continue;
             }
-            let map = &self.maps[t.shard];
             let start = (t.offset as usize / page) * page;
             let end = ((t.offset + t.nbytes) as usize)
                 .div_ceil(page)
                 .saturating_mul(page)
-                .min(map.len());
+                .min(self.maps[t.shard].len());
             if end > start {
-                let _ = map.advise_range(memmap2::Advice::WillNeed, start, end - start);
+                v.push((t.shard, start, end));
             }
         }
+        v
+    }
+
+    /// Prefetch trunk tensors so fault-time readahead does not pull in
+    /// neighbouring expert data, without disabling reclaim recency.
+    #[cfg(target_os = "linux")]
+    fn prefetch_trunk(&self, only_shard: Option<usize>) {
+        for (shard, start, end) in self.trunk_ranges(only_shard) {
+            let _ = self.maps[shard].advise_range(memmap2::Advice::WillNeed, start, end - start);
+        }
+    }
+
+    /// Lock the trunk tensors in RAM and return the bytes locked. Under memory
+    /// pressure the page cache evicts trunk pages and reads them again for
+    /// every token; locked pages stay. May need a higher `RLIMIT_MEMLOCK`
+    /// (`ulimit -l`). On failure nothing stays locked.
+    #[cfg(unix)]
+    pub fn lock_trunk(&self) -> io::Result<u64> {
+        let mut done: Vec<(*const u8, usize)> = Vec::new();
+        for (shard, start, end) in self.trunk_ranges(None) {
+            let ptr = unsafe { self.maps[shard].as_ptr().add(start) };
+            if unsafe { libc::mlock(ptr.cast(), end - start) } != 0 {
+                let e = io::Error::last_os_error();
+                for (p, n) in done {
+                    unsafe { libc::munlock(p.cast(), n) };
+                }
+                return Err(e);
+            }
+            done.push((ptr, end - start));
+        }
+        Ok(done.iter().map(|&(_, n)| n as u64).sum())
+    }
+
+    #[cfg(not(unix))]
+    pub fn lock_trunk(&self) -> io::Result<u64> {
+        Ok(0)
     }
 
     /// Open a model: see [`resolve`] for what `path` may be.

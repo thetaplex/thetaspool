@@ -549,13 +549,7 @@ impl Engine {
         let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
         normalize_messages(&mut messages);
         let tools = req.get("tools").cloned().unwrap_or(json!([]));
-        let mut opts = req
-            .get("chat_template_kwargs")
-            .cloned()
-            .unwrap_or(json!({}));
-        if let Some(e) = req.get("reasoning_effort").filter(|v| !v.is_null()) {
-            opts["reasoning_effort"] = e.clone();
-        }
+        let opts = template_opts(req);
         let prompt = self.template.render(&messages, &tools, &opts)?;
         let thinking = opens_thinking(&prompt);
         let max_tokens = req
@@ -680,6 +674,23 @@ impl Engine {
                   "usage": usage}),
         )
     }
+}
+
+/// Build chat template options from a `/v1/chat/completions` request,
+/// mapping OpenAI's `reasoning_effort: "none"` to `"off"`.
+fn template_opts(req: &Value) -> Value {
+    let mut opts = req
+        .get("chat_template_kwargs")
+        .cloned()
+        .unwrap_or(json!({}));
+    if let Some(e) = req.get("reasoning_effort").filter(|v| !v.is_null()) {
+        opts["reasoning_effort"] = if e.as_str() == Some("none") {
+            json!("off")
+        } else {
+            e.clone()
+        };
+    }
+    opts
 }
 
 /// Extract plain text from a message's `content` (string or OpenAI content-part array).
@@ -1156,5 +1167,25 @@ mod tests {
         let before = single.clone();
         normalize_messages(&mut single);
         assert_eq!(single, before);
+    }
+
+    #[test]
+    fn maps_reasoning_effort_none_to_off() {
+        assert_eq!(
+            template_opts(&json!({"reasoning_effort": "none"})),
+            json!({"reasoning_effort": "off"})
+        );
+        assert_eq!(
+            template_opts(&json!({"reasoning_effort": "high"})),
+            json!({"reasoning_effort": "high"})
+        );
+        assert_eq!(
+            template_opts(&json!({
+                "chat_template_kwargs": {"enable_thinking": false},
+                "reasoning_effort": "none"
+            })),
+            json!({"enable_thinking": false, "reasoning_effort": "off"})
+        );
+        assert_eq!(template_opts(&json!({"reasoning_effort": null})), json!({}));
     }
 }

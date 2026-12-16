@@ -1,0 +1,40 @@
+schema: spec-driven
+
+context: |
+  Project: ThetaSpool (crate `thetaspool`). Runs large sparse Mixture-of-Experts GGUF models on
+  low-RAM machines by streaming expert weights from SSD into a byte-budgeted cache.
+
+  Goal: a capable coding agent (`thetaspool serve` + an OpenAI-compatible agent tool) on 16 GB and
+  8 GB laptops with Intel or AMD integrated GPUs. The metric is time per agent turn (prompt
+  processing of tool output, reply, waiting on disk), measured with scripts/agent_bench.py.
+  Use the GPU (Vulkan on these laptops) where it is faster, the CPU otherwise; CPU paths stay first-class.
+
+  Constraints:
+    - One Rust engine for macOS, Linux and Windows. Platform code only in the I/O layer
+      (src/io.rs), run-time-selected SIMD, and GPU backends behind cargo features.
+    - Weights are GGUF only, standard quants (ggml-org Qwen4-35B-A3B Q4_K_M is the reference file).
+      No MLX, no non-standard quants.
+    - Greedy output must not change: CPU and GPU paths match (tests/synthetic.rs), batch == single.
+    - Benchmarks run on one real machine per profile (AWS c7gd/c7i/c7a .xlarge = 8 GB, .2xlarge =
+      16 GB, local NVMe), never a memory-capped bigger box. No AWS instance has an integrated GPU,
+      so Vulkan speed on laptops is unverified until measured on one.
+    - Ask before launching AWS instances, downloading models, or pushing.
+    - Already tried, no gain: alternative cache policies (ARC/2Q/LFU within 1 pt of LRU).
+    - Early (speculative) fetch of the next layer's experts lost where the disk was saturated
+      (Qwen3.8-Flash-Next on Graviton and Metal): bandwidth-bound runs need fewer bytes read, not
+      latency hiding. Qwen4 cold from a 10 Gb/s USB SSD on Metal (--budget-gb 12, 2026-12-14):
+      reply +4.7% (10.19 vs 9.73 tok/s), prompt -11%, +11% bytes read: a small decode-only gain.
+      On an 8 GB Graviton (CPU, default 4.5 GB cache, 2026-12-14) it lost badly: reply -33..-45%,
+      +35% bytes read, agent turns 99.8 vs 84.7 s. Do not retry on small machines.
+    - Public docs never mention or compare with other inference engines.
+    - Design decisions are ADRs in docs/adr/NNNN-*.md (Nygard), immutable once accepted.
+    - Code edits are executed by Gemini Neon through `agy`; Claude reviews, builds and tests.
+
+rules:
+  proposal:
+    - Name the machine profile(s) the change targets and the expected effect on agent-turn time.
+    - List approaches considered and why the rejected ones lose.
+  specs:
+    - Scenarios state measurable outcomes (tok/s, bytes read, identical greedy output) where they apply.
+  tasks:
+    - Include the benchmark run on the target profile and the correctness checks that must pass.

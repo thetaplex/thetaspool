@@ -120,6 +120,11 @@ impl ExpertStore {
         })
     }
 
+    /// Bytes read from the file for one expert of `layer`.
+    fn layer_expert_bytes(&self, layer: usize) -> u64 {
+        self.layers[layer].iter().flatten().map(|x| x.stride).sum()
+    }
+
     /// Bytes of all experts of all layers.
     pub fn total_bytes(&self) -> usize {
         let per_expert: u64 = self
@@ -175,6 +180,10 @@ impl Pending {
 struct Entry {
     cell: Cell,
     last_used: u64,
+    /// 0 = normal; else the id of the sweep that loaded it.
+    sweep: u64,
+    /// Loaded ahead by a prefetch during a sweep and not used yet.
+    waiting: bool,
 }
 
 #[derive(Default)]
@@ -183,6 +192,25 @@ struct Inner {
     tick: u64,
     hits: u64,
     misses: u64,
+    loaded_bytes: u64,
+    /// Id of the sweep in progress; 0 = none.
+    sweep: u64,
+    /// Last sweep id handed out.
+    sweeps: u64,
+}
+
+/// Ends its sweep when dropped.
+pub struct Sweep<'a>(&'a ExpertCache);
+
+impl Drop for Sweep<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.sweep = 0;
+        // A sweep that ends early (error path) must not leave entries protected forever.
+        for e in inner.map.values_mut() {
+            e.waiting = false;
+        }
+    }
 }
 
 /// LRU cache of experts with a byte budget. Loads run on a dedicated I/O pool so
@@ -198,6 +226,7 @@ pub struct ExpertCache {
 pub struct Stats {
     pub hits: u64,
     pub misses: u64,
+    pub loaded_bytes: u64,
     pub resident: usize,
 }
 
@@ -283,11 +312,22 @@ impl ExpertCache {
         Ok(locked)
     }
 
+    /// Start a sweep: one pass over most experts (a big prompt). The sweep keeps
+    /// the working set from before the pass and cycles its own loads through the
+    /// rest of the cache. Sweeps do not nest.
+    pub fn sweep(&self) -> Sweep<'_> {
+        let mut i = self.inner.lock().unwrap();
+        i.sweeps += 1;
+        i.sweep = i.sweeps;
+        Sweep(self)
+    }
+
     pub fn stats(&self) -> Stats {
         let i = self.inner.lock().unwrap();
         Stats {
             hits: i.hits,
             misses: i.misses,
+            loaded_bytes: i.loaded_bytes,
             resident: i.map.len(),
         }
     }
@@ -297,6 +337,7 @@ impl ExpertCache {
         let mut inner = self.inner.lock().unwrap();
         inner.tick += 1;
         let tick = inner.tick;
+        let cur = inner.sweep;
         let cells = ids
             .iter()
             .map(|&e| {
@@ -306,6 +347,12 @@ impl ExpertCache {
                     && !matches!(ent.cell.get(), Some(Err(_)))
                 {
                     ent.last_used = tick;
+                    if count {
+                        ent.waiting = false;
+                    }
+                    if ent.sweep != 0 && ent.sweep != cur {
+                        ent.sweep = 0;
+                    }
                     let cell = ent.cell.clone();
                     if count {
                         inner.hits += 1;
@@ -315,12 +362,15 @@ impl ExpertCache {
                 if count {
                     inner.misses += 1;
                 }
+                inner.loaded_bytes += self.store.layer_expert_bytes(layer);
                 let cell: Cell = Arc::default();
                 inner.map.insert(
                     key,
                     Entry {
                         cell: cell.clone(),
                         last_used: tick,
+                        sweep: cur,
+                        waiting: cur != 0 && !count,
                     },
                 );
                 let (store, c) = (self.store.clone(), cell.clone());
@@ -338,15 +388,26 @@ impl ExpertCache {
         cells
     }
 
-    /// Evict least-recently-used finished entries not used at `tick`.
+    /// Evict finished entries not used at `tick`. During a sweep, its own loads
+    /// go first, newest first, so the older working set survives; entries
+    /// prefetched but not yet used are kept so a prefetched layer is not evicted
+    /// before use. With no sweep this is plain LRU.
     // ponytail: O(n) scan per eviction over ~2k entries; a linked LRU if profiles show it.
     fn evict(&self, inner: &mut Inner, tick: u64) {
         while inner.map.len() > self.capacity {
+            let ok = |e: &Entry| e.last_used < tick && e.cell.get().is_some() && !e.waiting;
             let victim = inner
                 .map
                 .iter()
-                .filter(|(_, e)| e.last_used < tick && e.cell.get().is_some())
-                .min_by_key(|(_, e)| e.last_used)
+                .filter(|(_, e)| ok(e) && e.sweep != 0)
+                .max_by_key(|(_, e)| e.last_used)
+                .or_else(|| {
+                    inner
+                        .map
+                        .iter()
+                        .filter(|(_, e)| ok(e))
+                        .min_by_key(|(_, e)| e.last_used)
+                })
                 .map(|(k, _)| *k);
             match victim {
                 Some(k) => {
@@ -399,6 +460,8 @@ impl ExpertCache {
             Entry {
                 cell,
                 last_used: tick,
+                sweep: 0,
+                waiting: false,
             },
         );
         self.evict(&mut inner, tick);

@@ -690,19 +690,15 @@ impl Model {
         {
             return Ok(out);
         }
-        // A big batch routes to nearly every expert: start reading the next
-        // layer's experts while this one computes.
-        let all: Vec<usize> = (0..c.n_experts).collect();
+        // A big batch is a sweep: the experts that it loads are evicted first,
+        // so it does not push out the experts that replies use. It does not
+        // read the next layer ahead: on 8 and 16 GB that read 29-39 % unused
+        // experts and made agent turns 19-30 % slower (ADR 0018).
         // Not on CUDA, where experts in VRAM are not read from RAM.
-        let prefetch = tokens.len() * c.top_k >= 4 * c.n_experts && self.backend() == "cpu";
+        let sweep = tokens.len() * c.top_k >= 4 * c.n_experts && self.backend() == "cpu";
+        let _sweep = sweep.then(|| self.experts.sweep());
         for l in 0..c.layers {
             let p = format!("blk.{l}");
-            if prefetch {
-                if l == 0 {
-                    self.experts.prefetch(l, &all);
-                }
-                self.experts.prefetch(l + 1, &all);
-            }
             if let Some(ple) = st.ple[l].as_mut() {
                 let rec = undo.as_deref_mut().map(|u| u.ple[l].insert(vec![]));
                 let ys = timed("ple", || self.ple(&p, ple, &hs, tokens, rec))?;

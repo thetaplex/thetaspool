@@ -11,7 +11,7 @@ use thetaspool::model::{Model, argmax};
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model.gguf|dir> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--raw] [--think] [--mtp FILE] [--draft N] [--repeat N]
+  thetaspool run <model.gguf|dir> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--think] [--mtp FILE] [--draft N] [--repeat N]
   thetaspool serve <model.gguf|dir> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
   thetaspool bench-io <model.gguf|dir> [--budget-gb GB] [--tokens N] [--io-threads N] [--direct-io]
   thetaspool inspect <model.gguf|dir>
@@ -26,7 +26,7 @@ struct Args {
 }
 
 /// Flags that never take a value, so the word after them stays positional.
-const SWITCHES: [&str; 4] = ["cpu", "raw", "think", "direct-io"];
+const SWITCHES: [&str; 5] = ["cpu", "raw", "think", "direct-io", "no-lock"];
 
 impl Args {
     fn parse() -> Self {
@@ -148,9 +148,10 @@ fn default_threads() -> usize {
 }
 
 /// Prompt tokens per batch: `--batch`, else 2048 on the GPU (fuller expert
-/// tiles) and 512 on the CPU (less memory).
+/// tiles) and 4096 on the CPU (each expert is read once per batch; the dense
+/// matmul works in 512-token chunks so the larger batch costs no speed).
 fn batch(a: &Args, m: &Model) -> usize {
-    let d = if m.backend() == "metal" { 2048 } else { 512 };
+    let d = if m.backend() == "metal" { 2048 } else { 4096 };
     a.get("batch", d).max(1)
 }
 
@@ -336,16 +337,31 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
         Some(f) => Some(PathBuf::from(f)),
     };
     let mut m = Model::open(path, mtp.as_deref(), 0, a.get("io-threads", 16))?;
-    let budget = gb(a, trunk_bytes(&m.g));
-    m.experts.set_budget(budget);
-    if a.has("direct-io") {
-        m.experts.set_direct();
-    }
     if a.has("cpu") {
         m.force_cpu();
     }
-    // When every expert fits in the budget, start reading them all in the background.
+    // Locked pages already count as used, so they leave the trunk in the budget.
+    let mut trunk = trunk_bytes(&m.g);
+    let mut locked = false;
+    if m.backend() == "cpu" && !a.has("no-lock") {
+        match m.g.lock_trunk() {
+            Ok(n) => {
+                trunk = trunk.saturating_sub(n);
+                locked = n > 0;
+            }
+            Err(e) => eprintln!(
+                "trunk lock failed ({e}); continuing without it. To fix, raise the memory-lock limit: see docs/how-to/run-and-serve.md#choose-memory-settings"
+            ),
+        }
+    }
+    let budget = gb(a, trunk);
+    m.experts.set_budget(budget);
     let total = m.experts.total_bytes();
+    let direct = a.has("direct-io");
+    if direct {
+        m.experts.set_direct();
+    }
+    // When every expert fits in the budget, start reading them all in the background.
     if budget >= total {
         m.experts.prefetch_all();
         eprintln!(
@@ -355,10 +371,12 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
         );
     } else {
         eprintln!(
-            "backend: {}, expert cache {:.1} GB of {:.1} GB",
+            "backend: {}, expert cache {:.1} GB of {:.1} GB, {} reads{}",
             m.backend(),
             budget as f64 / 1e9,
-            total as f64 / 1e9
+            total as f64 / 1e9,
+            if direct { "direct" } else { "mapped" },
+            if locked { ", trunk locked" } else { "" }
         );
     }
     Ok(m)
@@ -407,6 +425,7 @@ fn run(path: &Path, a: &Args) {
         let t1 = Instant::now();
         let mut logits = prefill(&model, &mut st, &ids, a);
         let prefill = t1.elapsed().as_secs_f64();
+        let s1 = model.experts.stats();
 
         let t2 = Instant::now();
         let mut out = Vec::new();
@@ -466,7 +485,7 @@ fn run(path: &Path, a: &Args) {
         let s = model.experts.stats();
         let (hits, misses) = (s.hits - s0.hits, s.misses - s0.misses);
         eprintln!(
-            "prefill {:.2} tok/s ({} tokens), decode {:.2} tok/s ({} tokens); expert hit rate {:.1}% ({} hits, {} misses); state {:.1} MB; peak RSS {}",
+            "prefill {:.2} tok/s ({} tokens), decode {:.2} tok/s ({} tokens); expert hit rate {:.1}% ({} hits, {} misses); state {:.1} MB; peak RSS {}; experts read {:.2} GB prompt, {:.2} GB reply",
             ids.len() as f64 / prefill,
             ids.len(),
             out.len() as f64 / decode,
@@ -476,6 +495,8 @@ fn run(path: &Path, a: &Args) {
             misses,
             st.bytes() as f64 / 1e6,
             peak_rss().map_or("n/a".into(), |b| format!("{:.2} GB", b as f64 / 1e9)),
+            (s1.loaded_bytes - s0.loaded_bytes) as f64 / 1e9,
+            (s.loaded_bytes - s1.loaded_bytes) as f64 / 1e9,
         );
     }
     for (label, secs) in thetaspool::model::profile_report() {
@@ -679,6 +700,7 @@ mod tests {
                 "run",
                 "--cpu",
                 "--direct-io",
+                "--no-lock",
                 "m.gguf",
                 "-n",
                 "4",
@@ -690,7 +712,7 @@ mod tests {
             .into_iter(),
         );
         assert_eq!(a.pos, ["run", "m.gguf"]);
-        assert!(a.has("cpu") && a.has("direct-io") && a.has("think"));
+        assert!(a.has("cpu") && a.has("direct-io") && a.has("think") && a.has("no-lock"));
         assert_eq!(a.get("n", 0), 4);
         assert_eq!(a.flags["mtp"], "auto");
     }

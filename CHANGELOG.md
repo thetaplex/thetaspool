@@ -40,9 +40,12 @@ All notable changes are recorded here. The format follows
 - NEON unpacking of MXFP4, IQ4_NL and Q4_0 weights: gpt-oss decodes about 2.5 times faster on the CPU.
 - ARM int8 matrix multiply (`smmla`, chosen at run time where the CPU has it) for prompt batches on the CPU; it rounds as the dot product kernel does, so a token gives the same result in a batch and alone.
 - `--repeat N` for `thetaspool run`: runs the prompt and generation `N` times in one process with a fresh state each time, printing per-repetition stats and the generated text once.
+- `run` statistics and `serve` request logs report the expert weights read from the model files, for the prompt and the reply (`experts read X GB prompt, Y GB reply`).
 
 ### Changed
 
+- On the CPU, the trunk weights are locked in memory (`mlock`), so the OS no longer evicts them and reads them again for each token; on an 8 GB Linux host, agent turns were 10–13 % faster. The lock needs a memory-lock limit of about 3 GB (`ulimit -l`); if it fails, ThetaSpool continues without it. The expert-cache budget no longer subtracts the locked trunk twice. `--no-lock` turns it off ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
+- The CPU prompt pass no longer reads the next layer's experts ahead of time: on 8 and 16 GB that read 29–39 % unused experts, and the docs agent task is 19–30 % faster without it. The GPU path is unchanged ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
 - GPU attention for Qwen4 batches runs 8 tokens per threadgroup over the union of their keys; PLE reads each n-gram row once and mixes tokens in parallel; past the QSA budget the CPU picks keys while the GPU computes Q, K and V. 4.6k-token prompts are about 20% faster on an M3 Pro.
 - Faster GPU decode when every expert is in RAM: about a third fewer serial GPU steps per token. Expert gate, up and activation run as one kernel; the shared expert runs beside the routed experts; the stream update and the next RMSNorm are one kernel; the hyper-connection gate input comes out of its matrix product; indexer keys are read after the token instead of with a wait.
 - The expert cache size defaults to the memory free at start less 5 GB, at least 3 GB, instead of 3 GB. When every expert fits, all are read at start and pinned in RAM (ADR 5).
@@ -57,6 +60,8 @@ All notable changes are recorded here. The format follows
 - Single-token MXFP4 and Q8_0 products on ARM64 keep weights and scales in registers: 11–17 % faster per core, results unchanged.
 - On Linux and macOS, experts are mapped from the page cache, so a restart finds them in memory instead of reading the SSD again; `--direct-io` keeps uncached reads (ADR 13).
 - The default expert cache leaves 0.5 GB of free memory instead of 1 GB (ADR 12).
+- CPU prompt batches default to 4,096 tokens (was 512): each expert is read once per batch, and the dense matmul works in 512-token chunks so the larger batch is as fast. A 4,661-token prompt with a 4.5 GB cache reads 36 GB of experts instead of 171 GB (ADR 18).
+- A big CPU prompt pass no longer evicts the whole expert cache: experts it loads are evicted first, newest first, so the experts cached before it stay for the next prompt and the reply (ADR 18).
 
 ### Fixed
 

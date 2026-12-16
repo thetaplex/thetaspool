@@ -470,6 +470,26 @@ fn batched_prompt_matches_token_by_token() {
 }
 
 #[test]
+fn large_batch_matches_512_chunks() {
+    let dir = tmpdir("bigbatch");
+    let path = build_model(&dir, false);
+    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    model.force_cpu();
+    let tokens: Vec<u32> = (0..600).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    let mut big = model.new_state();
+    let want = model.forward_batch(&mut big, &tokens, None).unwrap();
+    let mut chunked = model.new_state();
+    model
+        .forward_batch(&mut chunked, &tokens[..512], None)
+        .unwrap();
+    let got = model
+        .forward_batch(&mut chunked, &tokens[512..], None)
+        .unwrap();
+    assert_eq!(got, want);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn verify_keeps_only_accepted_drafts() {
     let dir = tmpdir("verify");
     let path = build_model(&dir, false);
@@ -522,6 +542,102 @@ fn gpu_matches_cpu() {
     for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
         assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
     }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn loaded_bytes_counts_each_load() {
+    let dir = tmpdir("loaded");
+    let path = build_model(&dir, false);
+    // A cache of 1 expert: every new expert evicts the previous one.
+    let m = Model::open(&path, None, 1, 2).unwrap();
+    let loaded = || m.experts.stats().loaded_bytes;
+    m.experts.get(0, &[0]).unwrap();
+    let one = loaded();
+    assert!(one > 0);
+    m.experts.get(0, &[0]).unwrap(); // cached: no read
+    assert_eq!(loaded(), one);
+    m.experts.get(0, &[1]).unwrap();
+    m.experts.get(0, &[0]).unwrap(); // evicted: read again
+    let s = m.experts.stats();
+    assert_eq!(s.misses, 3);
+    assert_eq!(s.loaded_bytes, 3 * one);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_trunk_locks_the_trunk() {
+    let dir = tmpdir("lock");
+    let path = build_model(&dir, false);
+    let m = Model::open(&path, None, 1, 2).unwrap();
+    let tokens = [3u32, 5, 7];
+    let before = run(&m, &tokens);
+    assert!(m.g.lock_trunk().unwrap() > 0);
+    assert_eq!(run(&m, &tokens), before);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// One prompt pass over `ids` of every layer, as `forward_batch` does it.
+fn run_sweep(m: &Model, ids: &[usize]) {
+    let _s = m.experts.sweep();
+    m.experts.prefetch(0, ids);
+    for l in 0..4 {
+        m.experts.prefetch(l + 1, ids);
+        m.experts.get(l, ids).unwrap();
+    }
+}
+
+#[test]
+fn sweep_keeps_cached_experts() {
+    let dir = tmpdir("sweepkeep");
+    let path = build_model(&dir, false);
+    let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
+    let eb = m.experts.total_bytes() / 32;
+    m.experts.set_budget(16 * eb);
+    for l in 0..4 {
+        m.experts.get(l, &[7]).unwrap(); // 4 normal entries
+    }
+    run_sweep(&m, &[0, 1, 2, 3]); // 16 loads; plain LRU would evict all 4 warm ones
+    let before = m.experts.stats().misses;
+    for l in 0..4 {
+        m.experts.get(l, &[7]).unwrap();
+    }
+    assert_eq!(m.experts.stats().misses, before);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn second_sweep_reads_less() {
+    let dir = tmpdir("sweeptwice");
+    let path = build_model(&dir, false);
+    let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
+    let eb = m.experts.total_bytes() / 32;
+    m.experts.set_budget(12 * eb);
+    run_sweep(&m, &[0, 1, 2, 3]);
+    let first = m.experts.stats().loaded_bytes;
+    run_sweep(&m, &[0, 1, 2, 3]);
+    let second = m.experts.stats().loaded_bytes - first;
+    assert!(second < first, "{second} >= {first}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replies_evict_lru() {
+    let dir = tmpdir("replylru");
+    let path = build_model(&dir, false);
+    let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
+    let eb = m.experts.total_bytes() / 32;
+    m.experts.set_budget(2 * eb);
+    for e in [0, 1, 0, 2] {
+        m.experts.get(0, &[e]).unwrap();
+    }
+    let misses = || m.experts.stats().misses;
+    let before = misses();
+    m.experts.get(0, &[0]).unwrap(); // kept
+    assert_eq!(misses(), before);
+    m.experts.get(0, &[1]).unwrap(); // evicted as the LRU
+    assert_eq!(misses(), before + 1);
     std::fs::remove_dir_all(dir).ok();
 }
 

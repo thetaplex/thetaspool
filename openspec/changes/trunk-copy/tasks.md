@@ -10,7 +10,7 @@
 ## 2. Correctness checks
 
 - [x] 2.1 Greedy output is identical with the copy and with `--no-lock` (Qwen4, `--cpu`, 64 tokens, `ulimit -l 8192`). Verify: `cmp` of the two outputs.
-- [ ] 2.2 `cargo fmt --check`, `just lint` (clippy `-D warnings`) and `just test` (including `tests/synthetic.rs`) pass on this Mac, and CI passes on Ubuntu, macOS and Windows.
+- [x] 2.2 `cargo fmt --check`, `just lint` (clippy `-D warnings`) and `just test` (including `tests/synthetic.rs`) pass on this Mac, and CI passes on Ubuntu, macOS and Windows.
 
 ## 3. Benchmark (ask before each AWS launch and before the gpt-oss-120b download)
 

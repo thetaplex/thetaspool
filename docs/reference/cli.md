@@ -18,7 +18,7 @@ in the local cache (`owner/repo`, or `owner/repo:QUANT` to pick one of several f
 | `--batch N` | 2048 on the GPU, 4096 on the CPU | Prompt tokens processed together |
 | `--io-threads N` | 16 | Threads that read experts |
 | `--direct-io` | off | Read experts with uncached reads (skip the OS page cache) |
-| `--no-lock` | off | On the CPU, ThetaSpool locks the trunk weights in memory by default; this switch turns that off. If the lock fails (for example, a low memory-lock limit, `ulimit -l`), ThetaSpool prints one line and continues |
+| `--no-lock` | off | On the CPU, ThetaSpool keeps the trunk weights in memory by default: it locks them, or, if the lock fails (for example, a low memory-lock limit, `ulimit -l`, or on Windows), it copies them into private memory when they fit. This switch turns off both. |
 | `--raw` | off | Send the prompt as is, without the chat template |
 | `--think` | off | Let the model think (default: empty think block) |
 | `--mtp FILE\|auto` | none | GGUF holding the model's MTP draft block (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`); `auto` finds the `mtp-*.gguf` next to the model |

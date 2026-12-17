@@ -189,16 +189,23 @@ fn default_budget_gb(trunk: u64) -> f64 {
 /// tensors but the experts and the embedding tables, of which a token reads
 /// one row (the input embedding counts when it doubles as the output matrix).
 fn trunk_bytes(g: &Gguf) -> u64 {
-    let tied = !g.tensors.contains_key("output.weight");
     g.tensors
         .iter()
-        .filter(|(n, _)| {
-            !n.contains("_exps.")
-                && !n.ends_with("per_layer_token_embd.weight")
-                && (tied || n.as_str() != "token_embd.weight")
-        })
+        .filter(|(n, _)| g.is_trunk(n))
         .map(|(_, t)| t.nbytes)
         .sum()
+}
+
+/// Whether copying the trunk into private memory fits with 1 GB to spare
+/// (or under a quarter of total RAM where free memory is unknown).
+fn copy_fits(trunk: u64) -> bool {
+    if let Some(avail) = available_bytes() {
+        trunk.saturating_add(1_000_000_000) < avail
+    } else if let Some(ram) = ram_bytes() {
+        trunk < ram / 4
+    } else {
+        false
+    }
 }
 
 /// Memory the OS can give without swapping: free, file cache and purgeable
@@ -340,18 +347,27 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
     if a.has("cpu") {
         m.force_cpu();
     }
-    // Locked pages already count as used, so they leave the trunk in the budget.
+    // Locked or copied pages already count as used, so they leave the trunk in the budget.
     let mut trunk = trunk_bytes(&m.g);
-    let mut locked = false;
+    let mut trunk_note = String::new();
     if m.backend() == "cpu" && !a.has("no-lock") {
         match m.g.lock_trunk() {
-            Ok(n) => {
+            Ok(n) if n > 0 => {
                 trunk = trunk.saturating_sub(n);
-                locked = n > 0;
+                trunk_note = format!(", trunk locked ({:.1} GB)", n as f64 / 1e9);
             }
+            _ if copy_fits(trunk) => match m.g.copy_trunk() {
+                Ok(n) if n > 0 => {
+                    trunk = trunk.saturating_sub(n);
+                    trunk_note = format!(", trunk copied ({:.1} GB)", n as f64 / 1e9);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("trunk copy failed ({e}); continuing without it"),
+            },
             Err(e) => eprintln!(
-                "trunk lock failed ({e}); continuing without it. To fix, raise the memory-lock limit: see docs/how-to/run-and-serve.md#choose-memory-settings"
+                "trunk lock failed ({e}) and the trunk does not fit in free memory; continuing without it. To fix, raise the memory-lock limit: see docs/how-to/run-and-serve.md#choose-memory-settings"
             ),
+            Ok(_) => eprintln!("trunk not kept in RAM: it does not fit in free memory"),
         }
     }
     let budget = gb(a, trunk);
@@ -376,7 +392,7 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             budget as f64 / 1e9,
             total as f64 / 1e9,
             if direct { "direct" } else { "mapped" },
-            if locked { ", trunk locked" } else { "" }
+            trunk_note
         );
     }
     Ok(m)

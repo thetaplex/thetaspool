@@ -578,6 +578,40 @@ fn lock_trunk_locks_the_trunk() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn copy_trunk_keeps_output() {
+    let dir = tmpdir("copy");
+    let path = build_model(&dir, false);
+    let mut m = Model::open(&path, None, 1, 2).unwrap();
+    m.force_cpu();
+    let tokens = [3u32, 5, 7];
+    let before = run(&m, &tokens);
+    let saved: Vec<(String, Vec<u8>)> =
+        m.g.tensors
+            .keys()
+            .filter(|name| m.g.is_trunk(name))
+            .map(|name| (name.clone(), m.g.bytes(name).unwrap().to_vec()))
+            .collect();
+    assert!(!saved.is_empty());
+    assert!(m.g.copy_trunk().unwrap() > 0);
+    for (name, want) in &saved {
+        let got = m.g.bytes(name).unwrap();
+        assert_eq!(got, want.as_slice(), "trunk tensor {name} changed");
+        assert!(
+            (got.as_ptr() as usize).is_multiple_of(64),
+            "trunk tensor {name} not 64-byte aligned"
+        );
+    }
+    let exp =
+        m.g.tensors
+            .iter()
+            .find(|(name, _)| name.contains("_exps."))
+            .expect("synthetic model has expert tensors");
+    assert!(exp.1.copied.is_none());
+    assert_eq!(run(&m, &tokens), before);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// One prompt pass over `ids` of every layer, as `forward_batch` does it.
 fn run_sweep(m: &Model, ids: &[usize]) {
     let _s = m.experts.sweep();

@@ -110,6 +110,8 @@ pub struct GgufTensor {
     /// Absolute offset in the shard file.
     pub offset: u64,
     pub nbytes: u64,
+    /// Offset in `Gguf::trunk_copy` when copied into private memory.
+    pub copied: Option<usize>,
 }
 
 pub struct Gguf {
@@ -117,6 +119,7 @@ pub struct Gguf {
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, GgufTensor>,
     maps: Vec<Mmap>,
+    trunk_copy: Option<Mmap>,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -237,6 +240,7 @@ pub fn read_header(
                 dims,
                 offset,
                 nbytes,
+                copied: None,
             },
         );
     }
@@ -414,22 +418,23 @@ impl Gguf {
         Ok(g)
     }
 
+    /// Whether `name` is a trunk tensor (read for every token, unlike experts
+    /// and embedding tables read a row at a time).
+    pub fn is_trunk(&self, name: &str) -> bool {
+        !name.contains("_exps.")
+            && !name.ends_with("per_layer_token_embd.weight")
+            && (name != "token_embd.weight" || !self.tensors.contains_key("output.weight"))
+    }
+
     /// Page-aligned `(shard, start, end)` byte ranges of the trunk tensors
     /// (those every token reads), optionally of one shard only.
     #[cfg(unix)]
     fn trunk_ranges(&self, only_shard: Option<usize>) -> Vec<(usize, usize, usize)> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page = if page > 0 { page as usize } else { 4096 };
-        // As `trunk_bytes`: embedding tables are read a row at a time.
-        let tied = !self.tensors.contains_key("output.weight");
         let mut v = Vec::new();
         for (name, t) in &self.tensors {
-            if only_shard.is_some_and(|s| t.shard != s)
-                || t.nbytes == 0
-                || name.contains("_exps.")
-                || name.ends_with("per_layer_token_embd.weight")
-                || (!tied && name == "token_embd.weight")
-            {
+            if only_shard.is_some_and(|s| t.shard != s) || t.nbytes == 0 || !self.is_trunk(name) {
                 continue;
             }
             let start = (t.offset as usize / page) * page;
@@ -479,6 +484,50 @@ impl Gguf {
         Ok(0)
     }
 
+    /// Copy the trunk tensors into private anonymous memory and return the
+    /// bytes copied. Keeps the trunk in private memory the OS cannot drop and
+    /// re-read from the file; used when [`Self::lock_trunk`] fails or is
+    /// unsupported; needs no permission.
+    pub fn copy_trunk(&mut self) -> io::Result<u64> {
+        if self.trunk_copy.is_some() {
+            return Ok(0);
+        }
+        let mut names: Vec<String> = self
+            .tensors
+            .iter()
+            .filter(|(n, t)| t.nbytes > 0 && self.is_trunk(n))
+            .map(|(n, _)| n.clone())
+            .collect();
+        names.sort();
+        let mut plan: Vec<(String, usize, usize)> = Vec::with_capacity(names.len());
+        let mut total = 0usize;
+        let mut copied = 0u64;
+        for name in names {
+            let nbytes = self.tensors[&name].nbytes;
+            let len = nbytes as usize;
+            let off = total.next_multiple_of(64);
+            total = off + len;
+            copied += nbytes;
+            plan.push((name, off, len));
+        }
+        if total == 0 {
+            return Ok(0);
+        }
+        let mut buf = memmap2::MmapMut::map_anon(total)?;
+        for (name, off, len) in &plan {
+            let t = &self.tensors[name];
+            let src = &self.maps[t.shard][t.offset as usize..(t.offset + t.nbytes) as usize];
+            buf[*off..*off + *len].copy_from_slice(src);
+        }
+        self.trunk_copy = Some(buf.make_read_only()?);
+        for (name, off, _) in plan {
+            if let Some(t) = self.tensors.get_mut(&name) {
+                t.copied = Some(off);
+            }
+        }
+        Ok(copied)
+    }
+
     /// Open a model: see [`resolve`] for what `path` may be.
     ///
     /// Like `open`, without checking that tensor data is present (for inspecting partial files).
@@ -510,6 +559,7 @@ impl Gguf {
             meta,
             tensors,
             maps,
+            trunk_copy: None,
         })
     }
 
@@ -546,6 +596,9 @@ impl Gguf {
 
     pub fn bytes(&self, name: &str) -> io::Result<&[u8]> {
         let t = self.get(name)?;
+        if let (Some(o), Some(copy)) = (t.copied, &self.trunk_copy) {
+            return Ok(&copy[o..o + t.nbytes as usize]);
+        }
         Ok(&self.maps[t.shard][t.offset as usize..(t.offset + t.nbytes) as usize])
     }
 

@@ -676,19 +676,26 @@ impl Engine {
     }
 }
 
-/// Build chat template options from a `/v1/chat/completions` request,
-/// mapping OpenAI's `reasoning_effort: "none"` to `"off"`.
+/// Build chat template options from a `/v1/chat/completions` request.
+/// `"none"` and `"off"` disable thinking via `enable_thinking: false`, so
+/// templates that do not accept `"off"` as an effort level still work.
 fn template_opts(req: &Value) -> Value {
     let mut opts = req
         .get("chat_template_kwargs")
         .cloned()
         .unwrap_or(json!({}));
     if let Some(e) = req.get("reasoning_effort").filter(|v| !v.is_null()) {
-        opts["reasoning_effort"] = if e.as_str() == Some("none") {
-            json!("off")
+        if matches!(e.as_str(), Some("none" | "off"))
+            && opts.get("enable_thinking") != Some(&json!(true))
+        {
+            opts["enable_thinking"] = json!(false);
         } else {
-            e.clone()
-        };
+            opts["reasoning_effort"] = if e.as_str() == Some("none") {
+                json!("off")
+            } else {
+                e.clone()
+            };
+        }
     }
     opts
 }
@@ -1170,10 +1177,14 @@ mod tests {
     }
 
     #[test]
-    fn maps_reasoning_effort_none_to_off() {
+    fn maps_reasoning_effort_none_and_off_to_enable_thinking_false() {
         assert_eq!(
             template_opts(&json!({"reasoning_effort": "none"})),
-            json!({"reasoning_effort": "off"})
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(
+            template_opts(&json!({"reasoning_effort": "off"})),
+            json!({"enable_thinking": false})
         );
         assert_eq!(
             template_opts(&json!({"reasoning_effort": "high"})),
@@ -1184,8 +1195,47 @@ mod tests {
                 "chat_template_kwargs": {"enable_thinking": false},
                 "reasoning_effort": "none"
             })),
-            json!({"enable_thinking": false, "reasoning_effort": "off"})
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(
+            template_opts(&json!({
+                "chat_template_kwargs": {"enable_thinking": true},
+                "reasoning_effort": "off"
+            })),
+            json!({"enable_thinking": true, "reasoning_effort": "off"})
         );
         assert_eq!(template_opts(&json!({"reasoning_effort": null})), json!({}));
+
+        // Qwen3.8-style template: rejects reasoning_effort outside (xhigh, medium, low)
+        // when thinking is enabled, and turns thinking off via enable_thinking=false.
+        let q38 = ChatTemplate::new(
+            "{%- if enable_thinking is undefined or enable_thinking is true %}\
+             {%- set e = reasoning_effort|default('xhigh') %}\
+             {%- if e not in ('xhigh', 'medium', 'low') %}\
+             {{- raise_exception('Unexpected reasoning effort ' ~ e) }}\
+             {%- endif %}{{- '<think>\n' }}\
+             {%- else %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}",
+        )
+        .unwrap();
+        let msgs = json!([{"role": "user", "content": "hi"}]);
+        for effort in ["none", "off"] {
+            let rendered = q38
+                .render(
+                    &msgs,
+                    &json!([]),
+                    &template_opts(&json!({"reasoning_effort": effort})),
+                )
+                .unwrap();
+            assert_eq!(rendered, "<think>\n\n</think>\n\n");
+            assert!(!opens_thinking(&rendered));
+        }
+        let low = q38
+            .render(
+                &msgs,
+                &json!([]),
+                &template_opts(&json!({"reasoning_effort": "low"})),
+            )
+            .unwrap();
+        assert!(opens_thinking(&low));
     }
 }

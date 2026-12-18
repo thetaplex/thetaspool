@@ -16,7 +16,7 @@
 
 - [x] 3.1 8 GB (c7gd.xlarge), default lock limit (record `ulimit -l` on the instance), Qwen4-35B-A3B, agent_bench docs task, one run (single runs for now, user decision 2026-12-18). Verify: cold s/turn is within 5% of 63.9 s (locked, cold) and at least 8% faster than 70.9 s (lock off, cold). Result 2026-12-18: 63.7 s, `ulimit -l` 992724 KB, trunk copied (2.7 GB). Record `vmstat`, peak RSS and the result line.
 - [ ] 3.2 Same as 3.1, with a 4 GB swap file. Verify: record swap-in from `vmstat`. If swap-in is above 100 MB per turn, write it down as a risk in the benchmark page.
-- [ ] 3.3 8 GB and 16 GB (c7gd.2xlarge), default lock limit, qwen3.8-flash-next, docs task, one run each, copy on and `--no-lock`. Verify: results recorded. This is the first 120B-class baseline, so it has no target.
+- [x] 3.3 8 GB and 16 GB (c7gd.2xlarge), default lock limit, qwen3.8-flash-next, docs task, one run each, copy on and `--no-lock`. Verify: results recorded. This is the first 120B-class baseline, so it has no target. Result 2026-12-18 (cold, s/turn, copy vs --no-lock): 8 GB 339.5 vs 373.1 (-9%), 16 GB 115.6 vs 122.7 (-6%); trunk copied (3.5 GB) on both (`ulimit -l` 992724 and 2005116 KB).
 - [ ] 3.4 After the user approves the download (about 63 GB): gpt-oss-120b on 16 GB, the same runs as 3.3. Verify: results recorded, or the task notes why it did not run.
 - [ ] 3.5 Terminate each instance and delete its security group. Record each run in the memory file as RUNNING, then DONE. Verify: `aws ec2 describe-instances` shows no running ThetaSpool instances.
 

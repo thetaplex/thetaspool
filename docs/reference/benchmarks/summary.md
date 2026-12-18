@@ -9,6 +9,8 @@ the dated pages ([Graviton3](2026-12-09-aws-graviton3.md),
 cold, 3.99 tok/s restart), an M3 Pro (Metal, 4.0 tok/s reply) and a T4 (CUDA,
 3.0 tok/s reply on restart).
 
+See [2026-12-18-trunk-copy.md](2026-12-18-trunk-copy.md) for agent turns with the trunk copy, including 120B-class models on 8 and 16 GB.
+
 ## Setup
 
 | | |

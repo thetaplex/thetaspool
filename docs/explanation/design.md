@@ -12,9 +12,10 @@ Qwen4-35B-A3B at Q4_K_M has three parts with different access patterns:
 | N-gram embedding table | 11.5 GB | 16 rows of 128 values |
 | Trunk: attention, DeltaNet, hyper-connections, shared experts, embeddings, output | about 3.3 GB | all of it |
 
-The trunk is read through mmap. On the CPU, ThetaSpool also locks it in memory
-(`mlock`), so the OS does not evict it when memory is low. If the lock fails,
-the trunk stays resident only while the OS does not need the memory.
+ThetaSpool reads the trunk through mmap. On the CPU, ThetaSpool locks it
+(`mlock`), or copies it to private memory if the lock fails and it fits (ADR 19).
+The OS cannot drop and re-read it. A copy can go to swap, while a locked trunk
+cannot.
 The n-gram table is also mmapped: a token reads 16 rows, so only those pages load.
 Experts go through the expert cache.
 

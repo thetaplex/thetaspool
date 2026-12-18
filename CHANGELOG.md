@@ -8,6 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Trunk copy on the CPU when the lock fails or on Windows ([ADR 19](docs/adr/0019-trunk-copy-when-the-lock-fails.md)). The backend line says `trunk copied (N GB)`. `--no-lock` turns off both the lock and the copy.
 - Vulkan backend (`--features vulkan`) for Intel Iris Xe, AMD and Qualcomm Adreno GPUs: Q8_0 and Q4_K trunk matrices run on the GPU; the loader is opened at run time (ADR 17).
 - Metal: Qwen3.8-Flash-Next runs on the GPU: split tensors and Q5_K weights have GPU kernels.
 - CUDA: split tensors on the Qwen4 layer path; the older per-op path hands split files to the CPU.
@@ -44,6 +45,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- Docs: no setup needed for the memory-lock limit. We added MTP guidance for small machines and a CPU comparison with llama.cpp in the benchmark summary.
 - On the CPU, the trunk weights are locked in memory (`mlock`), so the OS no longer evicts them and reads them again for each token; on an 8 GB Linux host, agent turns were 10–13 % faster. The lock needs a memory-lock limit of about 3 GB (`ulimit -l`); if it fails, ThetaSpool continues without it. The expert-cache budget no longer subtracts the locked trunk twice. `--no-lock` turns it off ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
 - The CPU prompt pass no longer reads the next layer's experts ahead of time: on 8 and 16 GB that read 29–39 % unused experts, and the docs agent task is 19–30 % faster without it. The GPU path is unchanged ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
 - GPU attention for Qwen4 batches runs 8 tokens per threadgroup over the union of their keys; PLE reads each n-gram row once and mixes tokens in parallel; past the QSA budget the CPU picks keys while the GPU computes Q, K and V. 4.6k-token prompts are about 20% faster on an M3 Pro.

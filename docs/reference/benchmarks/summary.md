@@ -9,6 +9,8 @@ the dated pages ([Graviton3](2026-12-09-aws-graviton3.md),
 cold, 3.99 tok/s restart), an M3 Pro (Metal, 4.0 tok/s reply) and a T4 (CUDA,
 3.0 tok/s reply on restart).
 
+See [2026-12-18-trunk-copy.md](2026-12-18-trunk-copy.md) for agent turns with the trunk copy, including 120B-class models on 8 and 16 GB.
+
 ## Setup
 
 | | |
@@ -43,6 +45,45 @@ Terms:
 
 Each cell is reply / prompt tokens per second. On the Mac, cold runs were not
 measured (dropping the page cache needs root).
+
+## Against llama.cpp on the CPU
+
+On 2026-12-10, we ran ThetaSpool (commit `aad7dfe` on Graviton) and llama.cpp v1.1.1 (`1579b02`, `llama-bench`) back to back on the same machine and GGUF files. Each engine did one fresh run with the same 39-token prompt.
+
+| Machine | ThetaSpool cold | ThetaSpool restart | ThetaSpool warm | llama.cpp cold | llama.cpp warm | llama.cpp setting |
+|---|---|---|---|---|---|---|
+| Graviton3, 4 GB, 2 vCPU (c7gd.large) | 0.15 / 0.69 | **0.16** / 0.74 | 0.15 / 0.70 | 0.11 / **0.75** | 0.11 / 0.64 | `--repack 0` |
+| Graviton3, 8 GB, 4 vCPU (c7gd.xlarge) | 3.31 / 1.45 | **4.20 / 2.14** | 3.89 / 2.11 | 1.38 / 1.78 | 1.60 / 1.73 | `--repack 0` |
+| Graviton3, 16 GB, 8 vCPU (c7gd.2xlarge) | 10.48 / 3.11 | 16.00 / 30.8 | **16.63 / 35.5** | 8.37 / 3.69 | 11.52 / 16.7 | `--repack 0` |
+| Graviton3, 32 GB, 8 vCPU (m7gd.2xlarge) | 16.93 / 1.28 | **17.28 / 35.4** | 17.14 / 36.1 | 16.80 / 26.5 | 16.51 / 26.6 | default |
+| Apple M3 Pro 36 GB, CPU | – | **16.4 / 38.7** | **16.4 / 41.7** | – | 13.70 / 17.7 | `-ngl 0` |
+
+Each cell is reply / prompt (tok/s). **Bold** marks the faster engine. On the Mac, ThetaSpool ran with `--cpu`, and `–` marks cold runs we did not measure.
+
+On a 32 GB Graviton3, ThetaSpool replies on [Qwen3.8-Flash-Next](2026-12-10-qwen3.8-flash-next-graviton3.md) at 2.56 tok/s when cold, against 1.91 tok/s for llama.cpp. Warm replies on new prompts are a tie.
+
+### Where llama.cpp's defaults do not load the model
+
+With default settings, llama.cpp repacks weights into a private buffer of 20.4 GB on ARM. When that buffer does not fit, llama.cpp stops. ThetaSpool runs with its defaults in every case below:
+
+| Machine | llama.cpp with defaults | ThetaSpool with defaults |
+|---|---|---|
+| Graviton3 4 GB | `unable to allocate CPU_REPACK buffer` (31 s) | 0.16 tok/s |
+| Graviton3 8 GB | `unable to allocate CPU_REPACK buffer` (15 s) | 4.20 tok/s |
+| Graviton3 16 GB | `unable to allocate CPU_REPACK buffer` (7 s) | 16.0 tok/s |
+| Docker on M3 Pro, 8 GB cap (2026-12-08) | killed by the OOM killer | 4.8 tok/s |
+
+With `--repack 0`, llama.cpp runs in every case and reads the model through the page cache.
+
+### Reading the CPU results
+
+- **CPU, 8–32 GB:** On restart and warm runs, ThetaSpool replies faster at every size. It is 2.6× faster at 8 GB, 1.4× faster at 16 GB and 1.05× faster at 32 GB. Once the cache holds the model, prompts run 1.2–2.1× faster. At 32 GB, its peak memory is 11 GB lower.
+- **Cold starts:** At 16 GB, llama.cpp replies at 8.4 tok/s, while ThetaSpool reaches 10.5 tok/s. At 32 GB, the two engines tie. ThetaSpool cold prompts are slower (0.6–3.1 tok/s) because it waits for experts from the SSD.
+- **4 GB:** Both engines are unusable (0.1–0.2 tok/s). Both stream the model from the SSD on every token and read 60 to 236 GB.
+
+These results are from 2026-12-10. ThetaSpool changed after that date (prompt passes, sweep eviction, trunk lock and copy). We have not measured llama.cpp again yet.
+
+ThetaSpool also runs on Metal, CUDA and Vulkan. This page compares the CPU only.
 
 ## Resource use
 

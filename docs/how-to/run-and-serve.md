@@ -77,18 +77,42 @@ or they will be pushed into swap. On 8 GB, keep `--states 1` for long agent
 sessions: each saved state of a 17k-token conversation takes about 0.6 GB.
 Measured numbers are in [the benchmark report](../reference/benchmarks/2026-12-08-m3-pro.md).
 
-On the CPU, ThetaSpool locks the trunk in memory, so the OS does not evict it
-and read it again for each token. The first line on stderr then ends with
-`trunk locked`. The lock needs a memory-lock limit of about 3 GB. Many Linux
-systems allow only 8 MB, and then ThetaSpool prints `trunk lock failed` and
-continues without the lock. Raise the limit in one of these ways:
+On the CPU, ThetaSpool keeps the trunk in memory, so the OS does not evict it
+and read it again for each token. First it tries to lock the trunk. The first
+line on stderr then ends with `trunk locked (2.7 GB)`.
+
+If the lock fails, or locks nothing, ThetaSpool copies the trunk into private
+memory. It does this when the trunk plus 1 GB fits in free memory. The first
+line then ends with `trunk copied (2.7 GB)`. The lock can fail when the
+memory-lock limit is too low, and on Windows. If neither happens, ThetaSpool
+prints one line with the reason.
+
+Most users need no setup. On an 8 GB Linux machine, a turn took 63.7 s with the
+copy, 63.9 s with the lock and 70.9 s with no lock. The copy is as fast as the
+lock. `--no-lock` turns off both.
+
+You can raise the memory-lock limit. This is optional. Then ThetaSpool can lock
+the trunk, and the OS cannot move a locked trunk to swap. This helps when the
+machine has swap.
+
+The lock needs a limit of about 3 GB. Many Linux systems allow less. Raise the
+limit in one of these ways:
 
 - For one shell: run `sudo prlimit --pid $$ --memlock=unlimited`, then start
   ThetaSpool from that shell.
 - For all your sessions: add the line `<your-user> - memlock 4194304` (KB) to
   `/etc/security/limits.conf`, then log out and log in again.
 
-Check the limit with `ulimit -l`. `--no-lock` turns the lock off.
+Check the limit with `ulimit -l`. On the test machine (Ubuntu 24.04, 8 GB), it
+was about 1 GB, so the lock failed and ThetaSpool used the copy.
+
+On a small machine, swap can slow the replies. In one measured run on 8 GB with
+MTP, a swap file of 4 GB made a turn 11% slower (79.1 s against 71.0 s).
+
+The OS moved about 14 GB into memory and 11 GB out to swap in 4 turns. The OS
+can swap out a copied trunk but not a locked one. If you can, lower
+`vm.swappiness`, for example with `sudo sysctl vm.swappiness=10`. Or raise the
+memory-lock limit, so ThetaSpool locks the trunk. This is one measured run.
 
 ## GPU or CPU
 
@@ -126,7 +150,13 @@ cargo build --release --features vulkan
 
 Qwen4 ships a small draft block in a separate file. With it, ThetaSpool drafts
 three tokens at a time and keeps those the full model agrees with. The output
-is the same; decoding is 10–20% faster on the CPU.
+is the same. MTP helps when most experts fit in RAM, so the expert cache is
+near the total expert size (18.1 GB for Qwen4). When the cache is much smaller
+than the experts, as on 8 GB, MTP can be slower.
+
+On 8 GB, a turn took 71.0 s with MTP and 63.7 s without. The model accepted 89%
+of the drafts. But each check reads about twice the expert bytes (62.5 GB
+against 30.9 GB), and the disk is the limit.
 
 ```bash
 ./target/release/thetaspool run models/qwen4-35b-a3b --mtp auto -p "Explain SSD wear levelling in two sentences."

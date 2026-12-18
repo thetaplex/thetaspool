@@ -26,7 +26,6 @@ context: |
       reply +4.7% (10.19 vs 9.73 tok/s), prompt -11%, +11% bytes read: a small decode-only gain.
       On an 8 GB Graviton (CPU, default 4.5 GB cache, 2026-12-14) it lost badly: reply -33..-45%,
       +35% bytes read, agent turns 99.8 vs 84.7 s. Do not retry on small machines.
-    - Public docs never mention or compare with other inference engines.
     - Design decisions are ADRs in docs/adr/NNNN-*.md (Nygard), immutable once accepted.
     - Code edits are executed by Gemini Neon through `agy`; Claude reviews, builds and tests.
 

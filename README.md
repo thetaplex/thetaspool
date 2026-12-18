@@ -20,6 +20,8 @@ without knowing which ones are experts. ThetaSpool instead:
 - keeps the most recently used experts in a cache with a fixed byte budget,
 - on the CPU, locks the trunk in memory, so the OS does not evict it.
 
+On the CPU, ThetaSpool replied [2.6 times faster than llama.cpp](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu) on an 8 GB machine (1.4 times on 16 GB) with the same model file. It also runs on Metal, CUDA and Vulkan GPUs.
+
 ## Status
 
 Early, not yet released. Measured results, with the commands and hardware they
@@ -43,10 +45,6 @@ git clone https://github.com/thetaplex/thetaspool
 cd thetaspool
 just setup
 ```
-
-On Linux with 16 GB of RAM or less, raise the memory-lock limit, so that
-ThetaSpool can keep the model trunk in memory. See
-[Choose memory settings](docs/how-to/run-and-serve.md#choose-memory-settings).
 
 ## Quickstart
 

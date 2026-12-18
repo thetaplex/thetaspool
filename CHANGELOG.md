@@ -65,7 +65,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
-- `serve`: a request with `reasoning_effort: "none"` (the OpenAI value for no thinking) is sent to the chat template as `"off"`. Before, the Qwen4 template stopped with an error.
+- `serve`: a request with `reasoning_effort` `"none"` or `"off"` turns thinking off through `enable_thinking: false`, so templates such as Qwen3.8-Flash-Next that do not list `"off"` as an effort level no longer fail.
 - A model folder on an exFAT or FAT drive no longer fails with "holds several models": hidden files such as macOS `._*.gguf` metadata are skipped.
 - CUDA: experts dropped from VRAM are no longer copied back to RAM; restarts keep the model in the page cache (Qwen3.8-Flash-Next on a T4: restart reply 1.6 → 3.0 tok/s).
 - Linux: weight mappings no longer use `MADV_RANDOM`, which made the kernel evict the trunk under a streaming expert cache; the trunk is prefetched instead.

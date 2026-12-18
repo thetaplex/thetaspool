@@ -67,6 +67,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- x86-64: the AVX2 8-bit dot-product kernel is compiled with AVX2 again. A closure in the inner loop did not get the kernel's `avx2,fma` target features, so each 32-element block made out-of-line calls to the intrinsics (0 `vpmaddubsw` instructions in the kernel, now 380).
 - `serve`: a request with `reasoning_effort` `"none"` or `"off"` turns thinking off through `enable_thinking: false`, so templates such as Qwen3.8-Flash-Next that do not list `"off"` as an effort level no longer fail.
 - A model folder on an exFAT or FAT drive no longer fails with "holds several models": hidden files such as macOS `._*.gguf` metadata are skipped.
 - CUDA: experts dropped from VRAM are no longer copied back to RAM; restarts keep the model in the page cache (Qwen3.8-Flash-Next on a T4: restart reply 1.6 → 3.0 tok/s).

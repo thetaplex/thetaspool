@@ -629,17 +629,26 @@ fn rows4<K: Kern, const N: usize>(
     ) {
         for (a, x) in acc.iter_mut().zip(xs) {
             let xq = xb(x, b);
-            let d = |r: usize| {
-                if ty == GgmlType::Q6K {
-                    K::dot_halves(&w[r], xq, h[r][0], h[r][1])
-                } else {
-                    K::dot(&w[r], xq)
-                }
+            // No closures here: a closure does not inherit the caller's
+            // `#[target_feature]`, so on x86-64 the AVX2 intrinsics inside it
+            // became out-of-line calls.
+            let i = if ty == GgmlType::Q6K {
+                [
+                    K::dot_halves(&w[0], xq, h[0][0], h[0][1]),
+                    K::dot_halves(&w[1], xq, h[1][0], h[1][1]),
+                    K::dot_halves(&w[2], xq, h[2][0], h[2][1]),
+                    K::dot_halves(&w[3], xq, h[3][0], h[3][1]),
+                ]
+            } else {
+                [
+                    K::dot(&w[0], xq),
+                    K::dot(&w[1], xq),
+                    K::dot(&w[2], xq),
+                    K::dot(&w[3], xq),
+                ]
             };
             // SAFETY: b < nb, checked by the caller.
-            *a = K::fma(*a, [d(0), d(1), d(2), d(3)], dw, unsafe {
-                *x.d.get_unchecked(b)
-            });
+            *a = K::fma(*a, i, dw, unsafe { *x.d.get_unchecked(b) });
         }
         if ty == GgmlType::Q4K {
             for (mn, x) in mins.iter_mut().zip(xs) {

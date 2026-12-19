@@ -343,19 +343,28 @@ impl DirectFile {
         let head = (offset - start) as usize;
         let map_len = head + len;
         // Fill the OS page cache with one large buffered read before touching
-        // the mapping, so the touch loop only takes minor faults.
+        // the mapping, so the touch loop only takes minor faults. A per-thread
+        // scratch buffer avoids pinning up to `POOL_MAX` (256 MB) of anonymous
+        // buffers in `POOL` for transient page-cache prefills.
         let want = (map_len as u64).min(self.size - start) as usize;
-        {
-            let mut buf = AlignedBuf::new(map_len);
+        std::thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with(|cell| -> io::Result<()> {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < want {
+                buf.resize(want, 0);
+            }
             // A file cut short since `open` would fault (SIGBUS) in the touch
             // loop below: fail the read instead.
-            if read_full(&self.cached, &mut buf.as_mut()[..want], start, self.size)? < want {
+            if read_full(&self.cached, &mut buf[..want], start, self.size)? < want {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "file shorter than when it was opened",
                 ));
             }
-        }
+            Ok(())
+        })?;
         let base = unsafe { self.mapping.ptr.add(start as usize) };
         unsafe {
             let mut i = 0;

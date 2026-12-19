@@ -67,7 +67,8 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
-- x86-64: the AVX2 8-bit dot-product kernel is compiled with AVX2 again (closures in `rows4` and `rows_q8_body` prevented `#[target_feature]` inlining), and x86-64 now uses `F16C` scale conversion, 256-bit `MXFP4` / `IQ4NL` / `Q4_0` / `Q4K` unpacking, register-only single-token kernels, `AVX-VNNI` (`vpdpbusd`) when available, and a 4-row AVX2 `BF16` dot-product kernel.
+- x86-64: the AVX2 8-bit dot-product kernel is compiled with AVX2 again (closures in `rows4` and `rows_q8_body` prevented `#[target_feature]` inlining), and x86-64 now uses `F16C` scale conversion, 256-bit `MXFP4` / `IQ4NL` / `Q4_0` / `Q4K` unpacking, register-only single-token kernels, `AVX-VNNI` (`vpdpbusd`) when available, and 4-row AVX2 `BF16` and `F32` dot-product kernels with `FTZ`/`DAZ` subnormal flushing.
+- CPU threading and memory defaults on Linux and Windows: `default_threads` uses P-cores or physical cores instead of all SMT logical CPUs; single-token expert loads and small vector steps skip nested Rayon barriers; `DirectFile::map` uses a per-thread scratch buffer instead of pinning up to 256 MB in `POOL`; and `default_budget_gb` leaves 1.2 GB of headroom when `trunk_copy` runs with swap enabled.
 - `serve`: a request with `reasoning_effort` `"none"` or `"off"` turns thinking off through `enable_thinking: false`, so templates such as Qwen3.8-Flash-Next that do not list `"off"` as an effort level no longer fail.
 - A model folder on an exFAT or FAT drive no longer fails with "holds several models": hidden files such as macOS `._*.gguf` metadata are skipped.
 - CUDA: experts dropped from VRAM are no longer copied back to RAM; restarts keep the model in the page cache (Qwen3.8-Flash-Next on a T4: restart reply 1.6 → 3.0 tok/s).

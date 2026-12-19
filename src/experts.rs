@@ -57,6 +57,11 @@ impl Expert {
         QMatrix::new(s.ty, s.rows, s.cols, &self.parts[i])
     }
 
+    /// Elements in the first projection (`rows * cols`).
+    pub fn proj_elems(&self) -> usize {
+        self.slices[0].rows * self.slices[0].cols
+    }
+
     /// SwiGLU expert on each of `xs`: `down(silu(gate x) * up x)`.
     pub fn forward_batch(&self, xs: &[&[f32]]) -> Vec<Vec<f32>> {
         let mut g = self.proj(0).matmul(xs);
@@ -65,6 +70,18 @@ impl Expert {
             *g = *g / (1.0 + (-*g).exp()) * u;
         }
         self.proj(2).matmul(&g)
+    }
+
+    /// Like [`Self::forward_batch`], running on the caller's thread so outer
+    /// `experts.par_iter()` workers do not spawn nested Rayon barriers across
+    /// threads blocked in `OnceLock::wait()`.
+    pub fn forward_batch_serial(&self, xs: &[&[f32]]) -> Vec<Vec<f32>> {
+        let mut g = self.proj(0).matmul_serial(xs);
+        let u = self.proj(1).matmul_serial(xs);
+        for (g, u) in g.iter_mut().flatten().zip(u.iter().flatten()) {
+            *g = *g / (1.0 + (-*g).exp()) * u;
+        }
+        self.proj(2).matmul_serial(&g)
     }
 }
 

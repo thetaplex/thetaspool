@@ -124,8 +124,9 @@ fn main() {
     }
 }
 
-/// Compute threads: the performance cores on Apple silicon (efficiency cores
-/// slow down every parallel step), otherwise all logical CPUs.
+/// Compute threads: performance cores where exposed (Apple silicon, hybrid
+/// Linux), otherwise physical cores (SMT hyperthreads contend for the same SIMD
+/// units and starve background I/O threads at barriers).
 fn default_threads() -> usize {
     #[cfg(target_os = "macos")]
     {
@@ -144,7 +145,76 @@ fn default_threads() -> usize {
             return n as usize;
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
+            let p_cpus = parse_cpu_list(&s);
+            let p_cores = unique_cores(&p_cpus);
+            if p_cores >= 4 {
+                return p_cores;
+            }
+            if p_cores > 0 {
+                return p_cpus.len().max(p_cores);
+            }
+        }
+        if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+            let cores = unique_cores(&parse_cpu_list(&s));
+            if cores > 0 {
+                return cores;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{
+            GetLogicalProcessorInformation, RelationProcessorCore,
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+        };
+        let mut bytes = 0u32;
+        unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes) };
+        let elem = size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        if bytes as usize >= elem {
+            let mut buf: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
+                vec![unsafe { std::mem::zeroed() }; bytes as usize / elem];
+            if unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut bytes) } != 0 {
+                let cores = buf[..bytes as usize / elem]
+                    .iter()
+                    .filter(|i| i.Relationship == RelationProcessorCore)
+                    .count();
+                if cores > 0 {
+                    return cores;
+                }
+            }
+        }
+    }
     std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cpu_list(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',').filter(|p| !p.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                out.extend(a..=b);
+            }
+        } else if let Ok(v) = part.parse::<usize>() {
+            out.push(v);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn unique_cores(cpus: &[usize]) -> usize {
+    let mut groups = std::collections::BTreeSet::new();
+    for &c in cpus {
+        let p = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
+        if let Ok(s) = std::fs::read_to_string(p) {
+            groups.insert(s.trim().to_string());
+        }
+    }
+    groups.len()
 }
 
 /// Prompt tokens per batch: `--batch`, else 2048 on the GPU (fuller expert
@@ -169,20 +239,48 @@ fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Ar
 
 /// The expert cache budget in bytes: `--budget-gb`, or the default for a
 /// model whose trunk (see `trunk_bytes`) takes `trunk` bytes.
-fn gb(a: &Args, trunk: u64) -> usize {
-    (a.get("budget-gb", default_budget_gb(trunk)) * 1e9) as usize
+fn gb(a: &Args, trunk: u64, trunk_copied: bool) -> usize {
+    (a.get("budget-gb", default_budget_gb(trunk, trunk_copied)) * 1e9) as usize
 }
 
 /// Expert memory without `--budget-gb`: the memory free now less the model's
-/// trunk and 0.5 GB for the sequence state, buffers and what other programs
-/// grow into; at least 1 GB. Where free memory is unknown, half the RAM less
-/// 4 GB, within 3–24 GB. A Linux cgroup limit bounds both.
-fn default_budget_gb(trunk: u64) -> f64 {
+/// trunk and 0.5 GB (1.2 GB when the trunk was copied into unlocked anonymous
+/// memory on a Linux host with swap enabled, so page-cache growth does not push
+/// the anonymous trunk copy into swap); at least 1 GB. Where free memory is
+/// unknown, half the RAM less 4 GB, within 3–24 GB. A Linux cgroup limit bounds both.
+fn default_budget_gb(trunk: u64, trunk_copied: bool) -> f64 {
+    let margin = if trunk_copied && linux_has_swap() {
+        1.2
+    } else {
+        0.5
+    };
     if let Some(avail) = available_bytes() {
-        return ((avail as f64 - trunk as f64) / 1e9 - 0.5).max(1.0);
+        return ((avail as f64 - trunk as f64) / 1e9 - margin).max(1.0);
     }
     let Some(ram) = ram_bytes() else { return 3.0 };
-    (ram as f64 / 1e9 / 2.0 - 4.0).clamp(3.0, 24.0)
+    (ram as f64 / 2.0 / 1e9 - 4.0).clamp(3.0, 24.0)
+}
+
+fn linux_has_swap() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("SwapTotal:"))?
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .is_some_and(|kb| kb > 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Bytes of the weights read for every token besides the experts: all
@@ -349,6 +447,7 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
     }
     // Locked or copied pages already count as used, so they leave the trunk in the budget.
     let mut trunk = trunk_bytes(&m.g);
+    let mut trunk_copied = false;
     let mut trunk_note = String::new();
     if m.backend() == "cpu" && !a.has("no-lock") {
         match m.g.lock_trunk() {
@@ -359,6 +458,7 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             _ if copy_fits(trunk) => match m.g.copy_trunk() {
                 Ok(n) if n > 0 => {
                     trunk = trunk.saturating_sub(n);
+                    trunk_copied = true;
                     trunk_note = format!(", trunk copied ({:.1} GB)", n as f64 / 1e9);
                 }
                 Ok(_) => {}
@@ -370,7 +470,7 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             Ok(_) => eprintln!("trunk not kept in RAM: it does not fit in free memory"),
         }
     }
-    let budget = gb(a, trunk);
+    let budget = gb(a, trunk, trunk_copied);
     m.experts.set_budget(budget);
     let total = m.experts.total_bytes();
     let direct = a.has("direct-io");
@@ -633,7 +733,7 @@ fn bench_io(path: &Path, a: &Args) {
     let (num_experts, expert_bytes) = (store.num_experts, store.expert_bytes);
     let mut cache = ExpertCache::new(
         Arc::new(store),
-        gb(a, trunk_bytes(&g)),
+        gb(a, trunk_bytes(&g), false),
         a.get("io-threads", 16),
     );
     if a.has("direct-io") {

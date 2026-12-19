@@ -580,13 +580,18 @@ impl Model {
                 .collect::<io::Result<Vec<_>>>()?;
             return Ok(self.run_experts(&loaded, users, xs));
         }
+        let serial = experts.len() >= rayon::current_num_threads();
         experts
             .par_iter()
             .zip(users)
             .map(|(p, us)| {
                 let ex = p.wait()?;
                 let xe: Vec<&[f32]> = us.iter().map(|&t| xs[t].as_slice()).collect();
-                Ok(ex.forward_batch(&xe))
+                if serial || (xe.len() <= 2 && ex.proj_elems() <= 1_048_576) {
+                    Ok(ex.forward_batch_serial(&xe))
+                } else {
+                    Ok(ex.forward_batch(&xe))
+                }
             })
             .collect()
     }
@@ -1022,7 +1027,7 @@ impl Model {
             .zip(&w)
             .map(|(normed, w)| {
                 let mut mixed = vec![0.0; d];
-                mixed.par_chunks_mut(256).enumerate().for_each(|(ci, out)| {
+                let mix_chunk = |(ci, out): (usize, &mut [f32])| {
                     let base = ci * 256;
                     for s in 0..hc {
                         let off = s * d + base;
@@ -1030,7 +1035,12 @@ impl Model {
                             *o += sigmoid(w[off + j]) * normed[off + j] / hc as f32;
                         }
                     }
-                });
+                };
+                if d * hc <= 32_768 {
+                    mixed.chunks_mut(256).enumerate().for_each(mix_chunk);
+                } else {
+                    mixed.par_chunks_mut(256).enumerate().for_each(mix_chunk);
+                }
                 mixed
             })
             .collect();
@@ -1081,7 +1091,7 @@ impl Model {
                 let qkv = &qkvz[..qkv_len];
                 let mut co = vec![0.0; qkv_len];
                 let state: &[f32] = conv;
-                co.par_chunks_mut(256).enumerate().for_each(|(ci, out)| {
+                let conv_chunk = |(ci, out): (usize, &mut [f32])| {
                     let base = ci * 256;
                     for (j, o) in out.iter_mut().enumerate() {
                         let ch = base + j;
@@ -1092,7 +1102,12 @@ impl Model {
                         }
                         *o = silu(s);
                     }
-                });
+                };
+                if qkv_len * k <= 65_536 {
+                    co.chunks_mut(256).enumerate().for_each(conv_chunk);
+                } else {
+                    co.par_chunks_mut(256).enumerate().for_each(conv_chunk);
+                }
                 conv.copy_within(qkv_len.., 0);
                 let n = conv.len();
                 conv[n - qkv_len..].copy_from_slice(qkv);
@@ -1216,7 +1231,7 @@ impl Model {
             });
             let idx: Vec<usize> = sel.unwrap_or_else(|| (0..t).collect());
             let mut out = vec![0.0f32; nh * hd];
-            out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
+            let attn_head = |(h, o): (usize, &mut [f32])| {
                 let g = h / group;
                 let qh = &q[h * hd..(h + 1) * hd];
                 let key = |j: usize| &kc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
@@ -1232,7 +1247,12 @@ impl Model {
                     let w = s / sum;
                     o.iter_mut().zip(val(j)).for_each(|(o, v)| *o += w * v);
                 }
-            });
+            };
+            if idx.len() < 128 {
+                out.chunks_mut(hd).enumerate().for_each(attn_head);
+            } else {
+                out.par_chunks_mut(hd).enumerate().for_each(attn_head);
+            }
             out.iter_mut()
                 .zip(&gate)
                 .for_each(|(o, g)| *o *= sigmoid(*g));

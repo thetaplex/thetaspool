@@ -378,16 +378,75 @@ impl<'a> QMatrix<'a> {
         }
     }
 
-    /// `out[k] = row_dot(r0 + k, x)`. BF16 on ARM64 and AVX2 x86-64 runs 4 rows
-    /// at once: the same sums in the same order, but 4 independent chains of adds.
+    /// `y = W x` on the caller's thread (used inside outer `experts.par_iter()`
+    /// so compute threads do not nest fork-join barriers behind I/O waits).
+    pub fn matvec_serial(&self, x: &[f32], y: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(y.len(), self.rows);
+        if int_path(self.ty) {
+            let xq = Q8::new(x);
+            simd::rows_q8()(self, 0, std::slice::from_ref(&xq), y);
+        } else {
+            self.rows_dot(0, x, y);
+        }
+    }
+
+    /// `ys[t] = W xs[t]` on the caller's thread, matching [`Self::matmul`] bit for bit.
+    pub fn matmul_serial(&self, xs: &[impl AsRef<[f32]>]) -> Vec<Vec<f32>> {
+        let t = xs.len();
+        if t > 512 {
+            return xs.chunks(512).flat_map(|c| self.matmul_serial(c)).collect();
+        }
+        if t == 1 {
+            let mut y = vec![0.0; self.rows];
+            self.matvec_serial(xs[0].as_ref(), &mut y);
+            return vec![y];
+        }
+        const TILE: usize = 32;
+        let q8 = int_path(self.ty);
+        let xq: Vec<Q8> = if q8 {
+            xs.iter().map(|x| Q8::new(x.as_ref())).collect()
+        } else {
+            vec![]
+        };
+        let rows = simd::rows_q8();
+        let mut ys = vec![vec![0.0; self.rows]; t];
+        let mut buf = vec![0.0; TILE * t];
+        for i in 0..self.rows.div_ceil(TILE) {
+            let r0 = i * TILE;
+            let n = TILE.min(self.rows - r0);
+            let out = &mut buf[..n * t];
+            out.fill(0.0);
+            if q8 {
+                rows(self, r0, &xq, out);
+            } else {
+                for (o, x) in out.chunks_mut(n).zip(xs) {
+                    self.rows_dot(r0, x.as_ref(), o);
+                }
+            }
+            for (y, o) in ys.iter_mut().zip(out.chunks(n)) {
+                y[r0..r0 + n].copy_from_slice(o);
+            }
+        }
+        ys
+    }
+
+    /// `out[k] = row_dot(r0 + k, x)`. BF16 (ARM64 and AVX2 x86-64) and F32
+    /// (AVX2 x86-64) run 4 rows at once: the same 8-lane sums in the same order.
     fn rows_dot(&self, r0: usize, x: &[f32], out: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if self.ty == GgmlType::BF16
+        if matches!(self.ty, GgmlType::BF16 | GgmlType::F32)
             && x.len().is_multiple_of(8)
             && std::arch::is_x86_feature_detected!("avx2")
         {
             // SAFETY: `avx2` detected above; `x.len()` is a multiple of 8.
-            let k = unsafe { bf16_rows_avx2(self, r0, x, out) };
+            let k = unsafe {
+                if self.ty == GgmlType::BF16 {
+                    float_rows_avx2::<true>(self, r0, x, out)
+                } else {
+                    float_rows_avx2::<false>(self, r0, x, out)
+                }
+            };
             for (j, o) in out.iter_mut().enumerate().skip(k) {
                 *o = self.row_dot(r0 + j, x);
             }
@@ -529,12 +588,51 @@ fn bf16_dot4(w: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
     }
 }
 
+/// Sets x86-64 `MXCSR` `FTZ | DAZ` (`0x8040`) for the guard's lifetime so
+/// subnormal `BF16` / `F32` weights or `silu` products do not trigger ~140-cycle
+/// denormal microcode assists during `vmulps` / `vaddps`.
+#[cfg(target_arch = "x86_64")]
+struct Ftzdaz(u32);
+
+#[cfg(target_arch = "x86_64")]
+impl Ftzdaz {
+    #[inline]
+    fn new() -> Self {
+        let mut old = 0u32;
+        // SAFETY: reads and sets only FTZ/DAZ bits in this thread's MXCSR, restored on drop.
+        unsafe {
+            std::arch::asm!("stmxcsr [{p}]", p = in(reg) &mut old, options(nostack, preserves_flags));
+            let ftz = old | 0x8040;
+            std::arch::asm!("ldmxcsr [{p}]", p = in(reg) &ftz, options(nostack, preserves_flags));
+        }
+        Self(old)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for Ftzdaz {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: restores the exact MXCSR saved in `Ftzdaz::new`.
+        unsafe {
+            std::arch::asm!("ldmxcsr [{p}]", p = in(reg) &self.0, options(nostack, preserves_flags));
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn bf16_rows_avx2(m: &QMatrix, r0: usize, x: &[f32], out: &mut [f32]) -> usize {
+unsafe fn float_rows_avx2<const BF16: bool>(
+    m: &QMatrix,
+    r0: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> usize {
     use std::arch::x86_64::*;
+    let _ftz = Ftzdaz::new();
+    let elem = if BF16 { 2 } else { 4 };
     let rb = m.row_bytes();
-    assert!(rb >= 2 * x.len());
+    assert!(rb >= elem * x.len());
     let mut k = 0;
     while k + 4 <= out.len() {
         let p0 = m.data[(r0 + k) * rb..(r0 + k + 1) * rb].as_ptr();
@@ -547,27 +645,38 @@ unsafe fn bf16_rows_avx2(m: &QMatrix, r0: usize, x: &[f32], out: &mut [f32]) -> 
         let mut a2 = _mm256_setzero_ps();
         let mut a3 = _mm256_setzero_ps();
         for i in (0..x.len()).step_by(8) {
-            // SAFETY: `i + 8 <= x.len()` and each row slice holds at least `2 * x.len()` bytes.
+            // SAFETY: `i + 8 <= x.len()` and each row slice holds at least `elem * x.len()` bytes.
             unsafe {
                 let xv = _mm256_loadu_ps(xp.add(i));
-                let off = 2 * i;
-                // A bf16 is the high half of an f32: zero-extend u16 -> u32 and shift left 16.
-                let w0 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                    _mm256_cvtepu16_epi32(_mm_loadu_si128(p0.add(off) as *const __m128i)),
-                    16,
-                ));
-                let w1 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                    _mm256_cvtepu16_epi32(_mm_loadu_si128(p1.add(off) as *const __m128i)),
-                    16,
-                ));
-                let w2 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                    _mm256_cvtepu16_epi32(_mm_loadu_si128(p2.add(off) as *const __m128i)),
-                    16,
-                ));
-                let w3 = _mm256_castsi256_ps(_mm256_slli_epi32(
-                    _mm256_cvtepu16_epi32(_mm_loadu_si128(p3.add(off) as *const __m128i)),
-                    16,
-                ));
+                let off = elem * i;
+                let (w0, w1, w2, w3) = if BF16 {
+                    // A bf16 is the high half of an f32: zero-extend u16 -> u32 and shift left 16.
+                    (
+                        _mm256_castsi256_ps(_mm256_slli_epi32(
+                            _mm256_cvtepu16_epi32(_mm_loadu_si128(p0.add(off) as *const __m128i)),
+                            16,
+                        )),
+                        _mm256_castsi256_ps(_mm256_slli_epi32(
+                            _mm256_cvtepu16_epi32(_mm_loadu_si128(p1.add(off) as *const __m128i)),
+                            16,
+                        )),
+                        _mm256_castsi256_ps(_mm256_slli_epi32(
+                            _mm256_cvtepu16_epi32(_mm_loadu_si128(p2.add(off) as *const __m128i)),
+                            16,
+                        )),
+                        _mm256_castsi256_ps(_mm256_slli_epi32(
+                            _mm256_cvtepu16_epi32(_mm_loadu_si128(p3.add(off) as *const __m128i)),
+                            16,
+                        )),
+                    )
+                } else {
+                    (
+                        _mm256_loadu_ps(p0.add(off) as *const f32),
+                        _mm256_loadu_ps(p1.add(off) as *const f32),
+                        _mm256_loadu_ps(p2.add(off) as *const f32),
+                        _mm256_loadu_ps(p3.add(off) as *const f32),
+                    )
+                };
                 // Multiply, then add (not fused), matching `fdot_lanes` bit for bit.
                 a0 = _mm256_add_ps(a0, _mm256_mul_ps(w0, xv));
                 a1 = _mm256_add_ps(a1, _mm256_mul_ps(w1, xv));
@@ -2517,30 +2626,34 @@ mod tests {
                 }
             }
         }
-        // BF16 AVX2 4-row path matches `matvec_f32` (`row_dot`) bit for bit.
-        for rows in [1, 3, 4, 7, 8] {
-            for cols in [8, 16, 24, 512, 520] {
-                let mut st = (rows * 53 + cols * 19) as u32;
-                let mut data: Vec<u8> = (0..rows * cols * 2)
-                    .map(|_| {
-                        st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        (st >> 24) as u8
-                    })
-                    .collect();
-                for blk in data.chunks_exact_mut(2) {
-                    blk[1] &= 0x43; // keep bf16 exponents finite
-                }
-                let m = QMatrix::new(GgmlType::BF16, rows, cols, &data);
-                let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.41).cos()).collect();
-                let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
-                m.matvec(&x, &mut a);
-                m.matvec_f32(&x, &mut b);
-                for (r, (p, q)) in a.iter().zip(&b).enumerate() {
-                    assert_eq!(
-                        p.to_bits(),
-                        q.to_bits(),
-                        "BF16 rows={rows} cols={cols} row={r}: {p} vs {q}"
-                    );
+        // BF16 and F32 AVX2 4-row paths match `matvec_f32` (`row_dot`) bit for bit on normal floats.
+        for ty in [GgmlType::BF16, GgmlType::F32] {
+            let bb = ty.block().unwrap().1;
+            for rows in [1, 3, 4, 7, 8] {
+                for cols in [8, 16, 24, 512, 520] {
+                    let mut st = (rows * 53 + cols * 19 + bb) as u32;
+                    let mut data: Vec<u8> = (0..rows * cols * bb)
+                        .map(|_| {
+                            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (st >> 24) as u8
+                        })
+                        .collect();
+                    for blk in data.chunks_exact_mut(bb) {
+                        // Keep exponents in normal range [2^-15, 2^1] so FTZ/DAZ does not flush test inputs.
+                        blk[bb - 1] = (blk[bb - 1] & 0x87) | 0x38;
+                    }
+                    let m = QMatrix::new(ty, rows, cols, &data);
+                    let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.41).cos()).collect();
+                    let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
+                    m.matvec(&x, &mut a);
+                    m.matvec_f32(&x, &mut b);
+                    for (r, (p, q)) in a.iter().zip(&b).enumerate() {
+                        assert_eq!(
+                            p.to_bits(),
+                            q.to_bits(),
+                            "{ty:?} rows={rows} cols={cols} row={r}: {p} vs {q}"
+                        );
+                    }
                 }
             }
         }

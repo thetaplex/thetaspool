@@ -32,6 +32,8 @@ Writes the generated text to stdout and statistics to stderr.
 OpenAI-compatible HTTP server: `POST /v1/chat/completions` (messages, `tools`,
 `stream`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`,
 `reasoning_effort`, `chat_template_kwargs`), `GET /v1/models`, `GET /health`.
+Anthropic Messages API: `POST /v1/messages` (text, tools, streaming; images are
+ignored) and `POST /v1/messages/count_tokens`.
 The prompt is rendered with the GGUF's own chat template. Requests run one at a
 time. The server keeps model states at the start and end of recent replies and
 reuses the longest one that prefixes the next prompt; `usage.prompt_tokens_details.cached_tokens`

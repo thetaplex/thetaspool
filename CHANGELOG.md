@@ -8,6 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `serve` answers the Anthropic Messages API at `POST /v1/messages` (text, tools, streaming; images ignored), translated to the chat path (ADR 20).
 - Trunk copy on the CPU when the lock fails or on Windows ([ADR 19](docs/adr/0019-trunk-copy-when-the-lock-fails.md)). The backend line says `trunk copied (N GB)`. `--no-lock` turns off both the lock and the copy.
 - Vulkan backend (`--features vulkan`) for Intel Iris Xe, AMD and Qualcomm Adreno GPUs: Q8_0 and Q4_K trunk matrices run on the GPU; the loader is opened at run time (ADR 17).
 - Metal: Qwen3.8-Flash-Next runs on the GPU: split tensors and Q5_K weights have GPU kernels.

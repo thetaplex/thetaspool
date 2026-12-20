@@ -1,0 +1,286 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+  # Test builds and installers when the release setup changes (no release is made).
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/install.ps1
+      - packaging/**
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            features: ""
+            ext: tar.gz
+          # Oldest supported runners: glibc 2.35, so the binary runs on Ubuntu 22.04 and Debian 12.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: "cuda,vulkan"
+            ext: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            features: "cuda,vulkan"
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: "cuda,vulkan"
+            ext: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            features: "vulkan"
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Check tag matches Cargo.toml (Unix)
+        if: startsWith(github.ref, 'refs/tags/') && runner.os != 'Windows'
+        shell: bash
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$tag_ver" != "$cargo_ver" ]; then
+            echo "Tag version ($tag_ver) differs from Cargo.toml version ($cargo_ver)" >&2
+            exit 1
+          fi
+
+      - name: Check tag matches Cargo.toml (Windows)
+        if: startsWith(github.ref, 'refs/tags/') && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tagVer = $env:GITHUB_REF_NAME -replace '^v', ''
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($tagVer -ne $cargoVer) {
+            Write-Error "Tag version ($tagVer) differs from Cargo.toml version ($cargoVer)"
+            exit 1
+          }
+
+      - name: Build and pack (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          args=(--release --locked --target "${{ matrix.target }}")
+          if [ -n "${{ matrix.features }}" ]; then
+            args+=(--features "${{ matrix.features }}")
+          fi
+          cargo build "${args[@]}"
+          mkdir -p stage dist
+          cp "target/${{ matrix.target }}/release/thetaspool" LICENSE NOTICE stage/
+          tar -C stage -czf "dist/thetaspool-${{ matrix.target }}.tar.gz" thetaspool LICENSE NOTICE
+
+      - name: Build and pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cargoArgs = @('build', '--release', '--locked', '--target', '${{ matrix.target }}')
+          if ('${{ matrix.features }}') {
+            $cargoArgs += @('--features', '${{ matrix.features }}')
+          }
+          cargo @cargoArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/thetaspool.exe", LICENSE, NOTICE stage/
+          Compress-Archive -Path stage/thetaspool.exe, stage/LICENSE, stage/NOTICE -DestinationPath "dist/thetaspool-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: thetaspool-${{ matrix.target }}.${{ matrix.ext }}
+          path: dist/thetaspool-${{ matrix.target }}.${{ matrix.ext }}
+
+  install-test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Lint and test install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck scripts/install.sh
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum thetaspool-*.tar.gz thetaspool-*.zip > SHA256SUMS
+            else
+              shasum -a 256 thetaspool-*.tar.gz thetaspool-*.zip > SHA256SUMS
+            fi
+          )
+
+          python3 -m http.server 8000 --directory dist --bind 127.0.0.1 >/dev/null 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS http://127.0.0.1:8000/SHA256SUMS >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          install_dir="$(mktemp -d)"
+          THETASPOOL_DOWNLOAD_URL=http://127.0.0.1:8000 THETASPOOL_INSTALL_DIR="$install_dir" sh scripts/install.sh
+          got="$("$install_dir/thetaspool" --version)"
+          expected="thetaspool $cargo_ver"
+          if [ "$got" != "$expected" ]; then
+            echo "expected '$expected', got '$got'" >&2
+            exit 1
+          fi
+
+          sed 's/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' dist/SHA256SUMS > dist/SHA256SUMS.bad
+          mv dist/SHA256SUMS.bad dist/SHA256SUMS
+          bad_dir="$(mktemp -d)"
+          if THETASPOOL_DOWNLOAD_URL=http://127.0.0.1:8000 THETASPOOL_INSTALL_DIR="$bad_dir" sh scripts/install.sh; then
+            echo "expected checksum mismatch failure" >&2
+            exit 1
+          fi
+          if [ -e "$bad_dir/thetaspool" ]; then
+            echo "binary should not exist after checksum mismatch" >&2
+            exit 1
+          fi
+
+      - name: Test install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The second install must fail; a failing native command must not stop this step.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $lines = Get-ChildItem dist/thetaspool-* | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $sumsPath = Join-Path (Resolve-Path dist) 'SHA256SUMS'
+          [System.IO.File]::WriteAllLines($sumsPath, $lines)
+
+          $py = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
+          $srv = Start-Process -FilePath $py -ArgumentList '-m', 'http.server', '8000', '--directory', 'dist', '--bind', '127.0.0.1' -PassThru -NoNewWindow
+          try {
+            for ($i = 0; $i -lt 20; $i++) {
+              try {
+                Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8000/SHA256SUMS' | Out-Null
+                break
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+
+            $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $installDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ts-install-' + [System.Guid]::NewGuid().ToString('N'))
+            $env:THETASPOOL_DOWNLOAD_URL = 'http://127.0.0.1:8000'
+            $env:THETASPOOL_INSTALL_DIR = $installDir
+            pwsh -NoProfile -File scripts/install.ps1
+            if ($LASTEXITCODE -ne 0) { throw "installer failed with exit $LASTEXITCODE" }
+            $got = (& (Join-Path $installDir 'thetaspool.exe') --version).Trim()
+            $expected = "thetaspool $cargoVer"
+            if ($got -ne $expected) { throw "expected '$expected', got '$got'" }
+
+            $badLines = $lines | ForEach-Object { $_ -replace '^[0-9a-f]{64}', ('0' * 64) }
+            [System.IO.File]::WriteAllLines($sumsPath, $badLines)
+            $badDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ts-bad-' + [System.Guid]::NewGuid().ToString('N'))
+            $env:THETASPOOL_INSTALL_DIR = $badDir
+            pwsh -NoProfile -File scripts/install.ps1
+            if ($LASTEXITCODE -eq 0) { throw 'expected checksum mismatch failure' }
+            if (Test-Path (Join-Path $badDir 'thetaspool.exe')) { throw 'binary should not exist after checksum mismatch' }
+            # The runner ends the step with `exit $LASTEXITCODE`; the failed run above was expected.
+            $global:LASTEXITCODE = 0
+          } finally {
+            Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
+          }
+
+  glibc:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: thetaspool-${{ matrix.target }}.tar.gz
+          path: dist
+      - name: Run binary on older glibc images
+        run: |
+          mkdir -p bin
+          tar -xzf "dist/thetaspool-${{ matrix.target }}.tar.gz" -C bin
+          for img in ubuntu:22.04 debian:12; do
+            echo "Testing $img (${{ matrix.target }})"
+            out="$(docker run --rm -v "$PWD/bin:/opt/ts:ro" "$img" /opt/ts/thetaspool --version 2>&1)"
+            echo "$out"
+            if echo "$out" | grep -q GLIBC; then exit 1; fi
+            docker run --rm -v "$PWD/bin:/opt/ts:ro" "$img" /opt/ts/thetaspool list
+          done
+
+  release:
+    needs: [build, install-test, glibc]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        run: |
+          (cd dist && sha256sum thetaspool-*.tar.gz thetaspool-*.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* scripts/install.sh scripts/install.ps1 \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
+
+      - name: Get Homebrew tap token
+        id: tap-token
+        if: vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: thetaplex
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open Homebrew tap PR
+        env:
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          APP_SLUG: ${{ steps.tap-token.outputs.app-slug }}
+        run: scripts/update-homebrew-tap.sh "${GITHUB_REF_NAME#v}" dist/SHA256SUMS

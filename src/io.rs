@@ -221,6 +221,15 @@ fn page_size() -> usize {
     p as usize
 }
 
+#[cfg(target_os = "linux")]
+fn is_wsl2() -> bool {
+    static WSL2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WSL2.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| release.contains("microsoft-standard-WSL2"))
+    })
+}
+
 /// A file opened for uncached positional reads and (on Unix) read-only mappings.
 /// Safe to share across threads.
 pub struct DirectFile {
@@ -318,8 +327,8 @@ impl DirectFile {
         })
     }
 
-    /// Return `len` bytes at `offset` from the whole-file mapping, faulting
-    /// every page in before returning so later compute never stalls on the SSD.
+    /// Return `len` bytes at `offset` from the whole-file mapping, prefaulting
+    /// the requested range before returning it to the compute threads.
     #[cfg(unix)]
     pub fn map(&self, offset: u64, len: usize) -> io::Result<Region> {
         let past_end = || io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of file");
@@ -342,10 +351,44 @@ impl DirectFile {
         let start = offset / p * p;
         let head = (offset - start) as usize;
         let map_len = head + len;
+        let base = unsafe { self.mapping.ptr.add(start as usize) };
+        let region = Region {
+            backing: Backing::Map {
+                _owner: Arc::clone(&self.mapping),
+                ptr: base,
+                len: map_len,
+            },
+            start: head,
+            len,
+        };
+        let shortened = || {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file shorter than when it was opened",
+            )
+        };
+        // WSL2's virtual disk has a large readahead window. Ask the kernel to
+        // load the requested pages, then wait for and install them in the
+        // mapping without copying the expert through a scratch buffer.
+        // Older kernels may not support POPULATE_READ; keep the buffered path.
+        #[cfg(target_os = "linux")]
+        if is_wsl2()
+            // SAFETY: `base` is page-aligned and the range is in the live mapping.
+            && unsafe {
+                libc::madvise(base.cast(), map_len, libc::MADV_WILLNEED) == 0
+                    && libc::madvise(base.cast(), map_len, libc::MADV_POPULATE_READ) == 0
+            }
+        {
+            // The last partial page can still fault in after a truncation.
+            if self.cached.metadata()?.len() < offset + len as u64 {
+                return Err(shortened());
+            }
+            return Ok(region);
+        }
         // Fill the OS page cache with one large buffered read before touching
         // the mapping, so the touch loop only takes minor faults. A per-thread
         // scratch buffer avoids pinning up to `POOL_MAX` (256 MB) of anonymous
-        // buffers in `POOL` for transient page-cache prefills.
+        // buffers for transient page-cache prefills.
         let want = (map_len as u64).min(self.size - start) as usize;
         std::thread_local! {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -358,14 +401,10 @@ impl DirectFile {
             // A file cut short since `open` would fault (SIGBUS) in the touch
             // loop below: fail the read instead.
             if read_full(&self.cached, &mut buf[..want], start, self.size)? < want {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "file shorter than when it was opened",
-                ));
+                return Err(shortened());
             }
             Ok(())
         })?;
-        let base = unsafe { self.mapping.ptr.add(start as usize) };
         unsafe {
             let mut i = 0;
             while i < map_len {
@@ -373,15 +412,7 @@ impl DirectFile {
                 i += page;
             }
         }
-        Ok(Region {
-            backing: Backing::Map {
-                _owner: Arc::clone(&self.mapping),
-                ptr: base,
-                len: map_len,
-            },
-            start: head,
-            len,
-        })
+        Ok(region)
     }
 
     /// Map `len` bytes at `offset` read-only; falls back to [`Self::read`] on
@@ -424,36 +455,55 @@ fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 #[cfg(windows)]
 fn pread(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::CreateEventW;
+
+    /// One event per I/O thread, reused across reads. Creating and closing a
+    /// kernel handle for every expert read costs thousands of extra syscalls
+    /// per generated token on a cache miss.
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static EVENT: std::cell::RefCell<Option<Event>> = const { std::cell::RefCell::new(None) };
+    }
+
     let h = file.as_raw_handle() as _;
     // At most 1 GiB per call (a multiple of the sector size); read_full loops.
     let len = buf.len().min(1 << 30) as u32;
-    unsafe {
-        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        if event.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let mut ov: OVERLAPPED = std::mem::zeroed();
-        ov.Anonymous.Anonymous.Offset = offset as u32;
-        ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        ov.hEvent = event;
-        let mut n = 0u32;
-        let started = ReadFile(h, buf.as_mut_ptr(), len, std::ptr::null_mut(), &mut ov) != 0
-            || io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING as i32);
-        let r = if started && GetOverlappedResult(h, &ov, &mut n, 1) != 0 {
-            Ok(n as usize)
-        } else {
-            match io::Error::last_os_error() {
-                e if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => Ok(0),
-                e => Err(e),
+    EVENT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let e = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if e.is_null() {
+                return Err(io::Error::last_os_error());
             }
-        };
-        CloseHandle(event);
-        r
-    }
+            *slot = Some(Event(e));
+        }
+        let event = slot.as_ref().unwrap().0;
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.Anonymous.Anonymous.Offset = offset as u32;
+            ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+            ov.hEvent = event;
+            let mut n = 0u32;
+            let started = ReadFile(h, buf.as_mut_ptr(), len, std::ptr::null_mut(), &mut ov) != 0
+                || io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING as i32);
+            if started && GetOverlappedResult(h, &ov, &mut n, 1) != 0 {
+                Ok(n as usize)
+            } else {
+                match io::Error::last_os_error() {
+                    e if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => Ok(0),
+                    e => Err(e),
+                }
+            }
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -581,6 +631,23 @@ mod tests {
         assert!(ef.map(0, 0).unwrap().is_empty());
         drop(ef);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_read_rejects_truncation_within_a_page() {
+        let dir =
+            std::env::temp_dir().join(format!("thetaspool-io-truncate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.bin");
+        std::fs::write(&path, [7; 128]).unwrap();
+        let f = DirectFile::open(&path).unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.set_len(64).unwrap();
+        let err = f.map(48, 32).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(&*f.map(48, 16).unwrap(), &[7; 16]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

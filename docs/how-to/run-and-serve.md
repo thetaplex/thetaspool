@@ -50,8 +50,10 @@ and are skipped. The cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 
 The reply goes to stdout; the backend, cache size and speed go to stderr.
 `-n` caps the reply length (default 128 tokens). `--think` lets Qwen4 reason
-before answering; gpt-oss always reasons, and its raw output shows the
-`analysis` and `final` channels.
+before answering. For gpt-oss, `run` prints the user-facing content and hides
+the Harmony `analysis` channel by default. Pass `--raw-output` to print the
+complete Harmony stream, including its `analysis` and `final` channels. This is
+separate from `--raw`, which sends the prompt without applying the chat template.
 
 ## Choose memory settings
 

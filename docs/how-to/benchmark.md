@@ -59,3 +59,46 @@ expert streaming.
    with the results.
 
 Publish every number with the command and hardware that produced it.
+
+## Benchmark CPU inference on WSL2
+
+Keep the GGUF on the WSL Linux filesystem (for example under `~/models`),
+not on a Windows mount such as `/mnt/c`. Use `--cpu` to hold the backend
+constant and an explicit `--budget-gb` to keep the expert-cache budget the
+same across runs. Compare the same repetition across builds: a restart and
+an in-process repeat can have very different amounts of data in RAM.
+
+```bash
+./target/release/thetaspool run models/gpt-oss-20b --cpu --budget-gb 4 \
+  --raw -p 'Explain why solid state drives are faster than hard disk drives in three sentences.' \
+  -n 12 --repeat 2
+```
+
+If tuning `--io-threads`, compare 4, 8 and the default 16. More readers can
+use more CPU time without making inference faster. Report prefill and decode
+separately; the expert-cache hit rate measures cache entries, not whether
+every mapped page was still in RAM.
+
+For example, on WSL2 6.18.58.1 (Core i7-1265U, 9.7 GiB RAM, model files on
+ext4), we ran the command above without `--repeat 2`, evicting only the GGUF
+pages from the Linux page cache before each run. For Qwen4 we used
+`models/qwen4-35b-a3b` and `THETASPOOL_PROFILE=1`, otherwise the same flags.
+
+| Model | Wall time before → after | Prefill tok/s before → after | Decode tok/s before → after |
+|---|---:|---:|---:|
+| gpt-oss-20b MXFP4 | 54.75–56.97 s → 47.23 s | 0.75–0.77 → 0.61 | 0.57–0.58 → 0.86 |
+| Qwen4-35B-A3B Q4_K_M | 57.83 s → 54.36 s | 0.88 → 0.82 | 0.75 → 0.79 |
+
+We also compared a 4 GB and 6 GB expert cache on that 9.7 GiB machine with
+gpt-oss, a 15-token prompt, and 12 generated tokens. On the second repetition,
+the cache grew from 302 to 453 experts; the hit rate rose from 55.8% to 80.5%,
+and expert bytes requested on cache misses fell from 4.69/4.22 GB (prompt/reply)
+to 2.37/1.56 GB. Peak RSS was similar (9.7 GB in both cases). Wall-time
+measurements varied too much to claim a decode-speed gain, so treat a larger
+budget as a setting to test against available RAM and swap, not a universal
+default. The reported expert bytes count cache misses; mapped pages may still
+be in the OS page cache.
+
+The generated text matched byte for byte. These are short cold runs on one
+machine; the lower wall times did not come from faster prefill. Qwen4's peak
+RSS rose from 8.98 to 9.71 GB and includes the mapped file pages.

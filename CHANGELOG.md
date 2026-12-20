@@ -45,6 +45,10 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- WSL2 mapped expert reads prefetch and populate file pages in the kernel instead of copying weights through a scratch buffer. Older kernels keep the buffered path.
+- On integrated GPUs, single-token products use the CPU SIMD path instead of Vulkan submission and wait; the default expert-cache budget reserves room for Vulkan's shared-RAM weight cache. Intel integrated GPUs (Iris Xe) now default to the CPU because the scalar Vulkan kernels are slower; `THETASPOOL_VULKAN=1` forces Vulkan.
+- Windows expert reads reuse one overlapped-I/O event per I/O thread instead of creating and closing a kernel handle per read.
+- Qwen4's shared expert now runs while routed experts are still being read from disk, overlapping compute with I/O.
 - Docs: no setup needed for the memory-lock limit. We added MTP guidance for small machines and a CPU comparison with llama.cpp in the benchmark summary.
 - On the CPU, the trunk weights are locked in memory (`mlock`), so the OS no longer evicts them and reads them again for each token; on an 8 GB Linux host, agent turns were 10–13 % faster. The lock needs a memory-lock limit of about 3 GB (`ulimit -l`); if it fails, ThetaSpool continues without it. The expert-cache budget no longer subtracts the locked trunk twice. `--no-lock` turns it off ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
 - The CPU prompt pass no longer reads the next layer's experts ahead of time: on 8 and 16 GB that read 29–39 % unused experts, and the docs agent task is 19–30 % faster without it. The GPU path is unchanged ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).

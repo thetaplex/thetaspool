@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use thetaspool::experts::{ExpertCache, ExpertStore};
 use thetaspool::gguf::Gguf;
-use thetaspool::model::{Model, argmax};
+use thetaspool::model::{Arch, Model, argmax};
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model.gguf|dir> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--think] [--mtp FILE] [--draft N] [--repeat N]
+  thetaspool run <model.gguf|dir> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp FILE] [--draft N] [--repeat N]
   thetaspool serve <model.gguf|dir> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
   thetaspool bench-io <model.gguf|dir> [--budget-gb GB] [--tokens N] [--io-threads N] [--direct-io]
   thetaspool inspect <model.gguf|dir>
@@ -26,7 +26,7 @@ struct Args {
 }
 
 /// Flags that never take a value, so the word after them stays positional.
-const SWITCHES: [&str; 5] = ["cpu", "raw", "think", "direct-io", "no-lock"];
+const SWITCHES: [&str; 6] = ["cpu", "raw", "raw-output", "think", "direct-io", "no-lock"];
 
 impl Args {
     fn parse() -> Self {
@@ -239,8 +239,11 @@ fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Ar
 
 /// The expert cache budget in bytes: `--budget-gb`, or the default for a
 /// model whose trunk (see `trunk_bytes`) takes `trunk` bytes.
-fn gb(a: &Args, trunk: u64, trunk_copied: bool) -> usize {
-    (a.get("budget-gb", default_budget_gb(trunk, trunk_copied)) * 1e9) as usize
+fn gb(a: &Args, trunk: u64, trunk_copied: bool, shared_gpu_budget: usize) -> usize {
+    (a.get(
+        "budget-gb",
+        default_budget_gb(trunk, trunk_copied, shared_gpu_budget),
+    ) * 1e9) as usize
 }
 
 /// Expert memory without `--budget-gb`: the memory free now less the model's
@@ -248,17 +251,33 @@ fn gb(a: &Args, trunk: u64, trunk_copied: bool) -> usize {
 /// memory on a Linux host with swap enabled, so page-cache growth does not push
 /// the anonymous trunk copy into swap); at least 1 GB. Where free memory is
 /// unknown, half the RAM less 4 GB, within 3–24 GB. A Linux cgroup limit bounds both.
-fn default_budget_gb(trunk: u64, trunk_copied: bool) -> f64 {
+fn default_budget_gb(trunk: u64, trunk_copied: bool, shared_gpu_budget: usize) -> f64 {
     let margin = if trunk_copied && linux_has_swap() {
         1.2
     } else {
         0.5
     };
     if let Some(avail) = available_bytes() {
-        return ((avail as f64 - trunk as f64) / 1e9 - margin).max(1.0);
+        return available_expert_budget_gb(avail, trunk, shared_gpu_budget, margin);
     }
     let Some(ram) = ram_bytes() else { return 3.0 };
-    (ram as f64 / 2.0 / 1e9 - 4.0).clamp(3.0, 24.0)
+    ((ram as f64 / 2.0 / 1e9 - 4.0).clamp(3.0, 24.0) - shared_gpu_budget as f64 / 1e9).max(1.0)
+}
+
+/// Default cache budget from known free memory, reserving the trunk, any
+/// integrated-GPU weight cache, and a margin for runtime allocations.
+fn available_expert_budget_gb(
+    available: u64,
+    trunk: u64,
+    shared_gpu_budget: usize,
+    margin_gb: f64,
+) -> f64 {
+    (available
+        .saturating_sub(trunk)
+        .saturating_sub(shared_gpu_budget as u64) as f64
+        / 1e9
+        - margin_gb)
+        .max(1.0)
 }
 
 fn linux_has_swap() -> bool {
@@ -470,7 +489,11 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             Ok(_) => eprintln!("trunk not kept in RAM: it does not fit in free memory"),
         }
     }
-    let budget = gb(a, trunk, trunk_copied);
+    // Integrated Vulkan allocations share physical RAM with the expert cache.
+    // Reserve the device's maximum weight-cache allocation when sizing the
+    // default expert budget, or the two budgets can overcommit system memory.
+    let shared_gpu_budget = m.shared_gpu_memory_budget();
+    let budget = gb(a, trunk, trunk_copied, shared_gpu_budget);
     m.experts.set_budget(budget);
     let total = m.experts.total_bytes();
     let direct = a.has("direct-io");
@@ -478,17 +501,27 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
         m.experts.set_direct();
     }
     // When every expert fits in the budget, start reading them all in the background.
+    let backend = m.vulkan_device_name().map_or_else(
+        || m.backend().to_string(),
+        |name| format!("vulkan ({name})"),
+    );
+    let gpu_note = if shared_gpu_budget > 0 {
+        format!(
+            ", shared GPU cache up to {:.1} GB",
+            shared_gpu_budget as f64 / 1e9
+        )
+    } else {
+        String::new()
+    };
     if budget >= total {
         m.experts.prefetch_all();
         eprintln!(
-            "backend: {}, all experts in RAM ({:.1} GB, loading in background)",
-            m.backend(),
+            "backend: {backend}{gpu_note}, all experts in RAM ({:.1} GB, loading in background)",
             total as f64 / 1e9,
         );
     } else {
         eprintln!(
-            "backend: {}, expert cache {:.1} GB of {:.1} GB, {} reads{}",
-            m.backend(),
+            "backend: {backend}{gpu_note}, expert cache {:.1} GB of {:.1} GB, {} reads{}",
             budget as f64 / 1e9,
             total as f64 / 1e9,
             if direct { "direct" } else { "mapped" },
@@ -496,6 +529,17 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
         );
     }
     Ok(m)
+}
+
+/// Text to print from a generated reply. GPT-OSS normally emits Harmony
+/// messages; show only user-facing content unless the caller asks for the
+/// complete protocol stream.
+fn run_output(arch: Arch, text: &str, raw_output: bool) -> String {
+    if arch == Arch::GptOss && !raw_output {
+        thetaspool::server::parse_reply(text, &serde_json::Value::Null, false).content
+    } else {
+        text.to_string()
+    }
 }
 
 fn run(path: &Path, a: &Args) {
@@ -551,7 +595,8 @@ fn run(path: &Path, a: &Args) {
                 return;
             }
             // Print only whole UTF-8: decode all, emit the new tail.
-            let s = tok.decode(out);
+            let decoded = tok.decode(out);
+            let s = run_output(model.cfg.arch, &decoded, a.has("raw-output"));
             if !s.ends_with('\u{fffd}') {
                 print!("{}", &s[printed..]);
                 std::io::stdout().flush().ok();
@@ -733,7 +778,7 @@ fn bench_io(path: &Path, a: &Args) {
     let (num_experts, expert_bytes) = (store.num_experts, store.expert_bytes);
     let mut cache = ExpertCache::new(
         Arc::new(store),
-        gb(a, trunk_bytes(&g), false),
+        gb(a, trunk_bytes(&g), false, 0),
         a.get("io-threads", 16),
     );
     if a.has("direct-io") {
@@ -810,6 +855,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_expert_budget_reserves_integrated_gpu_memory() {
+        assert_eq!(
+            available_expert_budget_gb(8_000_000_000, 3_000_000_000, 1_500_000_000, 0.5),
+            3.0
+        );
+        assert_eq!(
+            available_expert_budget_gb(2_000_000_000, 3_000_000_000, 0, 0.5),
+            1.0
+        );
+    }
+
+    #[test]
     fn switches_leave_the_next_word_positional() {
         let a = Args::from(
             [
@@ -817,6 +874,7 @@ mod tests {
                 "--cpu",
                 "--direct-io",
                 "--no-lock",
+                "--raw-output",
                 "m.gguf",
                 "-n",
                 "4",
@@ -829,7 +887,16 @@ mod tests {
         );
         assert_eq!(a.pos, ["run", "m.gguf"]);
         assert!(a.has("cpu") && a.has("direct-io") && a.has("think") && a.has("no-lock"));
+        assert!(a.has("raw-output"));
         assert_eq!(a.get("n", 0), 4);
         assert_eq!(a.flags["mtp"], "auto");
+    }
+
+    #[test]
+    fn run_hides_gpt_oss_harmony_unless_raw_output_is_requested() {
+        let text = "<|channel|>analysis<|message|>reasoning<|end|><|start|>assistant<|channel|>final<|message|>Answer.";
+        assert_eq!(run_output(Arch::GptOss, text, false), "Answer.");
+        assert_eq!(run_output(Arch::GptOss, text, true), text);
+        assert_eq!(run_output(Arch::Qwen4, text, false), text);
     }
 }

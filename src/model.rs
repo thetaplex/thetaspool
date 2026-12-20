@@ -487,6 +487,26 @@ impl Model {
         "cpu"
     }
 
+    /// Maximum Vulkan weight-cache allocation backed by shared host RAM.
+    pub fn shared_gpu_memory_budget(&self) -> usize {
+        #[cfg(feature = "vulkan")]
+        if self.backend() == "vulkan"
+            && let Some(v) = &self.vulkan
+        {
+            return v.shared_memory_budget();
+        }
+        0
+    }
+
+    /// The selected Vulkan device, if any.
+    pub fn vulkan_device_name(&self) -> Option<&str> {
+        #[cfg(feature = "vulkan")]
+        if self.backend() == "vulkan" {
+            return self.vulkan.as_ref().map(|v| v.name());
+        }
+        None
+    }
+
     /// Run on the CPU even where a GPU was found.
     pub fn force_cpu(&mut self) {
         #[cfg(target_os = "macos")]
@@ -1380,15 +1400,10 @@ impl Model {
             .iter()
             .map(|u| u.iter().map(|p| p.0).collect())
             .collect();
-        let outs = timed("experts", || self.expert_outputs(layer, &ids, &toks, xs))?;
-        let per_expert = users
-            .into_iter()
-            .zip(outs)
-            .map(|(us, os)| us.into_iter().zip(os).map(|((ti, s), o)| (ti, s, o)));
-        let mut outs: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; c.top_k]; xs.len()];
-        for (ti, s, o) in per_expert.into_iter().flatten() {
-            outs[ti][s] = o;
-        }
+        // Start routed-expert reads before the shared expert. The shared
+        // expert's three matmuls then overlap the routed experts' disk I/O
+        // instead of running after every routed expert has arrived.
+        let pending = (self.backend() != "cuda").then(|| self.experts.get_pending(layer, &ids));
         // Shared expert, gated per token.
         let shared = timed("shared expert", || {
             let g = self.mm(&format!("{p}.ffn_gate_shexp.weight"), xs);
@@ -1400,6 +1415,18 @@ impl Model {
                 .collect();
             self.mm(&format!("{p}.ffn_down_shexp.weight"), &hmid)
         });
+        let outs = timed("experts", || match &pending {
+            Some(pending) => self.run_pending(pending, &toks, xs),
+            None => self.expert_outputs(layer, &ids, &toks, xs),
+        })?;
+        let per_expert = users
+            .into_iter()
+            .zip(outs)
+            .map(|(us, os)| us.into_iter().zip(os).map(|((ti, s), o)| (ti, s, o)));
+        let mut outs: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; c.top_k]; xs.len()];
+        for (ti, s, o) in per_expert.into_iter().flatten() {
+            outs[ti][s] = o;
+        }
         let sgw = self.vec(&format!("{p}.ffn_gate_inp_shexp.weight"));
         Ok(xs
             .iter()

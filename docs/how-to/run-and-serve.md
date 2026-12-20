@@ -185,6 +185,12 @@ Point a client at it. With `curl`:
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
 ```
 
+Anthropic clients use `POST /v1/messages`. Point their base URL at `http://127.0.0.1:8080` (no `/v1`):
+
+```bash
+curl http://127.0.0.1:8080/v1/messages -H "Content-Type: application/json" -d '{"model":"qwen4-35b-a3b","max_tokens":64,"messages":[{"role":"user","content":"Say hello in five words."}]}'
+```
+
 With the OpenAI Python SDK, tools work as with any OpenAI model:
 
 ```python

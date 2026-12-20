@@ -8,8 +8,11 @@ pub mod gguf;
 pub mod io;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod pull;
 pub mod quant;
+pub mod registry;
 pub mod server;
+pub mod service;
 pub mod store;
 pub mod tokenizer;
 #[cfg(feature = "vulkan")]

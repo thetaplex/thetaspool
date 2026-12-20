@@ -1,7 +1,30 @@
 # Contributing
 
-Thanks for helping. Prerequisites: [Rust](https://rustup.rs) (stable) and
-[just](https://github.com/casey/just#installation).
+Thanks for helping.
+
+## Build from source
+
+Prerequisites: [Rust](https://rustup.rs) 1.98 or newer, and
+[just](https://github.com/casey/just#installation) for the recipes below.
+
+```bash
+git clone https://github.com/thetaplex/thetaspool
+cd thetaspool
+just setup
+```
+
+On Apple silicon, Metal is built in automatically. On Linux and Windows, pass
+`--features cuda` for NVIDIA GPUs, `--features vulkan` for Intel Iris Xe, AMD
+Radeon and Qualcomm Adreno GPUs, or both:
+
+```bash
+cargo build --release --features cuda,vulkan
+```
+
+Both backends load their driver libraries at run time, so the binary still runs
+on machines without a GPU.
+
+## Checks and pull requests
 
 ```bash
 just check

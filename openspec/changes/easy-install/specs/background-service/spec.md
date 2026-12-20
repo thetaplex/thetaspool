@@ -27,11 +27,15 @@ Windows, and the commands that install, control and inspect it.
 - **THEN** it exits with the same error `serve` gives, and registers nothing
 
 ### Requirement: The service restarts after a crash
-The service SHALL restart `serve` when it exits with a non-zero status, and SHALL stop trying after 5 failed starts in 60 seconds. It SHALL NOT restart after `service stop`.
+The service SHALL restart `serve` when it exits with a non-zero status. On Linux and Windows it SHALL stop trying after 5 failed starts in 60 seconds. On macOS, launchd has no such limit, so the service SHALL try again every 10 seconds with no limit. It SHALL NOT restart after `service stop`.
 
 #### Scenario: crash
 - **WHEN** the `serve` process is killed with SIGKILL (on Windows, ended in Task Manager)
 - **THEN** a new `serve` process answers `/health` within the model load time plus 10 seconds
+
+#### Scenario: repeated failed starts on macOS
+- **WHEN** `serve` exits with a non-zero status on each start
+- **THEN** launchd starts it again every 10 seconds, with no limit, until `service stop` or `service uninstall`
 
 ### Requirement: The service is controllable and inspectable
 `thetaspool service start|stop|status|logs|uninstall` SHALL control the installed service. `status` SHALL print whether it is installed and running, its PID, the model and the URL, and the result of a `/health` check. `logs` SHALL print the last 100 lines of the server log, and `logs -f` SHALL follow it.

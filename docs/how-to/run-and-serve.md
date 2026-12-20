@@ -6,8 +6,26 @@ agent to ThetaSpool's OpenAI-compatible server. Build first with `just setup`
 
 ## Get a model
 
-ThetaSpool reads standard GGUF files and picks the model code from the file.
-Put each model in its own folder under `models/`:
+Pull a tested model by its short name:
+
+```bash
+thetaspool pull qwen4
+```
+
+```bash
+thetaspool pull gpt-oss-20b
+```
+
+| Short name | Model | Size |
+|---|---|---|
+| `qwen4` | Qwen4-35B-A3B Q4_K_M, plus the MTP file for faster replies | 32.9 + 2.0 GB |
+| `gpt-oss-20b` | gpt-oss-20b MXFP4 | 12.1 GB |
+
+Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
+Set `THETASPOOL_MODELS` to put them in another folder.
+To delete a model, delete its folder.
+
+As an alternative, download GGUF files yourself with `hf download` into any folder, such as `models/`:
 
 ```bash
 hf download ggml-org/Qwen4-35B-A3B-GGUF --include "Qwen4-35B-A3B-Q4_K_M-*" --include "mtp-Qwen4-35B-A3B-Q8_0.gguf" --local-dir models/qwen4-35b-a3b
@@ -16,11 +34,6 @@ hf download ggml-org/Qwen4-35B-A3B-GGUF --include "Qwen4-35B-A3B-Q4_K_M-*" --inc
 ```bash
 hf download ggml-org/gpt-oss-20b-GGUF gpt-oss-20b-MXFP4.gguf --local-dir models/gpt-oss-20b
 ```
-
-| Folder | Model | Size |
-|---|---|---|
-| `models/qwen4-35b-a3b` | Qwen4-35B-A3B Q4_K_M in 3 parts, plus the MTP file for faster replies | 32.9 + 2.0 GB |
-| `models/gpt-oss-20b` | gpt-oss-20b MXFP4 | 12.1 GB |
 
 ## Name the model
 
@@ -232,3 +245,46 @@ To time agent turns on your machine:
 ```bash
 uv run scripts/agent_bench.py --url http://127.0.0.1:8080/v1
 ```
+
+## Run ThetaSpool as a service
+
+Register `thetaspool serve` as a per-user background service so it starts at login and restarts after a crash. On Linux, systemd stops after 5 failed starts in 60 seconds. On macOS, launchd tries again every 10 seconds. On Windows, a small supervisor process (`thetaspool service run`) starts `serve` again and stops after 5 failed starts in 60 seconds. No root or administrator rights are needed.
+
+```bash
+thetaspool service install qwen4
+```
+
+Pass any `serve` option after the model name, such as `--port 8080` or `--budget-gb 4`. Running `install` again stops and replaces the existing service.
+
+Check that it is running and answers `/health`:
+
+```bash
+thetaspool service status
+```
+
+Read the last 100 log lines, or follow them:
+
+```bash
+thetaspool service logs
+thetaspool service logs -f
+```
+
+Stop, start, or remove the service:
+
+```bash
+thetaspool service stop
+thetaspool service start
+thetaspool service uninstall
+```
+
+Each OS uses its own user service manager:
+
+| OS | Service | Logs |
+|---|---|---|
+| macOS | launchd agent (`~/Library/LaunchAgents/dev.thetaplex.thetaspool.plist`) | `~/Library/Logs/thetaspool/serve.log` |
+| Linux | systemd user unit (`~/.config/systemd/user/thetaspool.service`) | `journalctl --user -u thetaspool` |
+| Windows | Task Scheduler logon task (`\ThetaPlex\ThetaSpool`) | `%LOCALAPPDATA%\thetaspool\serve.log` |
+
+- **Linux at boot without a login:** by default, a user unit runs only while you are logged in. To start it at boot and keep it running after logout, run `loginctl enable-linger $USER`.
+- **Environment variables:** `install` saves `THETASPOOL_*`, `HF_HOME`, `HF_HUB_CACHE` and `HF_ENDPOINT` from the shell it runs in, and the service uses those values on every start. To change one, run `install` again. On Windows, the supervisor passes them to `serve`, because Task Scheduler cannot set environment variables.
+- **Moving `THETASPOOL_MODELS`:** on macOS and Linux, the service keeps the `THETASPOOL_MODELS` value from install time. Run `thetaspool service install` again after moving the folder.

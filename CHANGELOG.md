@@ -45,6 +45,10 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- WSL2 mapped expert reads prefetch and populate file pages in the kernel instead of copying weights through a scratch buffer. Older kernels keep the buffered path.
+- On integrated GPUs, single-token products use the CPU SIMD path instead of Vulkan submission and wait; the default expert-cache budget reserves room for Vulkan's shared-RAM weight cache. Intel integrated GPUs (Iris Xe) now default to the CPU because the scalar Vulkan kernels are slower; `THETASPOOL_VULKAN=1` forces Vulkan.
+- Windows expert reads reuse one overlapped-I/O event per I/O thread instead of creating and closing a kernel handle per read.
+- Qwen4's shared expert now runs while routed experts are still being read from disk, overlapping compute with I/O.
 - Docs: no setup needed for the memory-lock limit. We added MTP guidance for small machines and a CPU comparison with llama.cpp in the benchmark summary.
 - On the CPU, the trunk weights are locked in memory (`mlock`), so the OS no longer evicts them and reads them again for each token; on an 8 GB Linux host, agent turns were 10–13 % faster. The lock needs a memory-lock limit of about 3 GB (`ulimit -l`); if it fails, ThetaSpool continues without it. The expert-cache budget no longer subtracts the locked trunk twice. `--no-lock` turns it off ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
 - The CPU prompt pass no longer reads the next layer's experts ahead of time: on 8 and 16 GB that read 29–39 % unused experts, and the docs agent task is 19–30 % faster without it. The GPU path is unchanged ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)).
@@ -67,6 +71,8 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- x86-64: the AVX2 8-bit dot-product kernel is compiled with AVX2 again (closures in `rows4` and `rows_q8_body` prevented `#[target_feature]` inlining), and x86-64 now uses `F16C` scale conversion, 256-bit `MXFP4` / `IQ4NL` / `Q4_0` / `Q4K` unpacking, register-only single-token kernels, `AVX-VNNI` (`vpdpbusd`) when available, and 4-row AVX2 `BF16` and `F32` dot-product kernels with `FTZ`/`DAZ` subnormal flushing.
+- CPU threading and memory defaults on Linux and Windows: `default_threads` uses P-cores or physical cores instead of all SMT logical CPUs; single-token expert loads and small vector steps skip nested Rayon barriers; `DirectFile::map` uses a per-thread scratch buffer instead of pinning up to 256 MB in `POOL`; and `default_budget_gb` leaves 1.2 GB of headroom when `trunk_copy` runs with swap enabled.
 - `serve`: a request with `reasoning_effort` `"none"` or `"off"` turns thinking off through `enable_thinking: false`, so templates such as Qwen3.8-Flash-Next that do not list `"off"` as an effort level no longer fail.
 - A model folder on an exFAT or FAT drive no longer fails with "holds several models": hidden files such as macOS `._*.gguf` metadata are skipped.
 - CUDA: experts dropped from VRAM are no longer copied back to RAM; restarts keep the model in the page cache (Qwen3.8-Flash-Next on a T4: restart reply 1.6 → 3.0 tok/s).

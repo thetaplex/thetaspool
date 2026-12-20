@@ -34,6 +34,10 @@ shaders:
 run model prompt="Write a haiku about SSDs.":
     cargo run --release -- run {{model}} -p "{{prompt}}"
 
+# Kernel throughput benchmark (pass ROWS=256 or RAYON_NUM_THREADS=1 via env)
+bench:
+    cargo bench --bench matvec
+
 # Expert streaming throughput with random routing (no compute)
 bench-io model budget="3":
     cargo run --release -- bench-io {{model}} --budget-gb {{budget}}

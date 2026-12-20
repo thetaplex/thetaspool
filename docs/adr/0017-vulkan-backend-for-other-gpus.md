@@ -33,6 +33,13 @@ helps prompt batches more than decoding.
   on the CPU. Weights are copied once into host-visible memory, at most
   `THETASPOOL_VULKAN_GB` (default a quarter of the memory heap, which on an
   integrated GPU is system RAM the expert cache also wants).
+- On integrated GPUs, a one-token matrix product uses the CPU SIMD path rather
+  than submit and wait for a Vulkan dispatch. The default expert-cache budget
+  reserves the Vulkan weight-cache limit from available host RAM.
+- Intel integrated GPUs (Iris Xe) use the CPU by default: measured on an
+  i7-1265U, the scalar Vulkan kernels ran a 201-token prompt at 7.49 tok/s
+  against 14.99 tok/s on the CPU, and single-token products were also slower.
+  `THETASPOOL_VULKAN=1` forces the Vulkan path for kernel development.
 - With both `cuda` and `vulkan` built in, CUDA wins.
 
 ## Consequences

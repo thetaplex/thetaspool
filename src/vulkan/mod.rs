@@ -58,6 +58,9 @@ pub struct Vulkan {
     mem_type: u32,
     max_range: usize,
     budget: usize,
+    /// On an integrated GPU, device-local allocations consume system RAM too.
+    shared_budget: usize,
+    integrated: bool,
     name: String,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -78,6 +81,23 @@ fn env_flag(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// Single-token work is better kept on the CPU when device-local memory is
+/// shared with the CPU and there is no transfer to hide.
+fn use_vulkan(integrated: bool, tokens: usize) -> bool {
+    !integrated || tokens != 1
+}
+
+/// Intel's integrated GPUs run the current scalar Vulkan kernels slower than
+/// the CPU's AVX2 kernels (measured on Iris Xe: about half the prompt speed).
+/// Use the CPU by default there; `THETASPOOL_VULKAN=1` forces Vulkan for
+/// kernel development and benchmarking.
+fn force_integrated(mode: &Option<String>) -> bool {
+    matches!(mode.as_deref(), Some("1") | Some("force"))
+}
+
+/// Vendor ID for Intel, whose integrated GPUs default to the CPU path.
+const INTEL_VENDOR_ID: u32 = 0x8086;
+
 impl Vulkan {
     /// The first usable GPU, preferring an integrated or discrete one; None
     /// without a loader, a device or a compute queue, or when
@@ -88,7 +108,7 @@ impl Vulkan {
         if mode.as_deref() == Some("0") {
             return None;
         }
-        match unsafe { Self::init(mode.as_deref() == Some("cpu")) } {
+        match unsafe { Self::init(mode.as_deref() == Some("cpu"), force_integrated(&mode)) } {
             Ok(v) => Some(v),
             Err(e) => {
                 if mode.is_some() {
@@ -106,7 +126,7 @@ fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
 }
 
 impl Vulkan {
-    unsafe fn init(allow_cpu: bool) -> Result<Self, String> {
+    unsafe fn init(allow_cpu: bool, force_integrated: bool) -> Result<Self, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"thetaspool")
@@ -148,6 +168,12 @@ impl Vulkan {
             .device_name_as_c_str()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let integrated = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        if integrated && props.vendor_id == INTEL_VENDOR_ID && !force_integrated {
+            return Err(format!(
+                "{name}: Intel integrated GPUs default to the faster CPU path; set THETASPOOL_VULKAN=1 to force Vulkan"
+            ));
+        }
 
         // Host-visible, coherent memory; on an integrated GPU also device-local.
         let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
@@ -303,6 +329,8 @@ impl Vulkan {
             mem_type,
             max_range: props.limits.max_storage_buffer_range as usize,
             budget,
+            shared_budget: if integrated { budget } else { 0 },
+            integrated,
             name,
             set_layout,
             layout,
@@ -324,6 +352,12 @@ impl Vulkan {
     /// The GPU's name, as the driver reports it.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Maximum device-cache allocation that also needs to fit in host RAM.
+    /// Discrete GPUs have their own local heap and do not reserve system RAM.
+    pub fn shared_memory_budget(&self) -> usize {
+        self.shared_budget
     }
 
     /// Whether a matrix has a kernel.
@@ -405,7 +439,10 @@ impl Vulkan {
     /// `m` times each of `xs`, waiting for the result; None when `m` has no
     /// kernel or its weights do not fit.
     pub fn matmul(&self, m: &QMatrix, xs: &[impl AsRef<[f32]>]) -> Option<Vec<Vec<f32>>> {
-        if !self.supports(m) || xs.is_empty() {
+        // On integrated GPUs, one-token decoding does not amortise Vulkan's
+        // command submission and fence wait. Let the CPU's SIMD matvec handle
+        // it; retain Vulkan for batched prompt work.
+        if !self.supports(m) || xs.is_empty() || !use_vulkan(self.integrated, xs.len()) {
             return None;
         }
         let pipeline = self.pipelines.iter().find(|p| p.0 == m.ty)?.1;
@@ -571,6 +608,21 @@ impl Drop for Vulkan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integrated_single_token_matvec_stays_on_cpu() {
+        assert!(!use_vulkan(true, 1));
+        assert!(use_vulkan(true, 2));
+        assert!(use_vulkan(false, 1));
+    }
+
+    #[test]
+    fn intel_integrated_vulkan_requires_force() {
+        assert!(!force_integrated(&None));
+        assert!(force_integrated(&Some("1".to_string())));
+        assert!(force_integrated(&Some("force".to_string())));
+        assert!(!force_integrated(&Some("0".to_string())));
+    }
 
     /// A random-ish matrix of `ty` with sane f16 scales.
     fn matrix(ty: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {

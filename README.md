@@ -63,6 +63,13 @@ winget install ThetaPlex.ThetaSpool
 
 Build from source: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+Each release archive has a build provenance attestation. To check that a
+downloaded archive was built by this repo's release workflow:
+
+```bash
+gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetaspool
+```
+
 ## Quickstart
 
 1. Download a tested model. Qwen4-35B-A3B (34.9 GB, including its 2 GB MTP file

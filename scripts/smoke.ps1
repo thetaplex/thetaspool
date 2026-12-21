@@ -1,9 +1,12 @@
 #Requires -Version 5.1
 # Smoke test one ThetaSpool release tag on Windows (PowerShell 5.1 or 7).
 #
-# Usage: scripts\smoke.ps1 -Tag TAG [-Model MODEL]
+# Usage: [$env:THETASPOOL_SMOKE_BIN='C:\path\thetaspool.exe';] scripts\smoke.ps1 -Tag TAG [-Model MODEL]
 #   -Tag    release tag, e.g. v0.1.2 or v0.1.3-rc.1
 #   -Model  model already on this machine (short name or path). Never downloaded.
+#   THETASPOOL_SMOKE_BIN  env var: test this local thetaspool.exe instead of the TAG's
+#           release. Copied in place of install.ps1 for install and the upgrade's
+#           new step. TAG must be the version the local build reports (e.g. v0.1.2).
 #
 # Prints one PASS, FAIL or SKIP line per check, then a SUMMARY line.
 # Exit 1 if any check fails, else 0. Never touches the user's own thetaspool
@@ -35,6 +38,12 @@ $Allow = @(
     'vulkan: '                # src/vulkan/mod.rs:122, 612 (builds with --features vulkan)
 )
 
+$LocalBin = $env:THETASPOOL_SMOKE_BIN
+if ($LocalBin -and -not (Test-Path -LiteralPath $LocalBin -PathType Leaf)) {
+    [Console]::Error.WriteLine("error: THETASPOOL_SMOKE_BIN is not a file: $LocalBin")
+    exit 2
+}
+if ($LocalBin) { Write-Output "NOTE using local binary $LocalBin" }
 $Ver = $Tag.Substring(1)
 # An rc build reports the final version (Cargo.toml is not changed for rc tags).
 $BaseVer = $Ver -replace '-.*', ''
@@ -90,8 +99,18 @@ function Invoke-Capture([string] $File, [string] $Arguments) {
     }
 }
 
-# Installs tag $T into $BinDir with the release's install.ps1. Throws on failure.
-function Install-Into([string] $T) {
+# Installs the TAG build into $BinDir: the local binary when set, else install.ps1.
+function Install-Tag([string] $T) {
+    if ($LocalBin) {
+        New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+        Copy-Item -LiteralPath $LocalBin -Destination $Bin -Force
+        return
+    }
+    Install-Release $T
+}
+
+# Installs release $T into $BinDir with the release's install.ps1. Throws on failure.
+function Install-Release([string] $T) {
     $installer = Join-Path $Work ("install-$T.ps1")
     Invoke-WebRequest -UseBasicParsing -Uri "$Repo/releases/download/$T/install.ps1" -OutFile $installer
     $env:THETASPOOL_DOWNLOAD_URL = "$Repo/releases/download/$T"
@@ -182,6 +201,10 @@ function Get-PreviousRelease([string] $T) {
 
 # winget: validate and install the manifests of $Tag, run the installed binary, uninstall.
 function Test-Winget {
+    if ($LocalBin) {
+        Write-Skip winget 'local binary'
+        return
+    }
     if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
         Write-Skip winget 'winget is not installed'
         return
@@ -260,7 +283,7 @@ try {
     # --- install -----------------------------------------------------------
     $installed = $false
     try {
-        Install-Into $Tag
+        Install-Tag $Tag
         Write-Pass install
         $installed = $true
     } catch {
@@ -376,14 +399,14 @@ try {
             $prevVer = $prev.Substring(1)
             $script:ServiceOwned = $true
             Invoke-ServiceCase upgrade {
-                Install-Into $prev
+                Install-Release $prev
                 $pv = Invoke-Capture $Bin '--version'
                 if ($pv.Out.Trim() -ne "thetaspool $prevVer") { throw "installed $prev reports '$($pv.Out.Trim())'" }
                 $i = Invoke-Capture $Bin ('service install ' + (Add-Quotes $Model))
                 if ($i.Code -ne 0) { throw ("service install of $prev failed: " + (Get-LastLine ($i.Err + $i.Out))) }
                 if (-not (Wait-Running)) { throw "service did not run $prev within 120 s" }
 
-                Install-Into $Tag
+                Install-Tag $Tag
                 $st = Invoke-Capture $Bin 'service stop'
                 $sa = Invoke-Capture $Bin 'service start'
                 if (($st.Code -ne 0) -or ($sa.Code -ne 0)) { throw 'service restart failed' }

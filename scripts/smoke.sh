@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Smoke test one ThetaSpool release tag on a real machine (macOS, Linux, WSL).
 #
-# Usage: scripts/smoke.sh TAG [MODEL]
+# Usage: [THETASPOOL_SMOKE_BIN=/path/to/thetaspool] scripts/smoke.sh TAG [MODEL]
 #   TAG    release tag, e.g. v0.1.2 or v0.1.3-rc.1
 #   MODEL  model already on this machine (short name or path). Never downloaded.
+#   THETASPOOL_SMOKE_BIN  test this local binary instead of the TAG's release.
+#          Copied in place of the install script for install and the upgrade's
+#          new step. TAG must be the version the local build reports (e.g. v0.1.2).
 #
 # Prints one PASS, FAIL or SKIP line per check, then a SUMMARY line.
 # Exit 1 if any check fails, else 0. Never touches the user's own thetaspool
@@ -35,7 +38,7 @@ fail() { FAILED=$((FAILED + 1)); echo "FAIL $1: $2"; }
 skip() { SKIPPED=$((SKIPPED + 1)); echo "SKIP $1: $2"; }
 
 usage() {
-  echo "usage: scripts/smoke.sh TAG [MODEL]" >&2
+  echo "usage: [THETASPOOL_SMOKE_BIN=/path/to/thetaspool] scripts/smoke.sh TAG [MODEL]" >&2
   exit 2
 }
 
@@ -47,6 +50,14 @@ if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; 
   exit 2
 fi
 VER="${TAG#v}"
+LOCAL_BIN="${THETASPOOL_SMOKE_BIN:-}"
+if [ -n "$LOCAL_BIN" ] && [ ! -f "$LOCAL_BIN" ]; then
+  echo "error: THETASPOOL_SMOKE_BIN is not a file: $LOCAL_BIN" >&2
+  exit 2
+fi
+if [ -n "$LOCAL_BIN" ]; then
+  echo "NOTE using local binary $LOCAL_BIN"
+fi
 # An rc build reports the final version (Cargo.toml is not changed for rc tags).
 BASE_VER="${VER%%-rc.*}"
 REPO="https://github.com/thetaplex/thetaspool"
@@ -74,9 +85,23 @@ trap 'exit 130' INT TERM
 
 last_line() { tail -n 1 "$1" 2>/dev/null; }
 
-# Installs TAG $1 into $BIN_DIR with the release's install script.
+# Installs the TAG $1 build into $BIN_DIR: the local binary when set, else the
+# release's install script. Sets INSTALL_WHY on failure.
+install_tag() {
+  if [ -n "$LOCAL_BIN" ]; then
+    mkdir -p "$BIN_DIR"
+    if cp "$LOCAL_BIN" "$BIN" && chmod 755 "$BIN"; then
+      return 0
+    fi
+    INSTALL_WHY="cannot copy $LOCAL_BIN to $BIN"
+    return 1
+  fi
+  install_release "$1"
+}
+
+# Installs release $1 into $BIN_DIR with the release's install script.
 # Sets INSTALL_WHY on failure.
-install_into() {
+install_release() {
   local t="$1"
   mkdir -p "$BIN_DIR"
   if ! curl -fsSL "$REPO/releases/download/$t/install.sh" -o "$WORK/install.sh" 2>/dev/null; then
@@ -184,7 +209,7 @@ previous_release() {
 # --- install ---------------------------------------------------------------
 INSTALL_WHY=""
 HAVE_BIN=0
-if install_into "$TAG"; then
+if install_tag "$TAG"; then
   pass install
   HAVE_BIN=1
 else
@@ -339,7 +364,7 @@ else
     PREV_VER="${PREV#v}"
     upgrade_steps() {
       SERVICE_OWNED=1
-      if ! install_into "$PREV"; then WHY="install of $PREV failed: $INSTALL_WHY"; return 1; fi
+      if ! install_release "$PREV"; then WHY="install of $PREV failed: $INSTALL_WHY"; return 1; fi
       if [ "$("$BIN" --version 2>/dev/null)" != "thetaspool $PREV_VER" ]; then
         WHY="installed $PREV is not version $PREV_VER"; return 1
       fi
@@ -348,7 +373,7 @@ else
       fi
       if ! wait_running; then WHY="service did not run $PREV within 120 s"; return 1; fi
 
-      if ! install_into "$TAG"; then WHY="install of $TAG over $PREV failed: $INSTALL_WHY"; return 1; fi
+      if ! install_tag "$TAG"; then WHY="install of $TAG over $PREV failed: $INSTALL_WHY"; return 1; fi
       if ! "$BIN" service stop >"$WORK/svc.out" 2>&1 || ! "$BIN" service start >"$WORK/svc.out" 2>&1; then
         WHY="service restart failed: $(last_line "$WORK/svc.out")"; return 1
       fi

@@ -24,6 +24,7 @@ const USAGE: &str = "usage:
   thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]
   thetaspool probe <model> TEXT     (per-layer sums)
   thetaspool --version | -V
+  thetaspool --help | -h | help
 
 <model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
 or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
@@ -36,7 +37,7 @@ struct Args {
 }
 
 /// Flags that never take a value, so the word after them stays positional.
-const SWITCHES: [&str; 8] = [
+const SWITCHES: [&str; 10] = [
     "cpu",
     "raw",
     "raw-output",
@@ -45,6 +46,8 @@ const SWITCHES: [&str; 8] = [
     "no-lock",
     "version",
     "V",
+    "help",
+    "h",
 ];
 
 impl Args {
@@ -102,6 +105,10 @@ fn main() {
     }
     if a.has("version") || a.has("V") {
         println!("thetaspool {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if a.has("help") || a.has("h") || a.pos.first().map(String::as_str) == Some("help") {
+        println!("{USAGE}");
         return;
     }
     rayon::ThreadPoolBuilder::new()

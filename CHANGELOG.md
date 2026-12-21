@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
 ### Added
 
 - Release candidates (`vX.Y.Z-rc.N` tags) and smoke-test scripts for maintainers; see docs/how-to/release.md.
@@ -122,7 +124,8 @@ All notable changes are recorded here. The format follows
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
 
-[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/thetaplex/thetaspool/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/thetaplex/thetaspool/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/thetaplex/thetaspool/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/thetaplex/thetaspool/releases/tag/v0.1.0

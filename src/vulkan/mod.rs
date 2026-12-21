@@ -108,7 +108,14 @@ impl Vulkan {
         if mode.as_deref() == Some("0") {
             return None;
         }
-        match unsafe { Self::init(mode.as_deref() == Some("cpu"), force_integrated(&mode)) } {
+        let quiet = mode.is_none();
+        match unsafe {
+            Self::init(
+                mode.as_deref() == Some("cpu"),
+                force_integrated(&mode),
+                quiet,
+            )
+        } {
             Ok(v) => Some(v),
             Err(e) => {
                 if mode.is_some() {
@@ -120,13 +127,57 @@ impl Vulkan {
     }
 }
 
+/// Sends stderr to /dev/null until dropped. While the loader lists devices,
+/// Vulkan drivers that cannot open one print errors (for example Mesa's
+/// Qualcomm driver in WSL: "TU: error: ... failed to open device"). The
+/// automatic probe hides them; `THETASPOOL_VULKAN` set shows them.
+#[cfg(unix)]
+struct QuietStderr(Option<libc::c_int>);
+
+#[cfg(unix)]
+impl QuietStderr {
+    fn new() -> Self {
+        unsafe {
+            let saved = libc::dup(2);
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+            if saved < 0 || null < 0 {
+                for fd in [saved, null] {
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                }
+                return Self(None);
+            }
+            libc::dup2(null, 2);
+            libc::close(null);
+            Self(Some(saved))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for QuietStderr {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0 {
+            unsafe {
+                libc::dup2(saved, 2);
+                libc::close(saved);
+            }
+        }
+    }
+}
+
 /// A `map_err` for a failed call named `what`.
 fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e}")
 }
 
 impl Vulkan {
-    unsafe fn init(allow_cpu: bool, force_integrated: bool) -> Result<Self, String> {
+    unsafe fn init(allow_cpu: bool, force_integrated: bool, quiet: bool) -> Result<Self, String> {
+        #[cfg(unix)]
+        let quiet = quiet.then(QuietStderr::new);
+        #[cfg(not(unix))]
+        let _ = quiet;
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"thetaspool")
@@ -141,6 +192,8 @@ impl Vulkan {
         // From here on, `instance` is destroyed on error by `Fail`.
         let fail = Fail(&instance);
         let pds = unsafe { instance.enumerate_physical_devices() }.map_err(err("devices"))?;
+        #[cfg(unix)]
+        drop(quiet);
         let rank = |t: vk::PhysicalDeviceType| match t {
             vk::PhysicalDeviceType::INTEGRATED_GPU => Some(0),
             vk::PhysicalDeviceType::DISCRETE_GPU => Some(1),
@@ -608,6 +661,22 @@ impl Drop for Vulkan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn quiet_stderr_hides_fd_2_and_restores_it() {
+        let id = || unsafe {
+            let mut st = std::mem::zeroed::<libc::stat>();
+            libc::fstat(2, &mut st);
+            (st.st_dev, st.st_ino)
+        };
+        let before = id();
+        {
+            let _quiet = QuietStderr::new();
+            assert_ne!(id(), before);
+        }
+        assert_eq!(id(), before);
+    }
 
     #[test]
     fn integrated_single_token_matvec_stays_on_cpu() {

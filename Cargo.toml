@@ -1,6 +1,6 @@
 [package]
 name = "thetaspool"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.98"
 description = "Run large sparse Mixture-of-Experts models on low-RAM machines by streaming expert weights from SSD"

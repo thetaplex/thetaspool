@@ -13,6 +13,9 @@ on:
       - scripts/install.ps1
       - packaging/**
 
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:

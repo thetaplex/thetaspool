@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `service install` from a Homebrew install stores the stable `<prefix>/opt/thetaspool/bin/thetaspool` path, not the versioned Cellar path that `brew upgrade` deletes.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

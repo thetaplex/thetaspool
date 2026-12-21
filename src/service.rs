@@ -731,9 +731,34 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `<prefix>/Cellar/<name>/<version>/bin/<exe>` -> `<prefix>/opt/<name>/bin/<exe>`.
+/// Homebrew keeps the `opt` link across upgrades, but `brew upgrade` deletes the
+/// old versioned folder, so a service must not store the Cellar path.
+fn homebrew_opt_path(path: &Path) -> Option<PathBuf> {
+    let exe = path.file_name()?;
+    let bin = path.parent()?;
+    let version = bin.parent()?;
+    let name_dir = version.parent()?;
+    let cellar = name_dir.parent()?;
+    if bin.file_name()? != "bin" || cellar.file_name()? != "Cellar" {
+        return None;
+    }
+    let prefix = cellar.parent()?;
+    Some(
+        prefix
+            .join("opt")
+            .join(name_dir.file_name()?)
+            .join("bin")
+            .join(exe),
+    )
+}
+
 fn canonical_exe() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+    if let Some(opt) = homebrew_opt_path(&canon).filter(|p| p.exists()) {
+        return Ok(opt);
+    }
     #[cfg(windows)]
     if let Some(s) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
         && !s.starts_with(r"UNC\")
@@ -1242,6 +1267,32 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::time::Instant;
+
+    #[test]
+    fn homebrew_cellar_path_maps_to_the_opt_link() {
+        assert_eq!(
+            homebrew_opt_path(Path::new(
+                "/opt/homebrew/Cellar/thetaspool/0.1.0/bin/thetaspool"
+            )),
+            Some(PathBuf::from("/opt/homebrew/opt/thetaspool/bin/thetaspool"))
+        );
+        assert_eq!(
+            homebrew_opt_path(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/thetaspool/0.2.0_1/bin/thetaspool"
+            )),
+            Some(PathBuf::from(
+                "/home/linuxbrew/.linuxbrew/opt/thetaspool/bin/thetaspool"
+            ))
+        );
+        assert_eq!(
+            homebrew_opt_path(Path::new("/home/u/.local/bin/thetaspool")),
+            None
+        );
+        assert_eq!(
+            homebrew_opt_path(Path::new("/x/Cellar/thetaspool/bin/thetaspool")),
+            None
+        );
+    }
 
     #[test]
     fn macos_plist_escapes_xml_and_sets_keepalive() {

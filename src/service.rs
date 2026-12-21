@@ -826,6 +826,39 @@ mod os {
         format!("{}/{MACOS_LABEL}", domain())
     }
 
+    /// True when launchd lists the job in the GUI domain.
+    fn loaded() -> bool {
+        Command::new("launchctl")
+            .args(["print", &target()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Polls every 100 ms; true once launchd no longer lists the job, false on timeout.
+    fn wait_unloaded(timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while loaded() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    /// `bootout` can return before launchd drops the job, so wait for it.
+    fn bootout_and_wait() -> io::Result<()> {
+        run_cmd_ignore(Command::new("launchctl").args(["bootout", &target()]));
+        if wait_unloaded(Duration::from_secs(10)) {
+            Ok(())
+        } else {
+            Err(io::Error::other("service did not stop within 10 s"))
+        }
+    }
+
     pub fn install(home: &Path, inv: &Invocation) -> io::Result<()> {
         let plist = macos_plist_path(home);
         if let Some(parent) = plist.parent() {
@@ -835,7 +868,7 @@ mod os {
             std::fs::create_dir_all(log_dir)?;
         }
         std::fs::write(&plist, macos_plist(inv))?;
-        run_cmd_ignore(Command::new("launchctl").args(["bootout", &target()]));
+        let _ = bootout_and_wait();
         run_cmd(
             Command::new("launchctl")
                 .args(["bootstrap", &domain()])
@@ -847,6 +880,15 @@ mod os {
         let plist = macos_plist_path(home);
         if !plist.exists() {
             return Err(io::Error::other("service is not installed"));
+        }
+        if loaded() {
+            // No -k: starts the job if it is not running, no-op if it is.
+            // A job from an older unwaited bootout may still be leaving launchd:
+            // if it does, bootstrap it again below.
+            let _ = run_cmd(Command::new("launchctl").args(["kickstart", &target()]));
+            if !wait_unloaded(Duration::from_secs(5)) {
+                return Ok(());
+            }
         }
         run_cmd(
             Command::new("launchctl")
@@ -860,12 +902,11 @@ mod os {
         if !plist.exists() {
             return Err(io::Error::other("service is not installed"));
         }
-        run_cmd_ignore(Command::new("launchctl").args(["bootout", &target()]));
-        Ok(())
+        bootout_and_wait()
     }
 
     pub fn uninstall(home: &Path) -> io::Result<()> {
-        run_cmd_ignore(Command::new("launchctl").args(["bootout", &target()]));
+        let _ = bootout_and_wait();
         remove_if_exists(&macos_plist_path(home))?;
         remove_if_exists(&state_path(home))
     }

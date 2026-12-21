@@ -37,3 +37,5 @@ CI runs the same recipe; a pull request must pass it.
 - Speed claims need the benchmark command and hardware they came from
   (see `docs/how-to/benchmark.md`).
 - Design decisions go in `docs/adr/` as a new ADR.
+
+Maintainers: see [Releasing](docs/how-to/release.md).

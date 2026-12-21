@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Release candidates (`vX.Y.Z-rc.N` tags) and smoke-test scripts for maintainers; see docs/how-to/release.md.
+
 ### Fixed
 
 - Windows binaries no longer need the Visual C++ Redistributable (`VCRUNTIME140.dll`): the C runtime is linked in.

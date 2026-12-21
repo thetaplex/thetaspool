@@ -6,9 +6,11 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
 ### Fixed
 
-- `service install` from a Homebrew install stores the stable `<prefix>/opt/thetaspool/bin/thetaspool` path, not the versioned Cellar path that `brew upgrade` deletes.
+- `service install` from a Homebrew install stores the stable `<prefix>/opt/thetaspool/bin/thetaspool` path, not the versioned Cellar path that `brew upgrade` deletes. If you ran `service install` from Homebrew 0.1.0, run it again after upgrading.
 
 ## [0.1.0] - 2026-12-21
 
@@ -103,5 +105,6 @@ All notable changes are recorded here. The format follows
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
 
-[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/thetaplex/thetaspool/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/thetaplex/thetaspool/releases/tag/v0.1.0

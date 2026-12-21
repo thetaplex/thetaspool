@@ -103,7 +103,10 @@ function Invoke-Capture([string] $File, [string] $Arguments) {
 function Install-Tag([string] $T) {
     if ($LocalBin) {
         New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-        Copy-Item -LiteralPath $LocalBin -Destination $Bin -Force
+        # Copy to a temp name, then move: a running exe can be renamed away but not overwritten.
+        $tmp = "$Bin.tmp.$PID"
+        Copy-Item -LiteralPath $LocalBin -Destination $tmp -Force
+        Move-Item -LiteralPath $tmp -Destination $Bin -Force
         return
     }
     Install-Release $T
@@ -148,12 +151,15 @@ function Wait-Running {
     return $false
 }
 
-# One short chat completion; throws on HTTP error, returns false on empty reply.
+# One short chat completion; throws on HTTP error. Sets $script:ChatRaw to the raw
+# response. gpt-oss reasons before it answers, so the budget is 128 tokens.
 function Test-ChatReply {
-    $body = '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":8,"reasoning_effort":"off"}'
-    $r = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/v1/chat/completions" `
+    $body = '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
+    $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$Port/v1/chat/completions" `
         -ContentType 'application/json' -Body $body -TimeoutSec 120
-    return ([string]$r.choices[0].message.content).Length -gt 0
+    $script:ChatRaw = [string]$resp.Content
+    $o = $script:ChatRaw | ConvertFrom-Json
+    return ([string]$o.choices[0].message.content).Length -gt 0
 }
 
 # Stops and uninstalls the service, then checks it is gone. Returns '' on success, else the problem.
@@ -382,7 +388,10 @@ try {
                 if ($s.Code -ne 0) { throw ('service start failed: ' + (Get-LastLine ($s.Err + $s.Out))) }
             }
             if (-not (Wait-Running)) { throw ('not running and healthy after 120 s: ' + ((Get-ServiceStatus).Out -replace '\s+', ' ')) }
-            if (-not (Test-ChatReply)) { throw "no non-empty reply from POST http://127.0.0.1:$Port/v1/chat/completions" }
+            if (-not (Test-ChatReply)) {
+                $raw = [string]$script:ChatRaw
+                throw ("no non-empty content from POST http://127.0.0.1:$Port/v1/chat/completions: " + $raw.Substring(0, [Math]::Min(300, $raw.Length)))
+            }
             $st = Invoke-Capture $Bin 'service stop'
             if ($st.Code -ne 0) { throw ('service stop failed: ' + (Get-LastLine ($st.Err + $st.Out))) }
         }
@@ -406,10 +415,12 @@ try {
                 if ($i.Code -ne 0) { throw ("service install of $prev failed: " + (Get-LastLine ($i.Err + $i.Out))) }
                 if (-not (Wait-Running)) { throw "service did not run $prev within 120 s" }
 
-                Install-Tag $Tag
+                # Stop before replacing the binary, then start the new one.
                 $st = Invoke-Capture $Bin 'service stop'
+                if ($st.Code -ne 0) { throw ('service stop before the upgrade failed: ' + (Get-LastLine ($st.Err + $st.Out))) }
+                Install-Tag $Tag
                 $sa = Invoke-Capture $Bin 'service start'
-                if (($st.Code -ne 0) -or ($sa.Code -ne 0)) { throw 'service restart failed' }
+                if ($sa.Code -ne 0) { throw ('service start after the upgrade failed: ' + (Get-LastLine ($sa.Err + $sa.Out))) }
                 if (-not (Wait-Running)) { throw "service did not run $Tag within 120 s" }
                 $tv = Invoke-Capture $Bin '--version'
                 if ($tv.Out.Trim() -ne "thetaspool $BaseVer") { throw "installed binary reports '$($tv.Out.Trim())'" }
@@ -436,9 +447,15 @@ try {
         Write-Fail winget $_.Exception.Message
     }
 } finally {
-    if ($script:ServiceOwned -and (Test-Path -LiteralPath $Bin)) {
-        $left = Invoke-Teardown
-        if ($left) { [Console]::Error.WriteLine("warning: $left; run: `"$Bin`" service uninstall") }
+    if ($script:ServiceOwned) {
+        $left = 'thetaspool binary is missing'
+        if (Test-Path -LiteralPath $Bin) { $left = Invoke-Teardown }
+        if ($left) {
+            # Teardown failed: remove the scheduled task by hand.
+            [void](Invoke-Capture 'schtasks.exe' '/End /TN "\ThetaPlex\ThetaSpool"')
+            [void](Invoke-Capture 'schtasks.exe' '/Delete /TN "\ThetaPlex\ThetaSpool" /F')
+            [Console]::Error.WriteLine("warning: $left; removed the scheduled task")
+        }
     }
     if ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $SavedUserPath) {
         # install.ps1 adds its install dir to the user PATH; put back what was there.

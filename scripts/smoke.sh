@@ -71,11 +71,31 @@ BIN="$BIN_DIR/thetaspool"
 REAL_BIN="$(cd -P "$WORK" && pwd -P)/bin/thetaspool"
 SERVICE_OWNED=0
 
+# Removes the service by hand when `service uninstall` cannot run.
+force_remove_service() {
+  if [ "$(uname -s)" = Darwin ]; then
+    launchctl bootout "gui/$(id -u)/dev.thetaplex.thetaspool" >/dev/null 2>&1
+  else
+    systemctl --user disable --now thetaspool >/dev/null 2>&1
+  fi
+  rm -f "$(definition_path)"
+  if [ "$(uname -s)" != Darwin ]; then
+    systemctl --user daemon-reload >/dev/null 2>&1
+  fi
+}
+
 cleanup() {
-  if [ "$SERVICE_OWNED" = 1 ] && [ -x "$BIN" ]; then
-    "$BIN" service stop >/dev/null 2>&1
-    if ! "$BIN" service uninstall >/dev/null 2>&1; then
-      echo "warning: could not uninstall the service; run: $BIN service uninstall" >&2
+  if [ "$SERVICE_OWNED" = 1 ]; then
+    if [ -x "$BIN" ]; then
+      "$BIN" service stop >/dev/null 2>&1
+      "$BIN" service uninstall >/dev/null 2>&1
+    fi
+    # Still defined: uninstall failed or the binary is gone. Remove it by hand.
+    if [ -e "$(definition_path)" ] || [ ! -x "$BIN" ]; then
+      force_remove_service
+    fi
+    if [ -e "$(definition_path)" ]; then
+      echo "warning: service definition still present: $(definition_path)" >&2
     fi
   fi
   rm -rf "$WORK"
@@ -90,9 +110,11 @@ last_line() { tail -n 1 "$1" 2>/dev/null; }
 install_tag() {
   if [ -n "$LOCAL_BIN" ]; then
     mkdir -p "$BIN_DIR"
-    if cp "$LOCAL_BIN" "$BIN" && chmod 755 "$BIN"; then
+    # Copy to a new name, then rename: replacing a running file in place is killed on macOS.
+    if cp "$LOCAL_BIN" "$BIN.tmp.$$" && chmod 755 "$BIN.tmp.$$" && mv -f "$BIN.tmp.$$" "$BIN"; then
       return 0
     fi
+    rm -f "$BIN.tmp.$$"
     INSTALL_WHY="cannot copy $LOCAL_BIN to $BIN"
     return 1
   fi
@@ -162,13 +184,13 @@ wait_running() {
 }
 
 # POSTs one short chat completion; needs a non-empty reply.
+# Sets CHAT_RESP to the raw response. gpt-oss reasons before it answers, so the budget is 128 tokens.
 chat_ok() {
-  local resp
-  resp="$(curl -sS --max-time 120 "http://127.0.0.1:$PORT/v1/chat/completions" \
+  CHAT_RESP="$(curl -sS --max-time 120 "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'Content-Type: application/json' \
-    -d '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":8,"reasoning_effort":"off"}' 2>&1)" \
+    -d '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}' 2>&1)" \
     || return 1
-  printf '%s' "$resp" | grep -Eq '"content" ?: ?"[^"]'
+  printf '%s' "$CHAT_RESP" | grep -Eq '"content" ?: ?"[^"]'
 }
 
 # Stops and uninstalls the service, then checks it is gone. Sets TEAR_WHY on failure.
@@ -320,7 +342,7 @@ service_steps() {
     WHY="not running and healthy after 120 s: $("$BIN" service status 2>&1 | tr '\n' ' ')"; return 1
   fi
   if ! chat_ok; then
-    WHY="no non-empty reply from POST http://127.0.0.1:$PORT/v1/chat/completions"; return 1
+    WHY="no non-empty content from POST http://127.0.0.1:$PORT/v1/chat/completions: $(printf '%s' "$CHAT_RESP" | head -c 300)"; return 1
   fi
   if ! "$BIN" service stop >"$WORK/svc.out" 2>&1; then
     WHY="service stop failed: $(last_line "$WORK/svc.out")"; return 1
@@ -373,9 +395,13 @@ else
       fi
       if ! wait_running; then WHY="service did not run $PREV within 120 s"; return 1; fi
 
+      # Stop before replacing the binary, then start the new one.
+      if ! "$BIN" service stop >"$WORK/svc.out" 2>&1; then
+        WHY="service stop before the upgrade failed: $(last_line "$WORK/svc.out")"; return 1
+      fi
       if ! install_tag "$TAG"; then WHY="install of $TAG over $PREV failed: $INSTALL_WHY"; return 1; fi
-      if ! "$BIN" service stop >"$WORK/svc.out" 2>&1 || ! "$BIN" service start >"$WORK/svc.out" 2>&1; then
-        WHY="service restart failed: $(last_line "$WORK/svc.out")"; return 1
+      if ! "$BIN" service start >"$WORK/svc.out" 2>&1; then
+        WHY="service start after the upgrade failed: $(last_line "$WORK/svc.out")"; return 1
       fi
       if ! wait_running; then WHY="service did not run $TAG within 120 s"; return 1; fi
       if [ "$("$BIN" --version 2>/dev/null)" != "thetaspool $BASE_VER" ]; then

@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: ThetaPlex.ThetaSpool
 PackageVersion: "@VERSION@"
 PackageLocale: en-US
@@ -10,4 +10,4 @@ License: Apache-2.0
 LicenseUrl: https://github.com/thetaplex/thetaspool/blob/main/LICENSE
 ShortDescription: Run large sparse Mixture-of-Experts models on low-RAM machines by streaming expert weights from SSD
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0

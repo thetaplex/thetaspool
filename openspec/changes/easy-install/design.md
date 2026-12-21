@@ -71,6 +71,70 @@ from `Cargo.toml`'s version.
   to `microsoft/winget-pkgs` for each release with `wingetcreate`. The first submission is
   manual, because it needs review.
 
+### D2.1 Homebrew publishing uses an org-owned GitHub App and a PR to the tap
+
+**Why:** the release workflow must write to a second repo, and the built-in `GITHUB_TOKEN` cannot.
+The credential for that write must belong to `thetaplex`, not to a person, so that it continues
+to work when a person's account or role changes.
+
+**Goals:** a tagged release updates the tap with no manual step; the credential is org-owned
+and limited to the tap; a formula that fails `brew audit` or `brew install` never reaches users.
+**Non-goals:** homebrew-core (see below); bottles; signed commits.
+**Anti-goal:** a credential that a person must renew or that stops working when they leave.
+
+**Approaches considered**
+
+| Approach | Result |
+|---|---|
+| Formula in `thetaspool` itself, pushed with `GITHUB_TOKEN` | Rejected. No credential, but users need a 2-command install with a URL, and a protected `main` blocks the push. |
+| Separate tap, deploy key on the tap repo | Rejected. Org-owned, but the key never expires, has full git write (any branch, force-push) and no API access, so it cannot open a PR. |
+| Separate tap, personal fine-grained token | Rejected. Belongs to a person (the anti-goal). |
+| **Separate tap, GitHub App owned by `thetaplex`** | **Chosen.** Each run gets a token that is valid for 1 hour, limited to the tap and to the permissions below. |
+
+**Design**
+
+```
+tag vX.Y.Z
+  thetaspool release.yml
+    build, test, publish the GitHub release
+    tap job: app token -> branch thetaspool-X.Y.Z -> Formula/thetaspool.rb -> PR -> enable auto-merge
+  homebrew-tap tests.yml (on the PR)
+    macos-latest, ubuntu-latest: brew audit --strict, brew install, brew test
+  checks pass -> GitHub merges -> users get it with brew upgrade
+```
+
+- **App** `thetaplex-release`, owned by the `thetaplex` org. Repository permissions: Contents
+  read and write, Pull requests read and write (Metadata read is mandatory). No other
+  permissions, no webhook. Installed on `thetaplex/homebrew-tap` only.
+- **`thetaspool` settings:** variable `RELEASE_APP_ID`, secret `RELEASE_APP_PRIVATE_KEY`.
+- **Tap job in `release.yml`:** gets a token with `actions/create-github-app-token` (pinned to
+  a commit SHA), `owner: thetaplex`, `repositories: homebrew-tap`. It pushes branch
+  `thetaspool-X.Y.Z` with one commit as `thetaplex-release[bot]`, opens a PR, and runs
+  `gh pr merge --auto --squash`. If the variable or the secret is not set, it prints a
+  message and skips, as now.
+- **`homebrew-tap` repo:**
+  - `.github/workflows/tests.yml` on `pull_request`: on `macos-latest` and `ubuntu-latest`, the
+    `brew test-bot` steps that `brew tap-new` generates (tap syntax, then audit, install and
+    `brew test` of each changed formula), then one `tests` job that passes only if both passed.
+    The formula's `test do` block runs `thetaspool --version` and checks the version.
+  - Settings: auto-merge allowed; delete head branches after merge.
+  - Ruleset on `main`: changes only through a PR, required check `tests`, no force-push,
+    no deletion. No required approvals, so the bot PR can merge on its own.
+- **Formula shape:** no `version` line (Homebrew reads it from the URL). Intel Macs have no
+  release build, but Homebrew loads a formula for every OS and CPU, so `on_intel` repeats the
+  Apple silicon URL and `depends_on arch: :arm64` stops the install there.
+- **Script:** the tap step runs `scripts/update-homebrew-tap.sh VERSION SHA256SUMS`, so it can
+  be run and tested outside Actions.
+- **Removed:** `HOMEBREW_TAP_TOKEN`, from the workflow and the docs.
+- **If the checks fail:** the PR stays open and Homebrew users stay on the previous version.
+  The failed check is the alert; fix the formula template and release a patch, or fix the PR by hand.
+
+**Later:** when ThetaSpool meets the homebrew-core rules, submit a source formula there.
+Homebrew's bots then update it, and the tap and the app can be retired.
+
+**Left to the builder:** commit and PR text; the bot's git author email
+(`<app-user-id>+thetaplex-release[bot]@users.noreply.github.com`); runner versions.
+
 ### D3. Model registry is a table in the binary
 
 `src/registry.rs` holds a `const` table: short name, repo, file pattern (the same as
@@ -137,7 +201,7 @@ as given. Paths are made absolute, so the service does not depend on the working
 |---|---|---|---|---|
 | macOS | launchd agent, `RunAtLoad`, `KeepAlive.SuccessfulExit=false` | `~/Library/LaunchAgents/dev.thetaplex.thetaspool.plist` | `launchctl bootstrap/bootout/kickstart gui/<uid>` | `~/Library/Logs/thetaspool/serve.log` |
 | Linux | systemd user unit, `Restart=on-failure`, `StartLimitBurst=5`, `StartLimitIntervalSec=60` | `~/.config/systemd/user/thetaspool.service` | `systemctl --user` | `journalctl --user -u thetaspool` |
-| Windows | Task Scheduler task at logon, restart on failure 5 times | task `\ThetaPlex\ThetaSpool` | `schtasks /Run`, `/End`, `/Delete`, `/Query` | `%LOCALAPPDATA%\thetaspool\serve.log` |
+| Windows | Task Scheduler task at logon that runs `service run` (supervisor: restarts `serve`, 5 failures in 60 s) | task `\ThetaPlex\ThetaSpool` | `schtasks /Run`, `/End`, `/Delete`, `/Query` | `%LOCALAPPDATA%\thetaspool\serve.log` |
 
 On macOS, the agent runs in the user's GUI session, so it can use Metal. The plist copies
 `HF_HOME`, `HF_HUB_CACHE` and `THETASPOOL_*` (which includes `THETASPOOL_MODELS`) from the install environment into
@@ -146,8 +210,10 @@ On macOS, the agent runs in the user's GUI session, so it can use Metal. The pli
 `status` reads the service manager's state and PID, and calls `GET /health` on the stored
 host and port with a 2-second timeout over a plain `TcpStream`, so no HTTP client is needed.
 
-The crash-restart limit (5 in 60 s) prevents a restart loop when the model files are gone or
-the port is taken. `status` then shows the last error line from the log.
+On Linux and Windows, the crash-restart limit (5 in 60 s) prevents a restart loop when the model
+files are gone or the port is taken. launchd has no such limit: on macOS the agent tries again every
+10 s (`ThrottleInterval`), which costs little because a failed start exits fast. `status` shows the
+last error line from the log.
 
 - *Alternative: a real Windows service (SCM).* Rejected: it needs administrator rights to
   install, the `windows-service` crate, and it runs in session 0 without the user's profile

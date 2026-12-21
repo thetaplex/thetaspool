@@ -20,9 +20,9 @@ check:
     cargo clippy --all-targets -- -D warnings
     cargo test --release
     cargo check --target x86_64-unknown-linux-gnu
-    cargo check --features cuda --target x86_64-unknown-linux-gnu
+    cargo check --features cuda,vulkan --target x86_64-unknown-linux-gnu
     cargo check --target x86_64-pc-windows-msvc
-    cargo check --features vulkan --target x86_64-pc-windows-msvc
+    cargo check --features cuda,vulkan --target x86_64-pc-windows-msvc
     cargo check --features vulkan --target aarch64-pc-windows-msvc
 
 # Compile the Vulkan shaders to the checked-in SPIR-V (needs glslangValidator)

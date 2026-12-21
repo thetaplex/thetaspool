@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: ThetaPlex.ThetaSpool
+PackageVersion: "@VERSION@"
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: thetaspool.exe
+    PortableCommandAlias: thetaspool
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/thetaplex/thetaspool/releases/download/v@VERSION@/thetaspool-x86_64-pc-windows-msvc.zip
+    InstallerSha256: "@SHA_x86_64-pc-windows-msvc@"
+  - Architecture: arm64
+    InstallerUrl: https://github.com/thetaplex/thetaspool/releases/download/v@VERSION@/thetaspool-aarch64-pc-windows-msvc.zip
+    InstallerSha256: "@SHA_aarch64-pc-windows-msvc@"
+ManifestType: installer
+ManifestVersion: 1.6.0

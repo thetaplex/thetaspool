@@ -267,7 +267,7 @@ fn split_base(name: &str) -> &str {
 }
 
 /// Companion files in a model repo (MTP block, vision projector) are not models.
-fn is_companion(name: &str) -> bool {
+pub(crate) fn is_companion(name: &str) -> bool {
     name.starts_with("mtp-") || name.starts_with("mmproj-")
 }
 
@@ -287,9 +287,30 @@ fn hf_cache() -> Option<PathBuf> {
         })
 }
 
+/// Snapshot directory of a Hugging Face repo in the local hub cache, if cached.
+pub(crate) fn hf_snapshot(owner: &str, name: &str) -> io::Result<Option<PathBuf>> {
+    let Some(root) = hf_cache()
+        .map(|c| c.join(format!("models--{owner}--{name}")))
+        .filter(|r| r.is_dir())
+    else {
+        return Ok(None);
+    };
+    // The snapshot `refs/main` points at, else any snapshot.
+    let main = std::fs::read_to_string(root.join("refs/main")).ok();
+    let snap = match main.map(|h| root.join("snapshots").join(h.trim())) {
+        Some(p) if p.is_dir() => p,
+        _ => std::fs::read_dir(root.join("snapshots"))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.is_dir())
+            .ok_or_else(|| bad(format!("{owner}/{name}: no snapshot in the cache")))?,
+    };
+    Ok(Some(snap))
+}
+
 /// The files of one model, from any of:
 /// - a `.gguf` file (a split part brings its sibling parts),
 /// - a folder holding one model (one file or one split set),
+/// - a short name from the model registry (in `~/.thetaspool/models/<name>` or the hub cache),
 /// - a Hugging Face repo already downloaded to the hub cache, `owner/repo`,
 ///   with `:QUANT` to pick a file when the repo has several (`owner/repo:Q4_K_M`).
 pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
@@ -316,6 +337,22 @@ pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
         return Ok(parts);
     } else if spec.is_dir() {
         (spec.to_path_buf(), None)
+    } else if let Some(e) = spec.to_str().and_then(crate::registry::find) {
+        if let Some(dir) = crate::registry::models_dir()
+            .map(|d| d.join(e.name))
+            .filter(|d| d.is_dir())
+        {
+            (dir, Some(e.quant.to_string()))
+        } else if let Some((owner, name)) = e.repo.split_once('/')
+            && let Some(snap) = hf_snapshot(owner, name)?
+        {
+            (snap, Some(e.quant.to_string()))
+        } else {
+            return Err(bad(format!(
+                "{} is not downloaded: run `thetaspool pull {}`",
+                e.name, e.name
+            )));
+        }
     } else {
         let s = spec.to_string_lossy();
         let (repo, quant) = match s.split_once(':') {
@@ -328,24 +365,12 @@ pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
         else {
             return Err(bad(format!("{s}: no such file or folder")));
         };
-        let root = hf_cache()
-            .map(|c| c.join(format!("models--{owner}--{name}")))
-            .filter(|r| r.is_dir())
-            .ok_or_else(|| {
-                bad(format!(
-                    "{s}: not a file or folder, and {repo} is not in the Hugging Face cache \
-                     (download it with `hf download {repo}`)"
-                ))
-            })?;
-        // The snapshot `refs/main` points at, else any snapshot.
-        let main = std::fs::read_to_string(root.join("refs/main")).ok();
-        let snap = match main.map(|h| root.join("snapshots").join(h.trim())) {
-            Some(p) if p.is_dir() => p,
-            _ => std::fs::read_dir(root.join("snapshots"))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .find(|p| p.is_dir())
-                .ok_or_else(|| bad(format!("{repo}: no snapshot in the cache")))?,
-        };
+        let snap = hf_snapshot(owner, name)?.ok_or_else(|| {
+            bad(format!(
+                "{s}: not a file or folder, and {repo} is not in the Hugging Face cache \
+                 (download it with `hf download {repo}`)"
+            ))
+        })?;
         (snap, quant)
     };
     let mut sets: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
@@ -688,5 +713,70 @@ mod tests {
             "mtp-A.gguf"
         );
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn short_names_resolve_models_dir_then_hf_cache_then_error() {
+        let _env_lock = crate::registry::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("ts-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models = root.join("models");
+        let cache = root.join("hf-cache");
+        let local = root.join("local").join("gpt-oss-20b");
+        let model_dir = models.join("gpt-oss-20b");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let model_file = model_dir.join("gpt-oss-20b-MXFP4.gguf");
+        std::fs::write(&model_file, b"").unwrap();
+        let local_file = local.join("local-model.gguf");
+        std::fs::write(&local_file, b"").unwrap();
+
+        let prev_models = std::env::var_os("THETASPOOL_MODELS");
+        let prev_cache = std::env::var_os("HF_HUB_CACHE");
+        // Safety: only this test mutates these env vars.
+        unsafe {
+            std::env::set_var("THETASPOOL_MODELS", &models);
+            std::env::set_var("HF_HUB_CACHE", &cache);
+        }
+
+        // Short name resolves from the models folder.
+        assert_eq!(resolve(Path::new("gpt-oss-20b")).unwrap(), vec![model_file]);
+
+        // A folder named like the short name given as a path wins.
+        assert_eq!(resolve(&local).unwrap(), vec![local_file]);
+
+        // With the models folder empty, it resolves from the hub cache.
+        std::fs::remove_dir_all(&model_dir).unwrap();
+        let repo_dir = cache.join("models--ggml-org--gpt-oss-20b-GGUF");
+        let snap_dir = repo_dir.join("snapshots").join("abc");
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(repo_dir.join("refs").join("main"), "abc\n").unwrap();
+        let snap_file = snap_dir.join("gpt-oss-20b-MXFP4.gguf");
+        std::fs::write(&snap_file, b"").unwrap();
+        assert_eq!(resolve(Path::new("gpt-oss-20b")).unwrap(), vec![snap_file]);
+
+        // Unknown in both gives an error pointing at `thetaspool pull`.
+        std::fs::remove_dir_all(&repo_dir).unwrap();
+        let err = resolve(Path::new("gpt-oss-20b")).unwrap_err().to_string();
+        assert!(
+            err.contains("thetaspool pull gpt-oss-20b"),
+            "unexpected error: {err}"
+        );
+
+        // Safety: restore env vars.
+        unsafe {
+            match prev_models {
+                Some(v) => std::env::set_var("THETASPOOL_MODELS", v),
+                None => std::env::remove_var("THETASPOOL_MODELS"),
+            }
+            match prev_cache {
+                Some(v) => std::env::set_var("HF_HUB_CACHE", v),
+                None => std::env::remove_var("HF_HUB_CACHE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

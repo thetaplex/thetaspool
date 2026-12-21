@@ -11,14 +11,24 @@ use thetaspool::model::{Arch, Model, argmax};
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model.gguf|dir> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp FILE] [--draft N] [--repeat N]
-  thetaspool serve <model.gguf|dir> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
-  thetaspool bench-io <model.gguf|dir> [--budget-gb GB] [--tokens N] [--io-threads N] [--direct-io]
-  thetaspool inspect <model.gguf|dir>
-  thetaspool tokenize <model.gguf|dir> TEXT
-  thetaspool next <model.gguf|dir> TEXT      (top-10 next-token probabilities, raw text)
-  thetaspool perplexity <model.gguf|dir> -f FILE [--ctx N] [--chunks N]
-  thetaspool probe <model.gguf|dir> TEXT     (per-layer sums)";
+  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp FILE] [--draft N] [--repeat N]
+  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
+  thetaspool pull <name>
+  thetaspool list
+  thetaspool service install <model> [serve options]
+  thetaspool service start | stop | status | logs [-f] | uninstall
+  thetaspool bench-io <model> [--budget-gb GB] [--tokens N] [--io-threads N] [--direct-io]
+  thetaspool inspect <model>
+  thetaspool tokenize <model> TEXT
+  thetaspool next <model> TEXT      (top-10 next-token probabilities, raw text)
+  thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]
+  thetaspool probe <model> TEXT     (per-layer sums)
+  thetaspool --version | -V
+
+<model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
+or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
+($THETASPOOL_MODELS) or the Hugging Face cache. A short name with an MTP file
+turns on --mtp auto unless --mtp or --draft 0 is given.";
 
 struct Args {
     pos: Vec<String>,
@@ -26,7 +36,16 @@ struct Args {
 }
 
 /// Flags that never take a value, so the word after them stays positional.
-const SWITCHES: [&str; 6] = ["cpu", "raw", "raw-output", "think", "direct-io", "no-lock"];
+const SWITCHES: [&str; 8] = [
+    "cpu",
+    "raw",
+    "raw-output",
+    "think",
+    "direct-io",
+    "no-lock",
+    "version",
+    "V",
+];
 
 impl Args {
     fn parse() -> Self {
@@ -74,6 +93,17 @@ fn die(msg: impl std::fmt::Display) -> ! {
 
 fn main() {
     let a = Args::parse();
+    // `thetaspool list | head` must end quietly, not panic on a closed stdout.
+    // `serve` keeps Rust's default (SIGPIPE ignored) so a closed client socket
+    // cannot kill the server.
+    #[cfg(unix)]
+    if a.pos.first().map(String::as_str) != Some("serve") {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    if a.has("version") || a.has("V") {
+        println!("thetaspool {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(a.get("threads", default_threads()))
         .build_global()
@@ -87,6 +117,9 @@ fn main() {
         (Some("probe"), Some(p)) => probe(&p, &a),
         (Some("perplexity"), Some(p)) => perplexity(&p, &a),
         (Some("serve"), Some(p)) => {
+            if let Some(log) = a.flags.get("log").filter(|s| !s.is_empty()) {
+                thetaspool::service::redirect_log(Path::new(log)).unwrap_or_else(|e| die(e));
+            }
             let model = open_model(&p, &a).unwrap_or_else(|e| die(e));
             // Default name: the GGUF's general.name, lower-cased with dashes.
             let default_name = model
@@ -120,7 +153,51 @@ fn main() {
             let ids = t.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
             println!("{ids:?}\n{:?}", t.decode(&ids));
         }
+        (Some("pull"), Some(_)) => {
+            thetaspool::pull::pull(&a.pos[1]).unwrap_or_else(|e| die(e));
+        }
+        (Some("list"), _) => list(),
+        (Some("service"), _) => match a.pos.get(1).map(String::as_str) {
+            Some("install") => {
+                let raw: Vec<String> = std::env::args()
+                    .skip(1)
+                    .skip_while(|s| s != "install")
+                    .skip(1)
+                    .collect();
+                thetaspool::service::install(&raw).unwrap_or_else(|e| die(e));
+            }
+            Some("run") => {
+                let raw: Vec<String> = std::env::args()
+                    .skip(1)
+                    .skip_while(|s| s != "run")
+                    .skip(1)
+                    .collect();
+                thetaspool::service::supervise(&raw).unwrap_or_else(|e| die(e));
+            }
+            Some("start") => thetaspool::service::start().unwrap_or_else(|e| die(e)),
+            Some("stop") => thetaspool::service::stop().unwrap_or_else(|e| die(e)),
+            Some("status") => thetaspool::service::status().unwrap_or_else(|e| die(e)),
+            Some("logs") => thetaspool::service::logs(a.has("f")).unwrap_or_else(|e| die(e)),
+            Some("uninstall") => thetaspool::service::uninstall().unwrap_or_else(|e| die(e)),
+            _ => die(USAGE),
+        },
         _ => die(USAGE),
+    }
+}
+
+fn list() {
+    for e in &thetaspool::registry::MODELS {
+        let found = thetaspool::gguf::resolve(Path::new(e.name))
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .map(|p| {
+                let dir = p
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                dir.unwrap_or(p)
+            });
+        println!("{}", thetaspool::registry::list_line(e, found.as_deref()));
     }
 }
 
@@ -449,9 +526,31 @@ fn peak_rss() -> Option<u64> {
     None
 }
 
+/// Effective `--mtp` value: explicit flag, else `"auto"` when the model is a
+/// registry short name with an MTP file and `--draft 0` was not given.
+fn mtp_mode(flag: Option<&str>, draft: Option<&str>, registry_mtp: bool) -> Option<String> {
+    if let Some(f) = flag {
+        return Some(f.to_string());
+    }
+    if registry_mtp && draft != Some("0") {
+        return Some("auto".to_string());
+    }
+    None
+}
+
 fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
+    let registry_mtp = !path.exists()
+        && path
+            .to_str()
+            .and_then(thetaspool::registry::find)
+            .is_some_and(|e| e.mtp.is_some());
     // `--mtp auto` (or a bare `--mtp`): the mtp-*.gguf next to the model's files.
-    let mtp = match a.flags.get("mtp").map(String::as_str) {
+    let mtp_arg = mtp_mode(
+        a.flags.get("mtp").map(String::as_str),
+        a.flags.get("draft").map(String::as_str),
+        registry_mtp,
+    );
+    let mtp = match mtp_arg.as_deref() {
         None => None,
         Some("" | "auto") => Some(
             thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?).ok_or_else(|| {
@@ -898,5 +997,17 @@ mod tests {
         assert_eq!(run_output(Arch::GptOss, text, false), "Answer.");
         assert_eq!(run_output(Arch::GptOss, text, true), text);
         assert_eq!(run_output(Arch::Qwen4, text, false), text);
+    }
+
+    #[test]
+    fn mtp_mode_defaults_to_auto_for_registry_models_with_mtp() {
+        assert_eq!(mtp_mode(None, None, true).as_deref(), Some("auto"));
+        assert_eq!(mtp_mode(None, Some("3"), true).as_deref(), Some("auto"));
+        assert_eq!(mtp_mode(None, Some("0"), true), None);
+        assert_eq!(
+            mtp_mode(Some("custom.gguf"), None, true).as_deref(),
+            Some("custom.gguf")
+        );
+        assert_eq!(mtp_mode(None, None, false), None);
     }
 }

@@ -8,6 +8,12 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Prebuilt binaries for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64 and arm64, with `SHA256SUMS`. Linux and Windows binaries include CUDA and Vulkan. Install with Homebrew, `install.sh`, `install.ps1` or winget ([ADR 21](docs/adr/0021-prebuilt-binaries-registry-and-service.md)).
+- Release archives have GitHub build provenance attestations (`gh attestation verify <file> -R thetaplex/thetaspool`).
+- `thetaspool pull <name>` downloads a tested model (`qwen4`, `qwen3.8-flash-next`, `gpt-oss-20b`) into `~/.thetaspool/models/<name>` (`THETASPOOL_MODELS`), with resume and SHA-256 checks. A copy already in the Hugging Face cache is used, not downloaded again.
+- Short model names work in every command; `qwen4` turns on `--mtp auto`. `thetaspool list` shows them.
+- `thetaspool service install|start|stop|status|logs|uninstall` runs `serve` as a per-user service: a launchd agent, a systemd user unit or a logon scheduled task.
+- `serve --log FILE` and `thetaspool --version`.
 - `serve` answers the Anthropic Messages API at `POST /v1/messages` (text, tools, streaming; images ignored), translated to the chat path (ADR 20).
 - Trunk copy on the CPU when the lock fails or on Windows ([ADR 19](docs/adr/0019-trunk-copy-when-the-lock-fails.md)). The backend line says `trunk copied (N GB)`. `--no-lock` turns off both the lock and the copy.
 - Vulkan backend (`--features vulkan`) for Intel Iris Xe, AMD and Qualcomm Adreno GPUs: Q8_0 and Q4_K trunk matrices run on the GPU; the loader is opened at run time (ADR 17).

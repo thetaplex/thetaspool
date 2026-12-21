@@ -37,77 +37,100 @@ Supported models, text only (the architecture is read from the GGUF):
 
 ## Install
 
-Prerequisites: [Rust](https://rustup.rs) 1.98 or newer, and
-[just](https://github.com/casey/just#installation) for the recipes below.
+macOS and Linux (Homebrew):
 
 ```bash
-git clone https://github.com/thetaplex/thetaspool
-cd thetaspool
-just setup
+brew install thetaplex/tap/thetaspool
+```
+
+macOS and Linux (shell script):
+
+```bash
+curl -fsSL https://github.com/thetaplex/thetaspool/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/thetaplex/thetaspool/releases/latest/download/install.ps1 | iex
+```
+
+Windows (winget):
+
+```powershell
+winget install ThetaPlex.ThetaSpool
+```
+
+Build from source: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Each release archive has a build provenance attestation. To check that a
+downloaded archive was built by this repo's release workflow:
+
+```bash
+gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetaspool
 ```
 
 ## Quickstart
 
-1. Download a model into `models/<name>` with the
-   [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli).
-   Qwen4-35B-A3B (32.9 GB, plus its 2 GB file for faster replies) gives the best
-   answers; gpt-oss-20b (12.1 GB) is smaller.
+1. Download a tested model. Qwen4-35B-A3B (34.9 GB, including its 2 GB MTP file
+   for faster replies) gives the best answers; `gpt-oss-20b` (12.1 GB) is smaller.
 
    ```bash
-   hf download ggml-org/Qwen4-35B-A3B-GGUF --include "Qwen4-35B-A3B-Q4_K_M-*" --include "mtp-Qwen4-35B-A3B-Q8_0.gguf" --local-dir models/qwen4-35b-a3b
+   thetaspool pull qwen4
    ```
+
+   Or pull the smaller model:
 
    ```bash
-   hf download ggml-org/gpt-oss-20b-GGUF gpt-oss-20b-MXFP4.gguf --local-dir models/gpt-oss-20b
+   thetaspool pull gpt-oss-20b
    ```
 
-2. Ask it something. Pass the model's folder:
+2. Ask it something:
 
    ```bash
-   ./target/release/thetaspool run models/qwen4-35b-a3b -p "Explain SSD wear levelling in two sentences."
+   thetaspool run qwen4 -p "Explain SSD wear levelling in two sentences."
    ```
 
-   ```bash
-   ./target/release/thetaspool run models/gpt-oss-20b -p "Explain SSD wear levelling in two sentences."
-   ```
-
-3. Start the OpenAI-compatible server, and point any OpenAI client or agent at
+3. Install and start the background OpenAI-compatible server on
    `http://127.0.0.1:8080/v1`:
 
    ```bash
-   ./target/release/thetaspool serve models/qwen4-35b-a3b
+   thetaspool service install qwen4
    ```
 
    ```bash
    curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
    ```
 
-On Apple silicon ThetaSpool uses the GPU (Metal) automatically; on Linux and
-Windows with an NVIDIA GPU, build with `cargo build --release --features cuda`
-to use CUDA. For Intel Iris Xe, AMD Radeon and Qualcomm Adreno GPUs, build with
-`--features vulkan` (early: part of the work runs on the GPU). On Intel
+On Apple silicon ThetaSpool uses the GPU (Metal) automatically. Release
+binaries on Linux and Windows already include CUDA (NVIDIA) and Vulkan
+(AMD Radeon, Qualcomm Adreno, Intel Iris Xe; early, part of the work runs on
+the GPU), and fall back to the CPU when no GPU driver is present. On Intel
 integrated GPUs the CPU is currently faster, so ThetaSpool uses it by default;
 set `THETASPOOL_VULKAN=1` to force the Vulkan path. Other machines use the CPU,
 and `--cpu` forces the CPU. ThetaSpool sizes its expert memory from
 the memory free at start: when every expert fits, it reads them all into RAM and
-pins them there, so nothing streams. For memory settings on 8 and 16 GB machines, faster
-replies with Qwen4's MTP file, and connecting agents, see
+pins them there, so nothing streams. For memory settings on 8 and 16 GB machines,
+faster replies with Qwen4's MTP file, and connecting agents, see
 [Run a model and serve an agent](docs/how-to/run-and-serve.md).
 
 ## Usage
 
 ```text
+thetaspool pull <name>
+thetaspool list
 thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--cpu] [--mtp FILE] [--draft N] [--raw] [--think]
 thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
+thetaspool service <install|start|stop|status|logs|uninstall>
 thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]
 thetaspool bench-io <model> [--budget-gb GB] [--tokens N]
 thetaspool inspect <model>
 thetaspool tokenize <model> TEXT
 ```
 
-`<model>` is a folder holding one model (`models/qwen4-35b-a3b`). A `.gguf`
-file or a Hugging Face repo already in the local cache (`owner/repo[:QUANT]`)
-works too.
+`<model>` is a short name (`qwen4`, `qwen3.8-flash-next`, `gpt-oss-20b`), a
+folder holding one model, a `.gguf` file, or a Hugging Face repo already in the
+local cache (`owner/repo[:QUANT]`).
 
 See [docs/reference/cli.md](docs/reference/cli.md) for every option.
 

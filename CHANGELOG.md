@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-21
+
 ### Added
 
 - Prebuilt binaries for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64 and arm64, with `SHA256SUMS`. Linux and Windows binaries include CUDA and Vulkan. Install with Homebrew, `install.sh`, `install.ps1` or winget ([ADR 21](docs/adr/0021-prebuilt-binaries-registry-and-service.md)).
@@ -96,3 +98,6 @@ All notable changes are recorded here. The format follows
 - `bench-io` works for gpt-oss; split-file names with multi-byte characters, `general.alignment` 0 and a missing `recurrent_layers` are errors, not panics.
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
+
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/thetaplex/thetaspool/releases/tag/v0.1.0

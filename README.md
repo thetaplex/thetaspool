@@ -24,8 +24,8 @@ On the CPU, ThetaSpool replied [2.6 times faster than llama.cpp](docs/reference/
 
 ## Status
 
-Early, not yet released. Measured results, with the commands and hardware they
-came from, are in [docs/reference/benchmarks/](docs/reference/benchmarks/).
+Early: 0.1.0 is the first release. Measured results, with the commands and
+hardware they came from, are in [docs/reference/benchmarks/](docs/reference/benchmarks/).
 
 Supported models, text only (the architecture is read from the GGUF):
 

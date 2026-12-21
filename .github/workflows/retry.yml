@@ -1,0 +1,41 @@
+name: Retry runs that got no runner
+
+# GitHub sometimes cancels a queued job after 15 minutes because no hosted
+# runner was free (often macOS arm64). This re-runs the failed jobs of such a
+# run, at most 2 times. It runs from the default branch and checks out no code.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run jobs that got no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          found=0
+          for job in $(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
+              --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | .id'); do
+            msgs="$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')"
+            case "$msgs" in
+              *"not acquired by Runner"*) found=1 ;;
+            esac
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No job was cancelled for lack of a runner; not retrying"
+            exit 0
+          fi
+          echo "A job got no runner; re-running the failed jobs of run $RUN_ID"
+          gh run rerun "$RUN_ID" --failed -R "$REPO"

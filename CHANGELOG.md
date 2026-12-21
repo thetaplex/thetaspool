@@ -6,6 +6,11 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows binaries no longer need the Visual C++ Redistributable (`VCRUNTIME140.dll`): the C runtime is linked in.
+- `--help`, `-h` and `help` print the usage and exit with 0, not 1.
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed

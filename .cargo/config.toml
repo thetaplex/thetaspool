@@ -1,0 +1,4 @@
+# Link the C runtime into Windows binaries, so they start on a clean Windows
+# without the Visual C++ Redistributable (winget validation, new machines).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

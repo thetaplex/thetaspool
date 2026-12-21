@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `run` with MTP drafts prints the `drafts accepted` line on its own line, not after the reply.
+
 ## [0.1.1] - 2026-12-21
 
 ### Fixed

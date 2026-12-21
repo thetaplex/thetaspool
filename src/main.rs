@@ -732,14 +732,15 @@ fn run(path: &Path, a: &Args) {
             }
             next = last;
         }
+        // End the reply's line first, so the stats on stderr start on a new line.
+        if rep == 0 {
+            println!();
+        }
         if drafted > 0 {
             eprintln!(
                 "drafts accepted {accepted}/{drafted} ({:.0}%)",
                 100.0 * accepted as f64 / drafted as f64
             );
-        }
-        if rep == 0 {
-            println!();
         }
         let decode = t2.elapsed().as_secs_f64();
         let s = model.experts.stats();

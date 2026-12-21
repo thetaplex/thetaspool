@@ -230,19 +230,39 @@ function Test-Winget {
         }
     }
 
-    $src = Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\winget'
-    $files = @(Get-ChildItem -LiteralPath $src -Filter 'ThetaPlex.ThetaSpool*.yaml')
-    if ($files.Count -ne 3) { Write-Fail winget "expected 3 manifests in $src, found $($files.Count)"; return }
+    # Manifest templates: the files in packaging/winget/ of the repo. Keep this list in sync with that folder.
+    $WingetTemplates = @(
+        'ThetaPlex.ThetaSpool.yaml',
+        'ThetaPlex.ThetaSpool.installer.yaml',
+        'ThetaPlex.ThetaSpool.locale.en-US.yaml'
+    )
+    # From a repo checkout use its folder; a script copied alone fetches the templates of $Tag.
+    $tplDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\winget'
+    if (-not (Test-Path -LiteralPath $tplDir -PathType Container)) {
+        $tplDir = Join-Path $Work 'templates'
+        New-Item -ItemType Directory -Force -Path $tplDir | Out-Null
+        foreach ($name in $WingetTemplates) {
+            $url = "https://raw.githubusercontent.com/thetaplex/thetaspool/$Tag/packaging/winget/$name"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile (Join-Path $tplDir $name)
+            } catch {
+                Write-Fail winget "cannot download ${url}: $($_.Exception.Message)"
+                return
+            }
+        }
+    }
     $manDir = Join-Path $Work 'manifests'
     New-Item -ItemType Directory -Force -Path $manDir | Out-Null
-    foreach ($f in $files) {
-        $text = [IO.File]::ReadAllText($f.FullName).Replace('@VERSION@', $Ver)
+    foreach ($name in $WingetTemplates) {
+        $path = Join-Path $tplDir $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Write-Fail winget "template missing: $path"; return }
+        $text = [IO.File]::ReadAllText($path).Replace('@VERSION@', $Ver)
         foreach ($m in [regex]::Matches($text, '@SHA_([^@]+)@')) {
             $zip = 'thetaspool-' + $m.Groups[1].Value + '.zip'
             if (-not $sums.ContainsKey($zip)) { Write-Fail winget "SHA256SUMS has no $zip"; return }
             $text = $text.Replace($m.Value, $sums[$zip])
         }
-        [IO.File]::WriteAllText((Join-Path $manDir $f.Name), $text, (New-Object Text.UTF8Encoding $false))
+        [IO.File]::WriteAllText((Join-Path $manDir $name), $text, (New-Object Text.UTF8Encoding $false))
     }
 
     $v = Invoke-Capture 'winget.exe' ('validate --manifest ' + (Add-Quotes $manDir))

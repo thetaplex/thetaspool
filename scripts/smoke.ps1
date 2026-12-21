@@ -36,6 +36,7 @@ $Allow = @(
 )
 
 $Ver = $Tag.Substring(1)
+# An rc build reports the final version (Cargo.toml is not changed for rc tags).
 $BaseVer = $Ver -replace '-.*', ''
 $Repo = 'https://github.com/thetaplex/thetaspool'
 $Port = 8080
@@ -237,8 +238,8 @@ function Test-Winget {
             $problem = "no winget link at $link"
         } else {
             $r = Invoke-Capture $link '--version'
-            if (($r.Code -ne 0) -or ($r.Out.Trim() -ne "thetaspool $Ver")) {
-                $problem = "winget link printed '$($r.Out.Trim())' (exit $($r.Code)), expected 'thetaspool $Ver'"
+            if (($r.Code -ne 0) -or ($r.Out.Trim() -ne "thetaspool $BaseVer")) {
+                $problem = "winget link printed '$($r.Out.Trim())' (exit $($r.Code)), expected 'thetaspool $BaseVer'"
             }
         }
     } catch {
@@ -270,8 +271,8 @@ try {
     if ($installed) {
         $v = Invoke-Capture $Bin '--version'
         if ($v.Code -ne 0) { Write-Fail version "exit $($v.Code)" }
-        elseif ($v.Out.Trim() -eq "thetaspool $Ver") { Write-Pass version }
-        else { Write-Fail version "expected 'thetaspool $Ver', got '$($v.Out.Trim())'" }
+        elseif ($v.Out.Trim() -eq "thetaspool $BaseVer") { Write-Pass version }
+        else { Write-Fail version "expected 'thetaspool $BaseVer', got '$($v.Out.Trim())'" }
 
         $h = Invoke-Capture $Bin '--help'
         if ($h.Code -ne 0) { Write-Fail help "exit $($h.Code)" }
@@ -388,7 +389,7 @@ try {
                 if (($st.Code -ne 0) -or ($sa.Code -ne 0)) { throw 'service restart failed' }
                 if (-not (Wait-Running)) { throw "service did not run $Tag within 120 s" }
                 $tv = Invoke-Capture $Bin '--version'
-                if ($tv.Out.Trim() -ne "thetaspool $Ver") { throw "installed binary reports '$($tv.Out.Trim())'" }
+                if ($tv.Out.Trim() -ne "thetaspool $BaseVer") { throw "installed binary reports '$($tv.Out.Trim())'" }
 
                 $task = Get-ScheduledTask -TaskName 'ThetaSpool' -TaskPath '\ThetaPlex\' -ErrorAction Stop
                 $action = @($task.Actions) | Select-Object -First 1

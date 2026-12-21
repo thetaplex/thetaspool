@@ -47,6 +47,8 @@ if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; 
   exit 2
 fi
 VER="${TAG#v}"
+# An rc build reports the final version (Cargo.toml is not changed for rc tags).
+BASE_VER="${VER%%-rc.*}"
 REPO="https://github.com/thetaplex/thetaspool"
 PORT=8080
 PROMPT="Explain SSD wear levelling in two sentences."
@@ -195,10 +197,10 @@ if [ "$HAVE_BIN" = 1 ]; then
   rc=$?
   if [ "$rc" -ne 0 ]; then
     fail version "exit $rc"
-  elif [ "$got" = "thetaspool $VER" ]; then
+  elif [ "$got" = "thetaspool $BASE_VER" ]; then
     pass version
   else
-    fail version "expected 'thetaspool $VER', got '$got'"
+    fail version "expected 'thetaspool $BASE_VER', got '$got'"
   fi
 
   out="$("$BIN" --help 2>/dev/null)"
@@ -351,8 +353,8 @@ else
         WHY="service restart failed: $(last_line "$WORK/svc.out")"; return 1
       fi
       if ! wait_running; then WHY="service did not run $TAG within 120 s"; return 1; fi
-      if [ "$("$BIN" --version 2>/dev/null)" != "thetaspool $VER" ]; then
-        WHY="installed binary is not thetaspool $VER"; return 1
+      if [ "$("$BIN" --version 2>/dev/null)" != "thetaspool $BASE_VER" ]; then
+        WHY="installed binary is not thetaspool $BASE_VER"; return 1
       fi
 
       def="$(definition_path)"

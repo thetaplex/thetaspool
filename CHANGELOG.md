@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
 ### Fixed
 
 - `run` with MTP drafts prints the `drafts accepted` line on its own line, not after the reply.
@@ -109,6 +111,7 @@ All notable changes are recorded here. The format follows
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
 
-[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/thetaplex/thetaspool/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/thetaplex/thetaspool/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/thetaplex/thetaspool/releases/tag/v0.1.0

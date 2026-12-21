@@ -1,4 +1,13 @@
+use std::path::PathBuf;
 use std::process::Command;
+
+/// A fresh, empty folder under the system temp dir, unique per test and process.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("thetaspool-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
 
 #[test]
 fn version_flag_prints_package_version() {
@@ -10,6 +19,7 @@ fn version_flag_prints_package_version() {
             .expect("run thetaspool");
         assert!(out.status.success(), "{flag} failed");
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
     }
 }
 
@@ -36,4 +46,61 @@ fn no_arguments_prints_usage_and_fails() {
         .expect("run thetaspool");
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8(out.stderr).unwrap().contains("usage:"));
+    assert!(out.stdout.is_empty(), "no-arguments run wrote to stdout");
+}
+
+#[test]
+fn unknown_command_prints_usage_and_fails() {
+    let out = Command::new(env!("CARGO_BIN_EXE_thetaspool"))
+        .arg("bogus")
+        .output()
+        .expect("run thetaspool");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("usage:"));
+    assert!(out.stdout.is_empty(), "unknown command wrote to stdout");
+}
+
+#[test]
+fn missing_model_file_fails_with_one_error_line() {
+    let dir = fresh_dir("missing-model");
+    let missing = dir.join("does-not-exist.gguf");
+    let out = Command::new(env!("CARGO_BIN_EXE_thetaspool"))
+        .arg("run")
+        .arg(&missing)
+        .args(["-p", "hi", "-n", "1"])
+        .output()
+        .expect("run thetaspool");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "missing model wrote to stdout");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected one stderr line, got: {stderr:?}");
+    assert!(lines[0].starts_with("error:"), "stderr: {stderr:?}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr:?}");
+}
+
+#[test]
+fn list_with_no_models_prints_registry() {
+    let dir = fresh_dir("list-empty");
+    let out = Command::new(env!("CARGO_BIN_EXE_thetaspool"))
+        .arg("list")
+        .env("THETASPOOL_MODELS", &dir)
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
+        .env("HF_HOME", &dir)
+        .output()
+        .expect("run thetaspool");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty(), "list wrote to stderr");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines = stdout.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(
+        lines,
+        thetaspool::registry::MODELS.len(),
+        "stdout: {stdout:?}"
+    );
 }

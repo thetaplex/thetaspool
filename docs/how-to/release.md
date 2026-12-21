@@ -10,6 +10,8 @@ How to cut a release, smoke test it on four machines, and publish it.
   - macOS: `gpt-oss-20b` in `~/.thetaspool/models`. Get it with `thetaspool pull gpt-oss-20b` (12.1 GB).
   - Windows laptop (native): `gpt-oss-20b` in `%USERPROFILE%\.thetaspool\models`.
   - WSL: `gpt-oss-20b` in WSL's own `~/.thetaspool/models`. Do not use `/mnt/c`.
+  - Any other folder works. Set `THETASPOOL_MODELS` to the folder that contains `gpt-oss-20b/`. On the Windows laptop: `$env:THETASPOOL_MODELS = "C:\Models"`.
+  - Or pass the full `.gguf` path as `MODEL` (`-Model` on Windows) instead of the short name.
 - No ThetaSpool service installed on the smoke machine:
 
   ```bash

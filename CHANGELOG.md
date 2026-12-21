@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `--help`, `-h` and `help` print the usage and exit with 0, not 1.
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed

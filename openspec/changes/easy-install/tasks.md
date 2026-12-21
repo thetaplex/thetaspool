@@ -27,7 +27,7 @@
 - [x] 3.4 Add `scripts/install.ps1` (checksum check, `%LOCALAPPDATA%\Programs\thetaspool`, user PATH); verify with a Windows CI job that installs from the 3.1 artifacts and runs `thetaspool --version`, plus the changed-checksum test
 - [x] 3.5 Check glibc: run the Linux x86_64 and aarch64 artifacts' `--version` and `inspect` in `ubuntu:22.04` and `debian:12` containers; verify all pass, else move the Linux jobs to an older image (done: Linux builds run on ubuntu-22.04 and ubuntu-22.04-arm, glibc 2.35)
 - [x] 3.6 Add a weekly CI job that reads the Hugging Face metadata for every registry entry (no download) and fails if a file is missing or its size differs; verify it passes once
-- [ ] 3.7 Homebrew publishing (design D2.1). The tap repo `thetaplex/homebrew-tap` exists with a README only.
+- [x] 3.7 Homebrew publishing (design D2.1). The tap repo `thetaplex/homebrew-tap` exists with a README only.
   - [x] 3.7.1 In `homebrew-tap`, add `.github/workflows/tests.yml` on `pull_request` to `main`:
     job `test`, matrix `macos-latest` and `ubuntu-latest`, steps `Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f`,
     then for each changed `Formula/*.rb`: `brew audit --strict --online thetaplex/tap/<name>`,
@@ -53,11 +53,11 @@
     No commit and no PR if the formula is unchanged. Remove `HOMEBREW_TAP_TOKEN` from the workflow
     and `packaging/README.md`. Verify with `actionlint`, and by running the step's script locally
     against a scratch clone of the tap twice for the same version (second run: no new PR, no error)
-  - [ ] 3.7.5 After the `v0.1.0` release: the tap PR opens, `tests` passes, GitHub merges it;
+  - [x] 3.7.5 After the `v0.1.0` release: the tap PR opens, `tests` passes, GitHub merges it;
     then `brew install thetaplex/tap/thetaspool` installs the release binary (no Rust build) and
     `brew audit --strict thetaplex/tap/thetaspool` passes
-- [ ] 3.8 Write the winget manifest (`ThetaPlex.ThetaSpool`, portable zip); verify with `winget validate` and a local `winget install --manifest` in the Windows CI job
-- [ ] 3.9 Write ADR 21 "Prebuilt binaries, a model registry and per-user services" (D1, D3, D4, D6); move build-from-source from the README to CONTRIBUTING.md; change the README install and quickstart to install, `pull`, `service install`; verify each README command runs as written
+- [x] 3.8 Write the winget manifest (`ThetaPlex.ThetaSpool`, portable zip); verify with `winget validate` and a local `winget install --manifest` in the Windows CI job (done: `winget validate` on AWS; `winget install --manifest` from the v0.1.0 release on a Windows 11 laptop, hash verified, `--version` 0.1.0; run on the laptop, not in a CI job. A manifest install is listed as `ARP\User\X64\ThetaPlex.ThetaSpool__DefaultSource`. Submission to `microsoft/winget-pkgs` is a separate step.)
+- [x] 3.9 Write ADR 21 "Prebuilt binaries, a model registry and per-user services" (D1, D3, D4, D6); move build-from-source from the README to CONTRIBUTING.md; change the README install and quickstart to install, `pull`, `service install`; verify each README command runs as written (done for v0.1.0: `brew install`, `curl | sh` and `irm | iex` from the release; quickstart `pull`, `run qwen4`, `service install qwen4` and the `curl` request on macOS. `winget install ThetaPlex.ThetaSpool` works only after the winget-pkgs submission is accepted.)
 
 ## 4. Background service
 
@@ -74,7 +74,7 @@
 - [x] 5.1 Correctness: `just check` passes; `tests/synthetic.rs` CPU/GPU parity and batch == single still pass; greedy output of the release artifact equals a local `cargo build --release` for `run qwen4 -p "<fixed prompt>" -n 64` on the Mac
 - [x] 5.2 Speed (target profile: Apple silicon M3 Pro, Qwen4-35B-A3B warm): 3 runs each of the release artifact and a local release build; medians of prompt and reply tok/s within 3%; record in `docs/reference/benchmarks/`
 - [x] 5.3 Service speed: the same agent turn from `scripts/agent_bench.py` against the service and a hand-started `serve` on the Mac; time per turn within 3%
-- [ ] 5.4 End-to-end on a clean machine with no Rust: install script, `pull gpt-oss-20b`, `service install gpt-oss-20b`, `curl /v1/chat/completions`, in a fresh macOS user account and in a fresh Ubuntu 24.04 container (service step on the AWS host from 4.3)
+- [x] 5.4 End-to-end on a clean machine with no Rust: install script, `pull gpt-oss-20b`, `service install gpt-oss-20b`, `curl /v1/chat/completions`, in a fresh macOS user account and in a fresh Ubuntu 24.04 container (service step on the AWS host from 4.3) (done with the v0.1.0 release URLs: macOS with an empty HOME, and an Ubuntu 24.04 container (no systemd there, so the service part ran on AWS in 4.3); `gh attestation verify` passes for the macOS archive. Found and fixed: a Homebrew install stored the versioned Cellar path in the service file.)
 - [x] 5.5 Update CHANGELOG (Added: binaries, installers, `pull`, `list`, `service`, `--version`); verify the entry links ADR 21
 
 ## Workflow follow-up

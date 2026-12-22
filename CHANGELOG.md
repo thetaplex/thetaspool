@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
 ### Changed
 
 - MTP is off by default. Short names no longer turn it on; pass `--mtp` (or `--mtp FILE`). `--mtp auto` still works. On 8 GB, MTP made agent turns slower (71.0 s against 63.7 s).
@@ -132,7 +134,8 @@ All notable changes are recorded here. The format follows
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
 
-[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/thetaplex/thetaspool/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/thetaplex/thetaspool/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/thetaplex/thetaspool/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/thetaplex/thetaspool/compare/v0.1.0...v0.1.1

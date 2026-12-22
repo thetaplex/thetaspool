@@ -187,8 +187,8 @@ The disk check uses `statvfs` (Unix) or `GetDiskFreeSpaceExW` (Windows) on the m
 
 In `gguf::resolve`, an existing file or folder still wins. Next comes a registry short name:
 `<models>/<name>/` if it holds the complete model, else the registry's `owner/repo:QUANT` in
-the Hugging Face cache. If neither has it, the error names `thetaspool pull <name>`. `open_model` sets `--mtp auto` for a
-registry entry with an MTP file, unless `--mtp` or `--draft 0` is given.
+the Hugging Face cache. If neither has it, the error names `thetaspool pull <name>`. MTP stays off unless `--mtp` is
+given (changed after 0.1.3: on 8 GB, MTP made agent turns slower).
 
 ### D6. Service per OS, generated from one argument list
 

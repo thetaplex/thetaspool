@@ -616,7 +616,11 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             "backend: {backend}{gpu_note}, expert cache {:.1} GB of {:.1} GB, {} reads{}",
             budget as f64 / 1e9,
             total as f64 / 1e9,
-            if direct { "direct" } else { "mapped" },
+            if direct || cfg!(windows) {
+                "direct"
+            } else {
+                "mapped"
+            },
             trunk_note
         );
     }

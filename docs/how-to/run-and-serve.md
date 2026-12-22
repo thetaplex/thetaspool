@@ -177,8 +177,8 @@ against 30.9 GB), and the disk is the limit.
 ./target/release/thetaspool run models/qwen4-35b-a3b --mtp auto -p "Explain SSD wear levelling in two sentences."
 ```
 
-`--mtp auto` finds the `mtp-*.gguf` next to the model's files; `--mtp FILE`
-names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
+MTP is off by default; `--mtp auto` turns it on. `--mtp auto` finds the
+`mtp-*.gguf` next to the model's files; `--mtp FILE` names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
 `serve` takes the same options.
 
 ## Serve an agent

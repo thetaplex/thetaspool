@@ -25,7 +25,7 @@ steps remove most of the effort, and a tray app can wrap them later.
   or a logon scheduled task (Windows). `start`, `stop`, `status`, `logs` and `uninstall`
   manage it. No root or administrator rights are needed.
 - **Short model names for every command.** `run`, `serve` and the others accept a short name
-  from the registry, and a short name of a pulled model enables MTP automatically.
+  from the registry, and a short name does not enable MTP; `--mtp auto` does.
 
 Target profiles: every profile (8 GB and 16 GB laptops, AWS c7gd/c7i/c7a .xlarge and .2xlarge,
 Apple silicon). Agent-turn time does not change. The release binary must match a local

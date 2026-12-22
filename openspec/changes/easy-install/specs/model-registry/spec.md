@@ -53,11 +53,11 @@ An interrupted `pull` SHALL resume from the bytes already on disk. A file whose 
 - **THEN** it reports the model as present and reads no bytes from the network apart from metadata
 
 ### Requirement: Every command accepts a short name
-Every command that takes `<model>` SHALL accept a short name and resolve it to `<models>/<name>/`, else to the model in the Hugging Face cache. A short name with an MTP file SHALL turn on MTP as `--mtp auto` does, unless `--mtp` or `--draft 0` is given. Paths and `owner/repo[:QUANT]` SHALL resolve as before.
+Every command that takes `<model>` SHALL accept a short name and resolve it to `<models>/<name>/`, else to the model in the Hugging Face cache. A short name SHALL NOT turn on MTP. MTP runs only with `--mtp auto` or `--mtp FILE`. Paths and `owner/repo[:QUANT]` SHALL resolve as before.
 
 #### Scenario: short name
 - **WHEN** a user runs `thetaspool run qwen4 -p "hi"` after `pull qwen4`
-- **THEN** it loads the Q4_K_M files and the MTP file, and its greedy output is identical to `thetaspool run <same folder> --mtp auto -p "hi"`
+- **THEN** it loads the Q4_K_M files without MTP, and its greedy output is identical to `thetaspool run <same folder> --mtp auto -p "hi"`
 
 #### Scenario: not pulled
 - **WHEN** a user runs `thetaspool serve qwen4` before pulling it

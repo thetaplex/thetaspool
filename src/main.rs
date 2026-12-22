@@ -28,8 +28,8 @@ const USAGE: &str = "usage:
 
 <model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
 or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
-($THETASPOOL_MODELS) or the Hugging Face cache. A short name with an MTP file
-turns on --mtp auto unless --mtp or --draft 0 is given.";
+($THETASPOOL_MODELS) or the Hugging Face cache. The MTP draft file is used
+only with --mtp auto or --mtp FILE.";
 
 struct Args {
     pos: Vec<String>,
@@ -533,31 +533,9 @@ fn peak_rss() -> Option<u64> {
     None
 }
 
-/// Effective `--mtp` value: explicit flag, else `"auto"` when the model is a
-/// registry short name with an MTP file and `--draft 0` was not given.
-fn mtp_mode(flag: Option<&str>, draft: Option<&str>, registry_mtp: bool) -> Option<String> {
-    if let Some(f) = flag {
-        return Some(f.to_string());
-    }
-    if registry_mtp && draft != Some("0") {
-        return Some("auto".to_string());
-    }
-    None
-}
-
 fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
-    let registry_mtp = !path.exists()
-        && path
-            .to_str()
-            .and_then(thetaspool::registry::find)
-            .is_some_and(|e| e.mtp.is_some());
     // `--mtp auto` (or a bare `--mtp`): the mtp-*.gguf next to the model's files.
-    let mtp_arg = mtp_mode(
-        a.flags.get("mtp").map(String::as_str),
-        a.flags.get("draft").map(String::as_str),
-        registry_mtp,
-    );
-    let mtp = match mtp_arg.as_deref() {
+    let mtp = match a.flags.get("mtp").map(String::as_str) {
         None => None,
         Some("" | "auto") => Some(
             thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?).ok_or_else(|| {
@@ -1008,14 +986,18 @@ mod tests {
     }
 
     #[test]
-    fn mtp_mode_defaults_to_auto_for_registry_models_with_mtp() {
-        assert_eq!(mtp_mode(None, None, true).as_deref(), Some("auto"));
-        assert_eq!(mtp_mode(None, Some("3"), true).as_deref(), Some("auto"));
-        assert_eq!(mtp_mode(None, Some("0"), true), None);
-        assert_eq!(
-            mtp_mode(Some("custom.gguf"), None, true).as_deref(),
-            Some("custom.gguf")
+    fn mtp_is_off_without_the_flag() {
+        let off = Args::from(
+            ["run", "qwen4", "--draft", "3"]
+                .map(String::from)
+                .into_iter(),
         );
-        assert_eq!(mtp_mode(None, None, false), None);
+        assert!(!off.flags.contains_key("mtp"));
+        let on = Args::from(
+            ["run", "qwen4", "--mtp", "auto"]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert_eq!(on.flags["mtp"], "auto");
     }
 }

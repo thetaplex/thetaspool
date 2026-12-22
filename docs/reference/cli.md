@@ -12,7 +12,6 @@ For every command, `<model>` accepts four forms:
 - A Hugging Face repo in the local cache: `owner/repo`, or `owner/repo:QUANT` to pick one file.
 
 ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPOOL_MODELS`), and then in the Hugging Face cache.
-A short name with an MTP file turns on `--mtp auto` unless you pass `--mtp` or `--draft 0`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -28,8 +27,8 @@ A short name with an MTP file turns on `--mtp auto` unless you pass `--mtp` or `
 | `--raw` | off | Send the prompt as is, without the chat template |
 | `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
 | `--think` | off | Let the model think (default: empty think block) |
-| `--mtp FILE\|auto` | `auto` for short names with an MTP file, else none | GGUF holding the model's MTP draft block (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`); `auto` finds the `mtp-*.gguf` next to the model |
-| `--draft N` | 3 with `--mtp`, else 0 | Tokens drafted per step; output is unchanged, only faster |
+| `--mtp FILE\|auto` | none | GGUF holding the model's MTP draft block (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`); `auto` finds the `mtp-*.gguf` next to the model |
+| `--draft N` | 3 with `--mtp`, else 0 | Tokens drafted per step; output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
 
 Writes the generated text to stdout and statistics to stderr.
 

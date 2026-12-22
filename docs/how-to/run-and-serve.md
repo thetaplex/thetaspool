@@ -174,11 +174,10 @@ of the drafts. But each check reads about twice the expert bytes (62.5 GB
 against 30.9 GB), and the disk is the limit.
 
 ```bash
-./target/release/thetaspool run models/qwen4-35b-a3b --mtp auto -p "Explain SSD wear levelling in two sentences."
+./target/release/thetaspool run models/qwen4-35b-a3b --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
-`--mtp auto` finds the `mtp-*.gguf` next to the model's files; `--mtp FILE`
-names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
+MTP is off by default; `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files; `--mtp FILE` names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
 `serve` takes the same options.
 
 ## Serve an agent

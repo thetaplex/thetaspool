@@ -5,7 +5,7 @@
 - [x] 1.1 Add `--version` (and `-V`) that prints `thetaspool <CARGO_PKG_VERSION>`; verify with a test that runs the binary and checks the output against `env!("CARGO_PKG_VERSION")`
 - [x] 1.2 Add `src/registry.rs` with the 3 entries from design D3 (repo, file pattern, MTP file, size); verify with a unit test that every entry's pattern matches only the files named in the README supported-models table
 - [x] 1.3 Resolve short names in `gguf::resolve` after files and folders and before `owner/repo` (D5); verify with unit tests on a temp `THETASPOOL_MODELS` and a temp hub cache: short name resolves to the models folder, then to the hub cache, a same-named folder in the working directory wins, a missing model gives the error that names `thetaspool pull <name>`
-- [x] 1.4 Turn on `--mtp auto` for registry entries with an MTP file unless `--mtp` or `--draft 0` is given; verify with a unit test on the argument handling
+- [x] 1.4 Turn on `--mtp auto` for registry entries with an MTP file unless `--mtp` or `--draft 0` is given; verify with a unit test on the argument handling (reverted after 0.1.3: MTP is off by default; bare `--mtp` turns it on)
 - [x] 1.5 Add `thetaspool list` (name, repo, GB, downloaded yes/no); verify with a unit test over a temp models folder and hub cache
 - [x] 1.6 Document short names, `list` and `--version` in `docs/reference/cli.md`; verify every command in the new text runs as written
 

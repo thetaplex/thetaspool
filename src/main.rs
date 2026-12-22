@@ -11,7 +11,7 @@ use thetaspool::model::{Arch, Model, argmax};
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp FILE] [--draft N] [--repeat N]
+  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
   thetaspool pull <name>
   thetaspool list
@@ -28,8 +28,8 @@ const USAGE: &str = "usage:
 
 <model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
 or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
-($THETASPOOL_MODELS) or the Hugging Face cache. A short name with an MTP file
-turns on --mtp auto unless --mtp or --draft 0 is given.";
+($THETASPOOL_MODELS) or the Hugging Face cache. MTP is off unless you pass
+--mtp (or --mtp FILE).";
 
 struct Args {
     pos: Vec<String>,
@@ -66,6 +66,14 @@ impl Args {
             {
                 let v = match it.peek() {
                     _ if SWITCHES.contains(&k) => String::new(),
+                    // `--mtp` takes a value only for a .gguf file or `auto`.
+                    Some(v) if k == "mtp" => {
+                        if thetaspool::service::takes_mtp_value(v) {
+                            it.next().unwrap()
+                        } else {
+                            String::new()
+                        }
+                    }
                     Some(v) if !v.starts_with('-') || v.parse::<f64>().is_ok() => {
                         it.next().unwrap()
                     }
@@ -533,31 +541,9 @@ fn peak_rss() -> Option<u64> {
     None
 }
 
-/// Effective `--mtp` value: explicit flag, else `"auto"` when the model is a
-/// registry short name with an MTP file and `--draft 0` was not given.
-fn mtp_mode(flag: Option<&str>, draft: Option<&str>, registry_mtp: bool) -> Option<String> {
-    if let Some(f) = flag {
-        return Some(f.to_string());
-    }
-    if registry_mtp && draft != Some("0") {
-        return Some("auto".to_string());
-    }
-    None
-}
-
 fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
-    let registry_mtp = !path.exists()
-        && path
-            .to_str()
-            .and_then(thetaspool::registry::find)
-            .is_some_and(|e| e.mtp.is_some());
     // `--mtp auto` (or a bare `--mtp`): the mtp-*.gguf next to the model's files.
-    let mtp_arg = mtp_mode(
-        a.flags.get("mtp").map(String::as_str),
-        a.flags.get("draft").map(String::as_str),
-        registry_mtp,
-    );
-    let mtp = match mtp_arg.as_deref() {
+    let mtp = match a.flags.get("mtp").map(String::as_str) {
         None => None,
         Some("" | "auto") => Some(
             thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?).ok_or_else(|| {
@@ -630,7 +616,11 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             "backend: {backend}{gpu_note}, expert cache {:.1} GB of {:.1} GB, {} reads{}",
             budget as f64 / 1e9,
             total as f64 / 1e9,
-            if direct { "direct" } else { "mapped" },
+            if direct || cfg!(windows) {
+                "direct"
+            } else {
+                "mapped"
+            },
             trunk_note
         );
     }
@@ -1008,14 +998,43 @@ mod tests {
     }
 
     #[test]
-    fn mtp_mode_defaults_to_auto_for_registry_models_with_mtp() {
-        assert_eq!(mtp_mode(None, None, true).as_deref(), Some("auto"));
-        assert_eq!(mtp_mode(None, Some("3"), true).as_deref(), Some("auto"));
-        assert_eq!(mtp_mode(None, Some("0"), true), None);
+    fn mtp_is_off_without_the_flag() {
+        let parse = |v: &[&str]| {
+            Args::from(
+                v.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        let off = parse(&["run", "qwen4", "--draft", "3"]);
+        assert!(!off.flags.contains_key("mtp"));
         assert_eq!(
-            mtp_mode(Some("custom.gguf"), None, true).as_deref(),
-            Some("custom.gguf")
+            parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"],
+            "auto"
         );
-        assert_eq!(mtp_mode(None, None, false), None);
+    }
+
+    #[test]
+    fn bare_mtp_takes_only_a_gguf_or_auto() {
+        let parse = |v: &[&str]| {
+            Args::from(
+                v.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        let bare = parse(&["run", "qwen4", "--mtp", "-p", "hi"]);
+        assert_eq!(bare.flags["mtp"], "");
+        assert_eq!(bare.pos, ["run", "qwen4"]);
+        assert_eq!(bare.flags["p"], "hi");
+        let before_name = parse(&["run", "--mtp", "qwen4"]);
+        assert_eq!(before_name.flags["mtp"], "");
+        assert_eq!(before_name.pos, ["run", "qwen4"]);
+        assert_eq!(
+            parse(&["run", "qwen4", "--mtp", "m/mtp-X.GGUF"]).flags["mtp"],
+            "m/mtp-X.GGUF"
+        );
     }
 }

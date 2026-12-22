@@ -119,7 +119,7 @@ faster replies with Qwen4's MTP file, and connecting agents, see
 ```text
 thetaspool pull <name>
 thetaspool list
-thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--cpu] [--mtp FILE] [--draft N] [--raw] [--think]
+thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--cpu] [--mtp [FILE]] [--draft N] [--raw] [--think]
 thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
 thetaspool service <install|start|stop|status|logs|uninstall>
 thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]

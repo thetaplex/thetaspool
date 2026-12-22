@@ -27,7 +27,7 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `--raw` | off | Send the prompt as is, without the chat template |
 | `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
 | `--think` | off | Let the model think (default: empty think block) |
-| `--mtp FILE\|auto` | none | GGUF holding the model's MTP draft block (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`); `auto` finds the `mtp-*.gguf` next to the model |
+| `--mtp [FILE]` | off | Turn on MTP drafting with the model's draft block: alone, it finds the `mtp-*.gguf` next to the model; with FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`). `--mtp auto` is the same as `--mtp`. |
 | `--draft N` | 3 with `--mtp`, else 0 | Tokens drafted per step; output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
 
 Writes the generated text to stdout and statistics to stderr.

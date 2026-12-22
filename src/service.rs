@@ -102,6 +102,12 @@ impl Invocation {
     }
 }
 
+/// Whether the word after `--mtp` is its value: a `.gguf` file or `auto`.
+/// Otherwise `--mtp` is bare and the word stays a separate argument.
+pub fn takes_mtp_value(word: &str) -> bool {
+    word == "auto" || word.to_ascii_lowercase().ends_with(".gguf")
+}
+
 /// Build the stored service invocation from the raw argv after `install`.
 /// Does not resolve the model so callers can unit-test it directly.
 pub fn invocation(
@@ -138,7 +144,7 @@ pub fn invocation(
         let a = &argv[i];
         args.push(a.clone());
         match (a.as_str(), argv.get(i + 1)) {
-            ("--mtp", Some(v)) => {
+            ("--mtp", Some(v)) if takes_mtp_value(v) => {
                 let resolved = if v == "auto" {
                     v.clone()
                 } else {
@@ -1590,6 +1596,24 @@ WantedBy=default.target
         assert_eq!(short_inv.args, vec!["serve", "qwen4", "--mtp", "auto"]);
         assert_eq!(short_inv.host, "127.0.0.1");
         assert_eq!(short_inv.port, 8080);
+
+        // Bare --mtp keeps the next option as its own argument.
+        let bare_argv: Vec<String> = ["qwen4", "--mtp", "--port", "8081"]
+            .map(String::from)
+            .into();
+        let bare_inv = invocation(
+            &bare_argv,
+            |_| None,
+            &[],
+            PathBuf::from("/bin/thetaspool"),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(
+            bare_inv.args,
+            vec!["serve", "qwen4", "--mtp", "--port", "8081"]
+        );
+        assert_eq!(bare_inv.port, 8081);
 
         let _ = std::fs::remove_dir_all(&root);
     }

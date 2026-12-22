@@ -8,7 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
-- MTP is off by default. Short names no longer turn on `--mtp auto`; pass `--mtp auto` to use Qwen4's draft file. On 8 GB, MTP made agent turns slower (71.0 s against 63.7 s).
+- MTP is off by default. Short names no longer turn it on; pass `--mtp` (or `--mtp FILE`). `--mtp auto` still works. On 8 GB, MTP made agent turns slower (71.0 s against 63.7 s).
 
 ## [0.1.3] - 2026-12-22
 

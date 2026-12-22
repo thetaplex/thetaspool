@@ -11,7 +11,7 @@ use thetaspool::model::{Arch, Model, argmax};
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp FILE] [--draft N] [--repeat N]
+  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
   thetaspool pull <name>
   thetaspool list
@@ -28,8 +28,8 @@ const USAGE: &str = "usage:
 
 <model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
 or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
-($THETASPOOL_MODELS) or the Hugging Face cache. The MTP draft file is used
-only with --mtp auto or --mtp FILE.";
+($THETASPOOL_MODELS) or the Hugging Face cache. MTP is off unless you pass
+--mtp (or --mtp FILE).";
 
 struct Args {
     pos: Vec<String>,
@@ -66,6 +66,14 @@ impl Args {
             {
                 let v = match it.peek() {
                     _ if SWITCHES.contains(&k) => String::new(),
+                    // `--mtp` takes a value only for a .gguf file or `auto`.
+                    Some(v) if k == "mtp" => {
+                        if thetaspool::service::takes_mtp_value(v) {
+                            it.next().unwrap()
+                        } else {
+                            String::new()
+                        }
+                    }
                     Some(v) if !v.starts_with('-') || v.parse::<f64>().is_ok() => {
                         it.next().unwrap()
                     }
@@ -987,17 +995,42 @@ mod tests {
 
     #[test]
     fn mtp_is_off_without_the_flag() {
-        let off = Args::from(
-            ["run", "qwen4", "--draft", "3"]
-                .map(String::from)
-                .into_iter(),
-        );
+        let parse = |v: &[&str]| {
+            Args::from(
+                v.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        let off = parse(&["run", "qwen4", "--draft", "3"]);
         assert!(!off.flags.contains_key("mtp"));
-        let on = Args::from(
-            ["run", "qwen4", "--mtp", "auto"]
-                .map(String::from)
-                .into_iter(),
+        assert_eq!(
+            parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"],
+            "auto"
         );
-        assert_eq!(on.flags["mtp"], "auto");
+    }
+
+    #[test]
+    fn bare_mtp_takes_only_a_gguf_or_auto() {
+        let parse = |v: &[&str]| {
+            Args::from(
+                v.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        let bare = parse(&["run", "qwen4", "--mtp", "-p", "hi"]);
+        assert_eq!(bare.flags["mtp"], "");
+        assert_eq!(bare.pos, ["run", "qwen4"]);
+        assert_eq!(bare.flags["p"], "hi");
+        let before_name = parse(&["run", "--mtp", "qwen4"]);
+        assert_eq!(before_name.flags["mtp"], "");
+        assert_eq!(before_name.pos, ["run", "qwen4"]);
+        assert_eq!(
+            parse(&["run", "qwen4", "--mtp", "m/mtp-X.GGUF"]).flags["mtp"],
+            "m/mtp-X.GGUF"
+        );
     }
 }

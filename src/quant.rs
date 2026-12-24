@@ -323,6 +323,17 @@ impl<'a> QMatrix<'a> {
         self.cols / self.block.0 * self.block.1
     }
 
+    /// The first `n` rows (all, when there are fewer): the same bytes, no copy.
+    pub fn head_rows(&self, n: usize) -> Self {
+        let rows = self.rows.min(n);
+        Self::new(
+            self.ty,
+            rows,
+            self.cols,
+            &self.data[..rows * self.row_bytes()],
+        )
+    }
+
     /// Dequantise row `r` into `out`.
     pub fn row_into(&self, r: usize, out: &mut [f32]) {
         let rb = self.row_bytes();
@@ -2405,6 +2416,16 @@ impl Q8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_rows_is_a_prefix_of_the_product() {
+        let data: Vec<u8> = (0..6 * 34).map(|i| (i % 61) as u8).collect();
+        let m = QMatrix::new(GgmlType::Q8_0, 6, 32, &data);
+        let x = vec![vec![0.5; 32]];
+        assert_eq!(m.head_rows(4).matmul(&x)[0], m.matmul(&x)[0][..4]);
+        // Fewer rows than asked for: all of them.
+        assert_eq!(m.head_rows(100).rows, 6);
+    }
 
     const TEST_TYPES: [GgmlType; 7] = [
         GgmlType::Q8_0,

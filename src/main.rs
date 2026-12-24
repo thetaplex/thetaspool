@@ -665,10 +665,10 @@ fn run(path: &Path, a: &Args) {
     let ids = tok.encode(&text).unwrap_or_else(|e| die(e));
     let stop = thetaspool::server::stop_tokens(&model, &tok);
     eprintln!(
-        "loaded in {:.1}s; prompt {} tokens; expert cache {} experts",
+        "loaded in {:.1}s; prompt {} tokens; expert cache {:.1} GB",
         t0.elapsed().as_secs_f64(),
         ids.len(),
-        model.experts.capacity()
+        model.experts.budget() as f64 / 1e9
     );
 
     let n: usize = a.get("n", 128);

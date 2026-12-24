@@ -8,8 +8,10 @@
 using namespace metal;
 
 // Rows per lane group in `mv`/`mvid` (independent loads in flight); more for
-// MXFP4, whose byte loads leave memory idle. Keep in step with `mv_r` in mod.rs.
-#define MV_R (TY == 6 ? 4 : 2)
+// MXFP4, whose byte loads leave memory idle; one for the streamed types
+// (TY <= 3 in `dot_sub`), which keep fewer sums live. Keep in step with `mv_r`
+// in mod.rs.
+#define MV_R (TY == 6 ? 4 : TY <= 3 ? 1 : 2)
 // Values per piece a lane takes in `mv`/`mvid`: Q4_K takes a pair of subs,
 // which share their 32 bytes of nibbles. Keep in step with `piece` in mod.rs.
 #define PIECE (TY == 4 ? 64 : 32)
@@ -255,9 +257,33 @@ template <> void load16<9>(device const uchar *row, uint s, uint h, thread float
     }
 }
 
+// Weights 4i .. 4i+3 of sub `s` of a row, before the block scale (F32, F16,
+// BF16, Q8_0).
+template <int TY> static inline float4 load4(device const uchar *row, uint s, uint i) {
+    if (TY == 0) return ((device const float4 *)row)[8 * s + i];
+    if (TY == 1) return float4(((device const half4 *)row)[8 * s + i]);
+    if (TY == 2) {
+        uint2 v = ((device const uint2 *)row)[8 * s + i];
+        return as_type<float4>(uint4(v.x << 16, v.x & 0xFFFF0000u, v.y << 16, v.y & 0xFFFF0000u));
+    }
+    return float4(((device const packed_char4 *)(row + 34 * s + 2))[i]);
+}
+
 // acc[t] += sub `s` of a row . the same 32 values of token t.
 template <int TY, int N>
 static inline void dot_sub(device const uchar *row, uint s, thread device const float **xr, thread float *acc) {
+    if (TY <= 3) {
+        // Stream the weights: a 32-value staging array spills for N >= 2.
+        float4 sum[N];
+        for (int t = 0; t < N; t++) sum[t] = 0;
+        for (int i = 0; i < 8; i++) {
+            float4 w = load4<TY>(row, s, i);
+            for (int t = 0; t < N; t++) sum[t] += w * ((device const float4 *)(xr[t] + 32 * s))[i];
+        }
+        float d = TY == 3 ? h2f(row + 34 * s) : 1.0f;
+        for (int t = 0; t < N; t++) acc[t] += d * (sum[t].x + sum[t].y + sum[t].z + sum[t].w);
+        return;
+    }
     float w[32];
     load32<TY>(row, s, w);
     for (int t = 0; t < N; t++) {
@@ -316,22 +342,22 @@ template <int N> struct Piece<4, N> {
             m1 = (sc[j1 + 4] >> 4) | ((sc[j1] >> 6) << 4);
         }
         device const uint4 *q = (device const uint4 *)(b + 16 + 32 * i);
-        uint4 v[2] = {q[0], q[1]};
-        for (int t = 0; t < N; t++) {
-            device const float4 *x = (device const float4 *)(xr[t] + 64 * s);
-            float4 lo = 0, hi = 0, xl = 0, xh = 0;
-            for (int h = 0; h < 2; h++)
-                for (int k = 0; k < 4; k++) {
-                    uint w = v[h][k];
-                    float4 a = x[4 * h + k], c = x[8 + 4 * h + k];
-                    lo += float4(w & 0xF, (w >> 8) & 0xF, (w >> 16) & 0xF, (w >> 24) & 0xF) * a;
-                    hi += float4((w >> 4) & 0xF, (w >> 12) & 0xF, (w >> 20) & 0xF, w >> 28) * c;
-                    xl += a;
-                    xh += c;
+        float a0 = d * s0, a1 = d * s1, b0 = dmin * m0, b1 = dmin * m1;
+        float4 sum[N];
+        for (int t = 0; t < N; t++) sum[t] = 0;
+        for (int h = 0; h < 2; h++) {
+            uint4 v = q[h];
+            for (int k = 0; k < 4; k++) {
+                uint w = v[k];
+                float4 u = a0 * float4(w & 0xF, (w >> 8) & 0xF, (w >> 16) & 0xF, (w >> 24) & 0xF) - b0;
+                float4 z = a1 * float4((w >> 4) & 0xF, (w >> 12) & 0xF, (w >> 20) & 0xF, w >> 28) - b1;
+                for (int t = 0; t < N; t++) {
+                    device const float4 *x = (device const float4 *)(xr[t] + 64 * s);
+                    sum[t] += u * x[4 * h + k] + z * x[8 + 4 * h + k];
                 }
-            acc[t] += d * (s0 * (lo.x + lo.y + lo.z + lo.w) + s1 * (hi.x + hi.y + hi.z + hi.w)) -
-                      dmin * (m0 * (xl.x + xl.y + xl.z + xl.w) + m1 * (xh.x + xh.y + xh.z + xh.w));
+            }
         }
+        for (int t = 0; t < N; t++) acc[t] += sum[t].x + sum[t].y + sum[t].z + sum[t].w;
     }
 };
 
@@ -416,7 +442,7 @@ kernel void mv(device const uchar *W [[buffer(0)]], device const float *X [[buff
     template [[host_name(name)]] kernel void mv<ty, n>(device const uchar *, device const float *, \
         device float *, device const uint *, constant MmArgs &, constant uint &, device const float *, \
         device const uchar *, device const float *, device float *, uint2, uint, uint);
-#define MVS(name, ty) MV(name "_1", ty, 1) MV(name "_2", ty, 2) MV(name "_4", ty, 4) MV(name "_8", ty, 8)
+#define MVS(name, ty) MV(name "_1", ty, 1) MV(name "_2", ty, 2) MV(name "_3", ty, 3) MV(name "_4", ty, 4) MV(name "_8", ty, 8)
 MVS("mv_f32", 0)
 MVS("mv_f16", 1)
 MVS("mv_bf16", 2)
@@ -494,7 +520,7 @@ kernel void mvid(device const ulong *wtab [[buffer(0)]], device const float *X [
     template [[host_name(name)]] kernel void mvid<ty, n>(device const ulong *, device const float *, \
         device float *, device const uint *, constant MmArgs &, constant uint &, device const uint *, \
         device const float *, device const uint *, device const ulong *, device const float *, uint3, uint, uint);
-#define MVIDS(name, ty) MVID(name "_1", ty, 1) MVID(name "_2", ty, 2) MVID(name "_4", ty, 4) MVID(name "_8", ty, 8)
+#define MVIDS(name, ty) MVID(name "_1", ty, 1) MVID(name "_2", ty, 2) MVID(name "_3", ty, 3) MVID(name "_4", ty, 4) MVID(name "_8", ty, 8)
 MVIDS("mvid_f32", 0)
 MVIDS("mvid_f16", 1)
 MVIDS("mvid_bf16", 2)
@@ -989,6 +1015,122 @@ kernel void attention(device const float *q [[buffer(0)]], device const float *K
     if (tid < hd) {
         float gt = gate[(ulong)t * nh * 2 * hd + h * 2 * hd + hd + tid];
         out[((ulong)t * nh + h) * hd + tid] = acc / sum * sigm(gt);
+    }
+}
+
+// `attention` for a few tokens (nh = 8 nkv): the 8 heads of a kv group share
+// each key and value load. One threadgroup per (kv group, token, chunk of the
+// keys), with HD / 64 simdgroups holding 64 dims each, walking its keys 8 at a
+// time as `fattn`. It leaves O = sum exp(s - m) V, unnormalised, in
+// part[t][h][c] and (m, sum) in ml[t][h][c]; `attn_join` merges the C chunks.
+template <uint HD>
+kernel void attn_few(device const float *q [[buffer(0)]], device const float *K [[buffer(1)]],
+                     device const float *V [[buffer(2)]], device float *part [[buffer(3)]],
+                     device float2 *ml [[buffer(4)]], device const uint *sel [[buffer(5)]],
+                     device const uint *off [[buffer(6)]], constant uint &nh [[buffer(7)]],
+                     constant uint &nkv [[buffer(8)]], constant float &scale [[buffer(9)]],
+                     constant uint &pos0 [[buffer(10)]], constant uint &use_sel [[buffer(11)]],
+                     constant uint &C [[buffer(12)]], uint3 gp [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint ln [[thread_index_in_simdgroup]]) {
+    constexpr uint NS = HD / 64, NT = 32 * NS;
+    threadgroup float kt[8 * HD], vt[8 * HD];
+    threadgroup float sp[NS * 64], ss[64], dg[64];
+    threadgroup uint kj[8];
+    uint g = gp.x, t = gp.y, c = gp.z, h0 = 8 * g, kstride = nkv * HD, d0 = 64 * sg;
+    for (uint e = tid; e < 64; e += NT) dg[e] = 0;
+    simdgroup_float8x8 qm[8], o[8];
+    device const float *qt = q + ((ulong)t * nh + h0) * HD + d0;
+    for (uint d = 0; d < 8; d++) {
+        simdgroup_load(qm[d], qt + 8 * d, HD);
+        o[d] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    uint n = use_sel ? off[t + 1] - off[t] : pos0 + t + 1;
+    device const uint *ks = sel + (use_sel ? off[t] : 0);
+    uint per = ((n + C - 1) / C + 7) & ~7u, end = min(n, (c + 1) * per);
+    float m = -INFINITY, l = 0.0f; // simdgroup 0, lanes 0..7: head ln's max and sum
+    for (uint j0 = c * per; j0 < end; j0 += 8) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 8) kj[tid] = j0 + tid < end ? (use_sel ? ks[j0 + tid] : j0 + tid) : 0xffffffffu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = tid; e < 8 * HD; e += NT) {
+            uint key = kj[e / HD];
+            ulong a = (ulong)key * kstride + g * HD + e % HD;
+            kt[e] = key != 0xffffffffu ? K[a] : 0.0f;
+            vt[e] = key != 0xffffffffu ? V[a] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        for (uint d = 0; d < 8; d++) {
+            simdgroup_float8x8 km;
+            simdgroup_load(km, kt + d0 + 8 * d, HD, 0, true);
+            simdgroup_multiply_accumulate(s, qm[d], km, s);
+        }
+        simdgroup_store(s, sp + 64 * sg, 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0 && ln < 8) {
+            float sv[8], bm = -INFINITY;
+            for (uint jj = 0; jj < 8; jj++) {
+                float v = 0;
+                for (uint k = 0; k < NS; k++) v += sp[64 * k + ln * 8 + jj];
+                sv[jj] = kj[jj] != 0xffffffffu ? v * scale : -INFINITY;
+                bm = max(bm, sv[jj]);
+            }
+            float mn = max(m, bm);
+            float r = exp(m - mn), ps = 0;
+            for (uint jj = 0; jj < 8; jj++) {
+                float p = sv[jj] == -INFINITY ? 0.0f : exp(sv[jj] - mn);
+                ss[ln * 8 + jj] = p;
+                ps += p;
+            }
+            l = l * r + ps;
+            m = mn;
+            dg[ln * 9] = r;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 pm, rm;
+        simdgroup_load(pm, ss, 8);
+        simdgroup_load(rm, dg, 8);
+        for (uint d = 0; d < 8; d++) {
+            simdgroup_float8x8 vm;
+            simdgroup_load(vm, vt + d0 + 8 * d, HD);
+            simdgroup_multiply(o[d], rm, o[d]);
+            simdgroup_multiply_accumulate(o[d], pm, vm, o[d]);
+        }
+    }
+    device float *pt = part + (((ulong)t * nh + h0) * C + c) * HD + d0;
+    for (uint d = 0; d < 8; d++) simdgroup_store(o[d], pt + 8 * d, C * HD);
+    if (sg == 0 && ln < 8) ml[((ulong)t * nh + h0 + ln) * C + c] = float2(m, l);
+}
+#define ATTN_FEW(d)                                                                             \
+    template [[host_name("attn_few_" #d)]] kernel void attn_few<d>(device const float *,        \
+        device const float *, device const float *, device float *, device float2 *,           \
+        device const uint *, device const uint *, constant uint &, constant uint &,              \
+        constant float &, constant uint &, constant uint &, constant uint &, uint3, uint, uint, uint);
+ATTN_FEW(64)
+ATTN_FEW(128)
+ATTN_FEW(256)
+
+// The C chunks of `attn_few` merged, times the output gate as in `attention`.
+// Grid (nh, T); threads over hd.
+kernel void attn_join(device const float *part [[buffer(0)]], device const float2 *ml [[buffer(1)]],
+                      device const float *gate [[buffer(2)]], device float *out [[buffer(3)]],
+                      constant uint &hd [[buffer(4)]], constant uint &nh [[buffer(5)]],
+                      constant uint &C [[buffer(6)]], uint2 gp [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint2 ntg2 [[threads_per_threadgroup]]) {
+    ulong row = (ulong)gp.y * nh + gp.x;
+    float m = -INFINITY;
+    for (uint c = 0; c < C; c++) m = max(m, ml[row * C + c].x);
+    for (uint i = tid; i < hd; i += ntg2.x) {
+        float acc = 0, sum = 0;
+        for (uint c = 0; c < C; c++) {
+            float2 v = ml[row * C + c];
+            if (v.y == 0) continue;
+            float w = exp(v.x - m);
+            acc += part[(row * C + c) * hd + i] * w;
+            sum += v.y * w;
+        }
+        out[row * hd + i] = acc / sum * sigm(gate[(ulong)gp.y * nh * 2 * hd + gp.x * 2 * hd + hd + i]);
     }
 }
 

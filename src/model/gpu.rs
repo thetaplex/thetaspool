@@ -227,7 +227,7 @@ struct Pending {
     sup: Buf,
     shared: Buf,
     /// DeltaNet conv rows and SSM states per token, for undo.
-    conv_hist: Option<(Buf, Store)>,
+    conv_hist: Option<(Buf, Buf)>,
 }
 
 fn groups(n: usize) -> usize {
@@ -311,7 +311,7 @@ impl Model {
     ) -> io::Result<Option<(Buf, Buf, Buf)>> {
         let c = &self.cfg;
         let (e_n, k) = (c.n_experts, c.top_k);
-        if k > 16 || e_n > 512 || self.experts.capacity() < c.layers * e_n {
+        if k > 16 || e_n > 512 || !self.experts.holds_all() {
             return Ok(None);
         }
         let all: Vec<usize> = (0..e_n).collect();
@@ -547,29 +547,52 @@ impl Model {
         (yb, rows, wt)
     }
 
-    /// One block on CPU-side streams `hs` (the MTP block's path).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn block_gpu(
+    /// The MTP block: `eh_proj` of `ins` (one row per token and stream), the
+    /// block, and with `rows` the draft logits of that many tokens. One
+    /// submission when the block's experts are all resident.
+    pub(super) fn mtp_gpu(
         &self,
         g: &Gpu,
-        l: usize,
-        p: &str,
-        ls: &mut LayerState,
-        hs: &mut [Vec<f32>],
-        pos: usize,
-        lin: Option<&mut LinUndo>,
-    ) -> io::Result<()> {
+        kv: &mut LayerState,
+        ins: &[Vec<f32>],
+        rows: Option<usize>,
+    ) -> io::Result<MtpOut> {
         let c = &self.cfg;
-        let h = g.upload(hs);
+        let (l, w, t) = (c.layers, c.hc * c.hidden, ins.len() / c.hc);
+        let p = format!("blk.{l}");
+        let pos = kv.attn_len(self.kvdim());
+        let x = g.upload(ins);
         let mut b = g.batch();
-        let pend = self.block_a(g, &mut b, l, p, ls, &h, hs.len(), pos, lin.is_some(), None);
-        timed("gpu before router", || b.sync());
-        self.block_b(g, &mut b, l, p, pend, ls, &h, lin)?;
-        timed("gpu after router", || b.run());
-        for (dst, src) in hs.iter_mut().zip(h.f32s().chunks(c.hc * c.hidden)) {
-            dst.copy_from_slice(src);
+        let name = format!("{p}.nextn.eh_proj.weight");
+        let h = self.gmm(g, &mut b, &name, &x, ins.len());
+        b.barrier();
+        let mut pend = self.block_a(g, &mut b, l, &p, kv, &h, t, pos, false, None);
+        let resident = self
+            .block_b_resident(g, &mut b, l, &p, &pend, &h, None)?
+            .is_some();
+        let mut keys = None;
+        if resident {
+            keys = pend.index_keys.take();
+            b.keep(Box::new(pend));
+        } else {
+            b.sync();
+            self.block_b(g, &mut b, l, &p, pend, kv, &h, None)?;
         }
-        Ok(())
+        let y = rows.map(|rows| {
+            let names = ["norm", "down", "up"].map(|n| format!("{p}.nextn.hc_head_{n}.weight"));
+            let names = [&*names[0], &*names[1], &*names[2]];
+            b.barrier();
+            self.head_record(g, &mut b, names, &h, t, rows)
+        });
+        timed("mtp", || b.run());
+        if let Some(ik) = keys {
+            self.record_keys(l, &ik, t, pos, kv);
+        }
+        let rows_of = |x: &Buf, n: usize| -> Vec<Vec<f32>> {
+            x.f32s()[..t * n].chunks(n).map(<[f32]>::to_vec).collect()
+        };
+        let logits = y.map(|(y, n)| rows_of(&y, n));
+        Ok((rows_of(&h, w), logits))
     }
 
     /// `layers` on the GPU: the streams stay in GPU memory, and each layer
@@ -703,16 +726,13 @@ impl Model {
         for (l, ik) in late_keys {
             self.record_keys(l, &ik, t, pos, &mut st.layers[l]);
         }
-        if let Some(u) = undo.as_deref_mut() {
+        if let Some(u) = undo {
             for (l, ch) in late {
-                self.lin_undo(u.lin[l].insert(Default::default()), ch, t);
+                u.lin[l] = Some((Saved::Gpu(ch.0), Saved::Gpu(ch.1)));
             }
         }
         let hs: Vec<Vec<f32>> = h.f32s()[..t * w].chunks(w).map(<[f32]>::to_vec).collect();
         st.pos += t;
-        if self.mtp {
-            self.mtp_catch_up(st, &hs, tokens, undo)?;
-        }
         Ok(hs)
     }
 
@@ -815,7 +835,7 @@ impl Model {
             self.record_keys(l, ik, t, pend.pos, ls);
         }
         if let (Some(u), Some(ch)) = (lin, pend.conv_hist.take()) {
-            self.lin_undo(u, ch, t);
+            *u = (Saved::Gpu(ch.0), Saved::Gpu(ch.1));
         }
         self.shared_swiglu(b, &pend);
         b.barrier();
@@ -894,17 +914,6 @@ impl Model {
             let p = format!("blk.{l}");
             self.index_tokens(&p, ratio, ik, None, t, pos, idx_raw, idx_blocks);
         }
-    }
-
-    /// Fill `u` from a DeltaNet layer's conv history, once the GPU has run.
-    fn lin_undo(&self, u: &mut LinUndo, (ch, hist): (Buf, Store), t: usize) {
-        let c = &self.cfg;
-        let rows = (c.conv_k - 1) * (2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv);
-        u.0 = ch.f32s()[..t * rows]
-            .chunks(rows)
-            .map(<[f32]>::to_vec)
-            .collect();
-        u.1 = hist;
     }
 
     /// Add a block's output to the streams `h` (see `Inject`) and return the
@@ -1092,15 +1101,39 @@ impl Model {
     }
 
     /// Logits for each of `hs` through the head named by `names` (norm, down, up).
-    pub(super) fn head_gpu(&self, g: &Gpu, names: [&str; 3], hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    pub(super) fn head_gpu(
+        &self,
+        g: &Gpu,
+        names: [&str; 3],
+        hs: &[Vec<f32>],
+        rows: usize,
+    ) -> Vec<Vec<f32>> {
         let t = hs.len();
         let h = g.upload(hs);
         let mut b = g.batch();
-        let (x, _, _) = self.hyper_named(g, &mut b, names, &h, t, None);
-        let y = self.gmm(g, &mut b, "output.weight", &x, t);
+        let (y, n) = self.head_record(g, &mut b, names, &h, t, rows);
         b.run();
-        let n = y.f32s().len() / t;
         y.f32s()[..t * n].chunks(n).map(<[f32]>::to_vec).collect()
+    }
+
+    /// Record `head_gpu`'s products on the streams `h`. Returns the logits and
+    /// their row length.
+    fn head_record(
+        &self,
+        g: &Gpu,
+        b: &mut Batch,
+        names: [&str; 3],
+        h: &Buf,
+        t: usize,
+        rows: usize,
+    ) -> (Buf, usize) {
+        let (x, _, _) = self.hyper_named(g, b, names, h, t, None);
+        // A prefix of the rows reads the same wrap of the whole matrix.
+        let (m, w) = self.gm(g, "output.weight");
+        let m = m.head_rows(rows);
+        let y = g.buf(t * m.rows * 4);
+        b.matmul(&m, &w, x.at(0), None, t, y.at(0));
+        (y, m.rows)
     }
 
     /// The hyper-connection mix with tensors `names` (norm, down, up).
@@ -1144,7 +1177,7 @@ impl Model {
             let (m, wd) = self.gm(g, names[1]);
             let dns = m.rows;
             let dn = g.buf(t * dns * 4);
-            if t <= 8 {
+            if t < 8 {
                 // The gate input `silu(dn / hc)` comes out of the product itself.
                 let epi = Epilogue {
                     silu: Some((win.at(0), lr, 1.0 / hc as f32)),
@@ -1154,7 +1187,7 @@ impl Model {
             } else {
                 b.matmul(&m, &wd, normed.at(0), None, t, dn.at(0));
             }
-            (dn, dns, t <= 8)
+            (dn, dns, t < 8)
         } else {
             (
                 self.gmm(g, b, names[1], &normed, t),
@@ -1210,7 +1243,7 @@ impl Model {
         conv: &mut Store,
         ssm: &mut Store,
         undo: bool,
-    ) -> (Buf, Buf, Store) {
+    ) -> (Buf, Buf, Buf) {
         let c = &self.cfg;
         let (nk, nv, dk, dv, k) = (c.lin_nk, c.lin_nv, c.lin_dk, c.lin_dv, c.conv_k);
         assert!([32, 64, 128, 256].contains(&dk) && k <= 9 && dv.is_multiple_of(DN_R));
@@ -1256,7 +1289,8 @@ impl Model {
         );
         b.barrier();
         let keep = if undo { t - 1 } else { 0 };
-        let mut hist = Store::zeros(nv * (keep * dv * dk).max(1));
+        // Not zeroed: `dn_rec` writes all `keep` states, and `rewind` reads no more.
+        let hist = g.buf_dirty(nv * keep * dv * dk * 4);
         let o = g.buf(t * nv * dv * 4);
         // A kernel per dk / 32 (1, 2, 4, 8) keeps each lane's columns in registers.
         let rec =
@@ -1270,7 +1304,7 @@ impl Model {
                 o.at(0).into(),
                 self.gv(g, &format!("{p}.ssm_a")).at(0).into(),
                 self.gv(g, &format!("{p}.ssm_dt.bias")).at(0).into(),
-                hist.gpu(g).at(0).into(),
+                hist.at(0).into(),
                 nk.into(),
                 nv.into(),
                 dk.into(),
@@ -1531,6 +1565,54 @@ impl Model {
                 0,
                 (false, true),
                 scale,
+            );
+            b.barrier();
+            return self.gmm(g, b, &format!("{p}.attn_output.weight"), &out, t);
+        }
+        if t < 8 && nh == 8 * nkv && [64, 128, 256].contains(&hd) {
+            // Chunks of the keys, for enough threadgroups to fill the GPU.
+            let chunks = (pos + t).div_ceil(64).min(16);
+            let name = match hd {
+                64 => "attn_few_64",
+                128 => "attn_few_128",
+                _ => "attn_few_256",
+            };
+            let part = g.buf_dirty(t * nh * chunks * hd * 4);
+            let ml = g.buf_dirty(t * nh * chunks * 8);
+            b.call(
+                name,
+                &[
+                    q.at(0).into(),
+                    kw.at(0).into(),
+                    vw.at(0).into(),
+                    part.at(0).into(),
+                    ml.at(0).into(),
+                    sb.at(0).into(),
+                    ob.at(0).into(),
+                    nh.into(),
+                    nkv.into(),
+                    scale.into(),
+                    pos.into(),
+                    (sel.is_some() as u32).into(),
+                    chunks.into(),
+                ],
+                [nkv, t, chunks],
+                hd / 2,
+            );
+            b.barrier();
+            b.call(
+                "attn_join",
+                &[
+                    part.at(0).into(),
+                    ml.at(0).into(),
+                    qg.at(0).into(),
+                    out.at(0).into(),
+                    hd.into(),
+                    nh.into(),
+                    chunks.into(),
+                ],
+                [nh, t, 1],
+                hd,
             );
             b.barrier();
             return self.gmm(g, b, &format!("{p}.attn_output.weight"), &out, t);

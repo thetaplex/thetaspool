@@ -6,6 +6,11 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Metal: with `--mtp`, Qwen4 replies are 1.7 to 1.9 times faster than in 0.1.4 on an M3 Pro, and 2 to 22% faster without MTP ([measurements](docs/reference/benchmarks/2026-12-24-metal-m3-pro.md)). The MTP block now runs on the GPU in one submission, drafting stops when a draft is unlikely to be accepted, and long contexts share attention work between tokens.
+- The expert cache counts its budget in bytes, not in experts, so the larger MTP experts no longer take it over the budget.
+
 ## [0.1.4] - 2026-12-22
 
 ### Changed

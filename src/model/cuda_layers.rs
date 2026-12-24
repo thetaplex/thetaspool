@@ -320,9 +320,6 @@ impl Model {
         let flat = timed("gpu to end", || g.read(h.ptr(), t * w));
         let hs: Vec<Vec<f32>> = flat.chunks(w).map(<[f32]>::to_vec).collect();
         st.pos += t;
-        if self.mtp {
-            self.mtp_catch_up(st, &hs, tokens, None)?;
-        }
         Ok(Some(hs))
     }
 
@@ -333,6 +330,7 @@ impl Model {
         g: &Cuda,
         names: [&str; 3],
         hs: &[Vec<f32>],
+        rows: usize,
     ) -> Option<Vec<Vec<f32>>> {
         let t = hs.len();
         if t == 0 {
@@ -350,7 +348,13 @@ impl Model {
         }
         let h = g.upload_rows(hs);
         let (x, _, _) = self.hyper_cuda_dev(g, names, &h, t, None);
-        let (y, n) = self.cuda_mm(g, "output.weight", &x, t);
+        // A prefix of the rows reads the same VRAM copy of the whole matrix.
+        let m = self.m("output.weight");
+        let w = g.weight(&m)?;
+        let m = m.head_rows(rows);
+        let n = m.rows;
+        let y = g.buf(t * n * 4);
+        g.mm(&m, w, x.ptr(), None, t, y.ptr(), None);
         let flat = g.read(y.ptr(), t * n);
         Some(flat.chunks(n).map(<[f32]>::to_vec).collect())
     }

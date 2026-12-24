@@ -113,6 +113,11 @@ fn rand(n: u64, scale: f32, seed: &mut u64) -> Vec<f32> {
 }
 
 fn build_model(dir: &Path, split: bool) -> PathBuf {
+    build(dir, split, false).0
+}
+
+/// The model, and with `mtp` its MTP block in a second file (as published).
+fn build(dir: &Path, split: bool, mtp: bool) -> (PathBuf, Option<PathBuf>) {
     let mut seed = 0x9E37_79B9_7F4A_7C15;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let mat = |t: &mut Vec<_>, name: String, cols: u64, rows: u64, seed: &mut u64| {
@@ -162,7 +167,7 @@ fn build_model(dir: &Path, split: bool) -> PathBuf {
         vec![D / 4, ple_rows],
         rand(D / 4 * ple_rows, 1.0, &mut seed),
     ));
-    for l in 0..LAYERS {
+    for l in 0..LAYERS + mtp as u64 {
         let p = format!("blk.{l}");
         for m in ["attn", "ffn"] {
             t.push((format!("{p}.hc_{m}_norm.weight"), vec![hcd], ones(hcd)));
@@ -185,7 +190,7 @@ fn build_model(dir: &Path, split: bool) -> PathBuf {
                 &mut seed,
             );
         }
-        if l == 3 {
+        if l >= 3 {
             mat(
                 &mut t,
                 format!("{p}.attn_q.weight"),
@@ -367,8 +372,56 @@ fn build_model(dir: &Path, split: bool) -> PathBuf {
     } else {
         "tiny.gguf"
     });
-    write_gguf(&path, &meta, &t);
-    path
+    if !mtp {
+        write_gguf(&path, &meta, &t);
+        return (path, None);
+    }
+    let own = format!("blk.{LAYERS}.");
+    let (mut head, main): (Vec<_>, Vec<_>) = t.into_iter().partition(|x| x.0.starts_with(&own));
+    let p = format!("{own}nextn");
+    head.push((format!("{p}.hnorm.weight"), vec![hcd], ones(hcd)));
+    head.push((format!("{p}.enorm.weight"), vec![D], ones(D)));
+    mat(
+        &mut head,
+        format!("{p}.eh_proj.weight"),
+        2 * D,
+        D,
+        &mut seed,
+    );
+    // Large, so the MTP head is sure enough of its tokens for `draft` to keep them.
+    head.push((
+        format!("{p}.hc_head_norm.weight"),
+        vec![hcd],
+        vec![100.0; hcd as usize],
+    ));
+    mat(
+        &mut head,
+        format!("{p}.hc_head_down.weight"),
+        hcd,
+        LOWRANK,
+        &mut seed,
+    );
+    mat(
+        &mut head,
+        format!("{p}.hc_head_up.weight"),
+        LOWRANK,
+        hcd,
+        &mut seed,
+    );
+    write_gguf(&path, &meta, &main);
+    let side = dir.join("tiny-mtp.gguf");
+    write_gguf(
+        &side,
+        &[
+            ("general.architecture", Meta::Str("qwen4exp")),
+            (
+                "qwen4exp.attention.compress_ratios",
+                Meta::ArrU32(vec![0, 0, 0, 4, 4]),
+            ),
+        ],
+        &head,
+    );
+    (path, Some(side))
 }
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -492,36 +545,92 @@ fn large_batch_matches_512_chunks() {
 #[test]
 fn verify_keeps_only_accepted_drafts() {
     let dir = tmpdir("verify");
-    let path = build_model(&dir, false);
-    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
-    model.force_cpu();
+    let (path, mtp) = build(&dir, false, true);
+    let open = |budget| Model::open(&path, mtp.as_deref(), budget, 2).unwrap();
+    // With a cache of 1 expert, the GPU routes the MTP block on the CPU.
+    let (gpu, small) = (open(1 << 30), open(1));
+    let mut cpu = open(1 << 30);
+    cpu.force_cpu();
     let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
-    let want = run(&model, &tokens);
     let wrong = |t: u32| (t + 1) % VOCAB as u32;
-    // (drafts after tokens[9], how many the "trunk" agrees with)
-    for (drafts, ok) in [
-        (vec![tokens[10], tokens[11], wrong(tokens[12])], 2),
-        (vec![wrong(tokens[10])], 0),
-        (vec![tokens[10], tokens[11], tokens[12]], 3),
-    ] {
-        let mut st = model.new_state();
-        model.forward_batch(&mut st, &tokens[..9], None).unwrap();
-        let mut seen = vec![];
-        let mut pick = |lg: &[f32]| {
-            seen.push(lg.to_vec());
-            tokens[10 + seen.len() - 1]
+    for model in [&cpu, &gpu, &small] {
+        // Exact on the CPU; on the GPU a batch sums in another order.
+        let exact = model.backend() == "cpu";
+        let same = |x: &[f32], y: &[f32]| {
+            if exact {
+                assert_eq!(x, y);
+            }
+            for (x, y) in x.iter().zip(y) {
+                assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
+            }
         };
-        let got = model
-            .verify(&mut st, tokens[9], &drafts, &mut pick, &|_| false)
-            .unwrap();
-        assert_eq!(got, tokens[10..11 + ok]);
-        assert_eq!(seen, want[9..10 + ok]);
-        // The state holds exactly the kept tokens: decoding continues as if sequential.
-        assert_eq!(st.pos, 10 + ok);
-        assert_eq!(
-            model.forward(&mut st, tokens[10 + ok], None).unwrap(),
-            want[10 + ok]
-        );
+        let want = run(model, &tokens);
+        // The drafts that would follow each possible next token: what the MTP
+        // cache and its pending output say.
+        let probe = |st: &thetaspool::model::State| -> Vec<Vec<u32>> {
+            (0..VOCAB as u32)
+                .map(|t| model.draft(&mut st.clone(), t, 3).unwrap())
+                .collect()
+        };
+        // The same, after `n` tokens, from a state that never drafted.
+        let fresh = |n: usize| {
+            let mut st = model.new_state();
+            model.forward_batch(&mut st, &tokens[..n], None).unwrap();
+            (probe(&st), st.bytes())
+        };
+        let mut drafted = 0;
+        // (drafts after tokens[9], how many the "trunk" agrees with)
+        for (drafts, ok) in [
+            (vec![], 0),
+            (vec![tokens[10], tokens[11], wrong(tokens[12])], 2),
+            (vec![wrong(tokens[10])], 0),
+            (vec![tokens[10], tokens[11], tokens[12]], 3),
+        ] {
+            // With and without a `draft` first, whose first step `verify` reuses.
+            for draft_first in [false, true] {
+                let mut st = model.new_state();
+                model.forward_batch(&mut st, &tokens[..9], None).unwrap();
+                if draft_first {
+                    model.draft(&mut st, tokens[9], 3).unwrap();
+                }
+                let mut seen = vec![];
+                let mut pick = |lg: &[f32]| {
+                    seen.push(lg.to_vec());
+                    tokens[10 + seen.len() - 1]
+                };
+                let got = model
+                    .verify(&mut st, tokens[9], &drafts, &mut pick, &|_| false)
+                    .unwrap();
+                assert_eq!(got, tokens[10..11 + ok]);
+                seen.iter()
+                    .zip(&want[9..10 + ok])
+                    .for_each(|(x, y)| same(x, y));
+                // The state holds exactly the kept tokens: decoding continues as if
+                // sequential, in the trunk and in the MTP block.
+                let n = 10 + ok;
+                assert_eq!(st.pos, n);
+                let (next, bytes) = fresh(n);
+                assert_eq!(st.bytes(), bytes);
+                drafted += next.iter().map(Vec::len).sum::<usize>();
+                assert_eq!(probe(&st), next);
+                // Twice: the second draft replaces the first one's entry.
+                for _ in 0..2 {
+                    let d = model.draft(&mut st, tokens[n], 3).unwrap();
+                    assert_eq!(d, next[tokens[n] as usize]);
+                }
+                same(&model.forward(&mut st, tokens[n], None).unwrap(), &want[n]);
+                // A token other than the drafted one follows: the entry goes.
+                model.draft(&mut st, wrong(tokens[n + 1]), 3).unwrap();
+                same(
+                    &model.forward(&mut st, tokens[n + 1], None).unwrap(),
+                    &want[n + 1],
+                );
+                let (next, bytes) = fresh(n + 2);
+                assert_eq!(st.bytes(), bytes);
+                assert_eq!(probe(&st), next);
+            }
+        }
+        assert!(drafted > 0, "no drafts: the MTP state was not compared");
     }
     std::fs::remove_dir_all(dir).ok();
 }

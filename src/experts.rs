@@ -206,6 +206,8 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     map: HashMap<Key, Entry>,
+    /// Bytes of the experts in `map`: experts of different layers differ in size.
+    bytes: u64,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -234,7 +236,7 @@ impl Drop for Sweep<'_> {
 /// `prefetch` overlaps disk reads with compute.
 pub struct ExpertCache {
     store: Arc<ExpertStore>,
-    capacity: usize,
+    budget: u64,
     inner: Mutex<Inner>,
     pool: rayon::ThreadPool,
 }
@@ -249,7 +251,6 @@ pub struct Stats {
 
 impl ExpertCache {
     pub fn new(store: Arc<ExpertStore>, budget_bytes: usize, io_threads: usize) -> Self {
-        let capacity = (budget_bytes / store.expert_bytes.max(1)).max(1);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(io_threads)
             .thread_name(|i| format!("ts-io-{i}"))
@@ -257,7 +258,7 @@ impl ExpertCache {
             .unwrap();
         Self {
             store,
-            capacity,
+            budget: budget_bytes as u64,
             inner: Mutex::default(),
             pool,
         }
@@ -265,7 +266,7 @@ impl ExpertCache {
 
     /// Resize the cache to `budget_bytes`, before any expert is loaded.
     pub fn set_budget(&mut self, budget_bytes: usize) {
-        self.capacity = (budget_bytes / self.store.expert_bytes.max(1)).max(1);
+        self.budget = budget_bytes as u64;
     }
 
     /// Switch expert loads from file-backed mappings to uncached I/O, before
@@ -276,8 +277,13 @@ impl ExpertCache {
             .direct = true;
     }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity
+    pub fn budget(&self) -> usize {
+        self.budget as usize
+    }
+
+    /// Whether every expert of the model fits in the budget at once.
+    pub fn holds_all(&self) -> bool {
+        self.budget >= self.store.total_bytes() as u64
     }
 
     /// Bytes of all experts of the model.
@@ -292,7 +298,7 @@ impl ExpertCache {
         let layers: Vec<usize> = (0..self.store.layers.len())
             .filter(|&l| self.store.has_experts(l))
             .collect();
-        self.capacity = layers.len() * self.store.num_experts;
+        self.budget = self.store.total_bytes() as u64;
         let all: Vec<usize> = (0..self.store.num_experts).collect();
         let cells: Vec<Cell> = layers
             .iter()
@@ -315,7 +321,7 @@ impl ExpertCache {
         let layers: Vec<usize> = (0..self.store.layers.len())
             .filter(|&l| self.store.has_experts(l))
             .collect();
-        self.capacity = layers.len() * self.store.num_experts;
+        self.budget = self.store.total_bytes() as u64;
         let all: Vec<usize> = (0..self.store.num_experts).collect();
         let cells: Vec<Cell> = layers
             .iter()
@@ -381,7 +387,8 @@ impl ExpertCache {
                 }
                 inner.loaded_bytes += self.store.layer_expert_bytes(layer);
                 let cell: Cell = Arc::default();
-                inner.map.insert(
+                self.insert(
+                    &mut inner,
                     key,
                     Entry {
                         cell: cell.clone(),
@@ -405,13 +412,26 @@ impl ExpertCache {
         cells
     }
 
+    /// Add or replace the entry of `key`.
+    fn insert(&self, inner: &mut Inner, key: Key, entry: Entry) {
+        if inner.map.insert(key, entry).is_none() {
+            inner.bytes += self.store.layer_expert_bytes(key.0 as usize);
+        }
+    }
+
+    fn remove(&self, inner: &mut Inner, key: Key) {
+        if inner.map.remove(&key).is_some() {
+            inner.bytes -= self.store.layer_expert_bytes(key.0 as usize);
+        }
+    }
+
     /// Evict finished entries not used at `tick`. During a sweep, its own loads
     /// go first, newest first, so the older working set survives; entries
     /// prefetched but not yet used are kept so a prefetched layer is not evicted
     /// before use. With no sweep this is plain LRU.
     // ponytail: O(n) scan per eviction over ~2k entries; a linked LRU if profiles show it.
     fn evict(&self, inner: &mut Inner, tick: u64) {
-        while inner.map.len() > self.capacity {
+        while inner.bytes > self.budget {
             let ok = |e: &Entry| e.last_used < tick && e.cell.get().is_some() && !e.waiting;
             let victim = inner
                 .map
@@ -427,9 +447,7 @@ impl ExpertCache {
                 })
                 .map(|(k, _)| *k);
             match victim {
-                Some(k) => {
-                    inner.map.remove(&k);
-                }
+                Some(k) => self.remove(inner, k),
                 None => break, // everything is in flight or in use: overshoot briefly
             }
         }
@@ -443,7 +461,7 @@ impl ExpertCache {
         }
         let mut inner = self.inner.lock().unwrap();
         if inner.map.get(&key).is_some_and(|e| e.cell.get().is_some()) {
-            inner.map.remove(&key);
+            self.remove(&mut inner, key);
         }
     }
 
@@ -472,7 +490,8 @@ impl ExpertCache {
         let mut inner = self.inner.lock().unwrap();
         inner.tick += 1;
         let tick = inner.tick;
-        inner.map.insert(
+        self.insert(
+            &mut inner,
             key,
             Entry {
                 cell,
@@ -524,5 +543,69 @@ impl ExpertCache {
             .into_iter()
             .map(|p| p.wait())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_is_in_bytes() {
+        let path = std::env::temp_dir().join(format!("thetaspool-budget-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; 1024]).unwrap();
+        // Two experts a layer, of 96 bytes (layer 0) and 192 (layer 1); layer
+        // 2's lie past the end of the file, so their loads fail.
+        let layer = |base, cols: usize| {
+            Some(
+                [Slice {
+                    shard: 0,
+                    base,
+                    stride: cols as u64 * 4,
+                    ty: GgmlType::F32,
+                    rows: 1,
+                    cols,
+                }; 3],
+            )
+        };
+        let store = ExpertStore {
+            files: vec![DirectFile::open(&path).unwrap()],
+            layers: vec![layer(0, 8), layer(256, 16), layer(4096, 8)],
+            num_experts: 2,
+            expert_bytes: 192,
+            direct: true,
+        };
+        let cache = ExpertCache::new(Arc::new(store), 384, 1);
+        let held = || {
+            let i = cache.inner.lock().unwrap();
+            let sum: u64 = i
+                .map
+                .keys()
+                .map(|k| cache.store.layer_expert_bytes(k.0 as usize))
+                .sum();
+            assert_eq!(i.bytes, sum);
+            (i.map.len(), i.bytes)
+        };
+        cache.get(0, &[0, 1]).unwrap();
+        assert_eq!(held(), (2, 192));
+        cache.get(1, &[0]).unwrap();
+        assert_eq!(held(), (3, 384));
+        // A second large expert takes the room of both small ones.
+        cache.get(1, &[1]).unwrap();
+        assert_eq!(held(), (2, 384));
+        // A retried failed load replaces its entry.
+        for _ in 0..2 {
+            assert!(cache.get(2, &[0]).is_err());
+            assert_eq!(held(), (2, 288));
+        }
+        // Back from the GPU (`give`, twice: a replacement), and away again.
+        for _ in 0..2 {
+            cache.give((0, 0), |_, b| b.fill(0));
+            assert_eq!(held(), (3, 384));
+        }
+        cache.forget((0, 0));
+        assert_eq!(held(), (2, 288));
+        assert!(!cache.holds_all());
+        std::fs::remove_file(path).ok();
     }
 }

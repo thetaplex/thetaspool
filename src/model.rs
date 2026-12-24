@@ -288,18 +288,73 @@ pub struct State {
     mtp: LayerState,
     /// The last trunk output, waiting for the token after it to pair with.
     pending: Option<Vec<f32>>,
+    /// The token `draft` paired with `pending` in `mtp`, when its first step's
+    /// entry is still there for `mtp_catch_up` to reuse.
+    paired: Option<u32>,
+    /// Which of the last 32 tokens had an id past DRAFT_ROWS, one bit each.
+    high: u32,
 }
 
 /// A token's routed experts: ids, unnormalised weights, their sum.
 type Route = (Vec<usize>, Vec<f32>, f32);
 
+/// Stop drafting before a token that, with the drafts before it, the MTP head
+/// gives less than this probability (their product): a further draft costs a
+/// draft step and a verify row, and pays only if it and all before it are
+/// right.
+const DRAFT_MIN_P: f32 = 0.6;
+
+/// Drafts come from the first rows of `output.weight` alone: token ids follow BPE
+/// merge order, so common tokens are low. This only changes what is drafted,
+/// never the output: `verify` uses the whole head.
+const DRAFT_ROWS: usize = 98_304;
+
+/// With this many high ids in the last 32 tokens (Hindi, Chinese), drafts use the whole head. Chat markers alone are fewer.
+const DRAFT_HIGH: u32 = 6;
+
+/// Fold `tokens` into `high`: one bit per token, set when its id is past DRAFT_ROWS.
+fn note_high(high: u32, tokens: &[u32]) -> u32 {
+    tokens
+        .iter()
+        .fold(high, |h, &t| (h << 1) | (t as usize >= DRAFT_ROWS) as u32)
+}
+
+/// Values `rewind` may read back: on the CPU, or in the Metal buffer the GPU
+/// filled (kept whole, so only the slice a rewind needs is read).
+#[derive(Clone)]
+enum Saved {
+    Cpu(Vec<f32>),
+    #[cfg(target_os = "macos")]
+    Gpu(crate::metal::Buf),
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self::Cpu(vec![])
+    }
+}
+
+impl std::ops::Deref for Saved {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Cpu(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Gpu(b) => b.f32s(),
+        }
+    }
+}
+
 /// DeltaNet conv rows after each token; SSM state after each token but the last.
-type LinUndo = (Vec<Vec<f32>>, Store);
+type LinUndo = (Saved, Saved);
 /// PLE (history, conv rows) after a token.
 type PleUndo = (Vec<u32>, Vec<Vec<f32>>);
 /// Histories after each token, and n-gram keys and values (or embeddings).
 type PleKv = (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<Vec<f32>>);
 type PleEmbs = (Vec<Vec<u32>>, Vec<Vec<f32>>);
+
+/// The MTP block's output streams and, when asked, their draft logits.
+type MtpOut = (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>);
 
 /// What `layers` needs to take back all but the first `keep` tokens of a batch.
 #[derive(Default)]
@@ -311,9 +366,6 @@ struct Undo {
     lin: Vec<Option<LinUndo>>,
     /// Per PLE layer: (history, conv rows) after each token.
     ple: Vec<Option<Vec<PleUndo>>>,
-    mtp_len: usize,
-    paired: bool,
-    hs: Vec<Vec<f32>>,
 }
 
 impl LayerState {
@@ -541,17 +593,20 @@ impl Model {
             }
             return ya;
         }
-        let m = self.m(name);
+        self.mm_q(&self.m(name), xs)
+    }
+
+    fn mm_q(&self, m: &QMatrix, xs: &[impl AsRef<[f32]> + Sync]) -> Vec<Vec<f32>> {
         #[cfg(target_os = "macos")]
-        if let Some(g) = self.gpu.as_ref().filter(|g| g.supports(&m)) {
-            return g.matmul(&m, xs);
+        if let Some(g) = self.gpu.as_ref().filter(|g| g.supports(m)) {
+            return g.matmul(m, xs);
         }
         #[cfg(feature = "cuda")]
-        if let Some(y) = self.cuda.as_ref().and_then(|c| c.matmul(&m, xs)) {
+        if let Some(y) = self.cuda.as_ref().and_then(|c| c.matmul(m, xs)) {
             return y;
         }
         #[cfg(feature = "vulkan")]
-        if let Some(y) = self.vulkan.as_ref().and_then(|v| v.matmul(&m, xs)) {
+        if let Some(y) = self.vulkan.as_ref().and_then(|v| v.matmul(m, xs)) {
             return y;
         }
         m.matmul(xs)
@@ -645,6 +700,8 @@ impl Model {
             ple,
             mtp: LayerState::empty_attn(),
             pending: None,
+            paired: None,
+            high: 0,
         }
     }
 
@@ -741,9 +798,6 @@ impl Model {
             }
         }
         st.pos += tokens.len();
-        if self.mtp {
-            self.mtp_catch_up(st, &hs, tokens, undo)?;
-        }
         Ok(hs)
     }
 
@@ -762,10 +816,6 @@ impl Model {
                 inject_streams(h, y, w);
             }
         };
-        #[cfg(target_os = "macos")]
-        if let Some(g) = &self.gpu {
-            return self.block_gpu(g, l, p, ls, hs, pos, lin);
-        }
         let (xs, inj) = timed("hyper", || {
             self.hyper(
                 &format!("{p}.hc_attn_norm.weight"),
@@ -811,13 +861,15 @@ impl Model {
     }
 
     /// The MTP block on (trunk or MTP output, next token) pairs. Returns its
-    /// output streams, which the next draft step reads as its input.
+    /// output streams, which the next draft step reads as its input, and with
+    /// `rows` (see `mtp_rows`) their draft logits.
     fn mtp_block(
         &self,
         kv: &mut LayerState,
         hs: &[Vec<f32>],
         tokens: &[u32],
-    ) -> io::Result<Vec<Vec<f32>>> {
+        rows: Option<usize>,
+    ) -> io::Result<MtpOut> {
         let c = &self.cfg;
         let (d, hc, l) = (c.hidden, c.hc, c.layers);
         let p = format!("blk.{l}");
@@ -836,83 +888,131 @@ impl Model {
                     .collect::<Vec<_>>()
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return self.mtp_gpu(g, kv, &ins, rows);
+        }
         let proj = self.mm(&format!("{p}.nextn.eh_proj.weight"), &ins);
         let mut res: Vec<Vec<f32>> = proj.chunks(hc).map(|s| s.concat()).collect();
         let pos = kv.attn_len(self.kvdim());
         self.block(l, &p, kv, &mut res, pos, None)?;
-        Ok(res)
+        let logits = rows.map(|rows| self.mtp_head(&res, rows));
+        Ok((res, logits))
     }
 
-    fn mtp_head(&self, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    /// How many rows of `output.weight` the MTP head multiplies, given `State::high`.
+    fn mtp_rows(&self, high: u32) -> usize {
+        // Vulkan keys its weight copies by length: a prefix would be a second copy.
+        if self.backend() == "vulkan" || high.count_ones() >= DRAFT_HIGH {
+            usize::MAX
+        } else {
+            DRAFT_ROWS
+        }
+    }
+
+    fn mtp_head(&self, hs: &[Vec<f32>], rows: usize) -> Vec<Vec<f32>> {
         let p = format!("blk.{}.nextn", self.cfg.layers);
         self.head_with(
             &format!("{p}.hc_head_norm.weight"),
             &format!("{p}.hc_head_down.weight"),
             &format!("{p}.hc_head_up.weight"),
             hs,
+            rows,
         )
     }
 
     /// Logits through the hyper-connection head named by `norm`, `down`, `up`.
-    fn head_with(&self, norm: &str, down: &str, up: &str, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    /// The logits of the first `rows` tokens (all, in a smaller vocabulary).
+    fn head_with(
+        &self,
+        norm: &str,
+        down: &str,
+        up: &str,
+        hs: &[Vec<f32>],
+        rows: usize,
+    ) -> Vec<Vec<f32>> {
         #[cfg(target_os = "macos")]
         if let Some(g) = &self.gpu {
-            return self.head_gpu(g, [norm, down, up], hs);
+            return self.head_gpu(g, [norm, down, up], hs, rows);
         }
         #[cfg(feature = "cuda")]
         if let Some(g) = &self.cuda
-            && let Some(y) = self.head_cuda(g, [norm, down, up], hs)
+            && let Some(y) = self.head_cuda(g, [norm, down, up], hs, rows)
         {
             return y;
         }
         let (x, _) = self.hyper(norm, down, up, hs, false);
-        self.mm("output.weight", &x)
+        self.mm_q(&self.m("output.weight").head_rows(rows), &x)
     }
 
-    /// Feed the MTP cache the pairs this batch completes: (previous output, token).
-    fn mtp_catch_up(
-        &self,
-        st: &mut State,
-        hs: &[Vec<f32>],
-        tokens: &[u32],
-        undo: Option<&mut Undo>,
-    ) -> io::Result<()> {
+    /// Keep the first `n` entries of the MTP cache.
+    fn mtp_truncate(&self, st: &mut State, n: usize) {
+        let l = self.cfg.layers;
+        let ratio = self.cfg.idx_ratio.get(l).copied().unwrap_or(0);
+        st.mtp.truncate(n, self.kvdim(), ratio);
+    }
+
+    /// Feed the MTP cache the pairs these tokens and their trunk outputs `hs`
+    /// complete: (previous output, token). Every run of `layers` that keeps its
+    /// tokens calls this.
+    fn mtp_catch_up(&self, st: &mut State, hs: &[Vec<f32>], tokens: &[u32]) -> io::Result<()> {
+        if !self.mtp {
+            return Ok(());
+        }
+        st.high = note_high(st.high, tokens);
         let mut prev: Vec<Vec<f32>> = st.pending.take().into_iter().collect();
-        let paired = !prev.is_empty();
+        let mut first = prev.is_empty() as usize;
         prev.extend(hs[..hs.len() - 1].iter().cloned());
-        if let Some(u) = undo {
-            u.paired = paired;
-            u.mtp_len = st.mtp.attn_len(self.kvdim());
-            u.hs = hs.to_vec();
+        if let Some(t) = st.paired.take() {
+            if t == tokens[0] {
+                prev.remove(0);
+                first = 1;
+            } else {
+                // Another token followed: `draft`'s entry is wrong.
+                self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
+            }
         }
         if !prev.is_empty() {
-            self.mtp_block(&mut st.mtp, &prev, &tokens[!paired as usize..])?;
+            self.mtp_block(&mut st.mtp, &prev, &tokens[first..], None)?;
         }
         st.pending = hs.last().cloned();
         Ok(())
     }
 
-    /// Up to `n` greedy draft tokens to follow `last` (not yet run), from the MTP block.
+    /// Up to `n` greedy draft tokens to follow `last` (not yet run), from the MTP
+    /// block; none when it is unsure of the first.
     pub fn draft(&self, st: &mut State, last: u32, n: usize) -> io::Result<Vec<u32>> {
         let Some(mut h) = st.pending.clone().filter(|_| self.mtp) else {
             return Ok(vec![]);
         };
+        // Step 0 of this draft replaces one left by an earlier draft.
+        if st.paired.take().is_some() {
+            self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
+        }
         let len = st.mtp.attn_len(self.kvdim());
         let mut tok = last;
         let mut out = Vec::with_capacity(n);
+        // Product of the drafts' probabilities.
+        let mut all = 1.0f32;
         for _ in 0..n {
-            let r = self.mtp_block(&mut st.mtp, &[h], &[tok])?;
-            tok = argmax(&self.mtp_head(&r)[0]);
+            let rows = Some(self.mtp_rows(st.high));
+            let (r, lg) = self.mtp_block(&mut st.mtp, &[h], &[tok], rows)?;
+            let lg = &lg.expect("asked for the head")[0];
+            tok = argmax(lg);
+            let top = lg[tok as usize];
+            // Softmax probability of `tok`.
+            all /= lg.iter().map(|x| (x - top).exp()).sum::<f32>();
+            if all < DRAFT_MIN_P {
+                break;
+            }
             out.push(tok);
             h = r.into_iter().next().unwrap();
         }
-        let ratio = self
-            .cfg
-            .idx_ratio
-            .get(self.cfg.layers)
-            .copied()
-            .unwrap_or(0);
-        st.mtp.truncate(len, self.kvdim(), ratio);
+        // Keep step 0's entry, (`pending`, `last`): it is the real pair.
+        if n > 0 {
+            self.mtp_truncate(st, len + 1);
+            st.paired = Some(last);
+        }
         Ok(out)
     }
 
@@ -930,8 +1030,9 @@ impl Model {
     ) -> io::Result<Vec<u32>> {
         let mut batch = vec![last];
         batch.extend(drafts);
-        let mut undo = Undo::default();
-        let hs = self.layers(st, &batch, None, Some(&mut undo))?;
+        // Without drafts there is nothing to take back.
+        let mut undo = (!drafts.is_empty()).then(Undo::default);
+        let hs = self.layers(st, &batch, None, undo.as_mut())?;
         let mut out = Vec::with_capacity(batch.len());
         for (i, lg) in self.head(&hs).iter().enumerate() {
             let y = pick(lg);
@@ -940,7 +1041,11 @@ impl Model {
                 break;
             }
         }
-        self.rewind(st, undo, out.len());
+        if let Some(u) = undo {
+            self.rewind(st, u, out.len());
+        }
+        // Only now: the MTP cache takes the accepted tokens alone.
+        self.mtp_catch_up(st, &hs[..out.len()], &batch[..out.len()])?;
         Ok(out)
     }
 
@@ -950,31 +1055,32 @@ impl Model {
         let kvdim = self.kvdim();
         if keep < u.t {
             let ratio = |l: usize| c.idx_ratio.get(l).copied().unwrap_or(0);
+            // The DeltaNet states are tens of MB: copy them on all cores.
+            let mut copies: Vec<(&mut [f32], &[f32])> = vec![];
             for (l, ls) in st.layers.iter_mut().enumerate() {
                 match ls {
                     LayerState::Linear { conv, ssm } => {
                         let (convs, hist) = u.lin[l].as_ref().unwrap();
-                        conv.copy_from_slice(&convs[keep - 1]);
+                        let n = conv.len();
+                        copies.push((conv, &convs[(keep - 1) * n..keep * n]));
                         let s = ssm.len() / c.lin_nv;
                         for (hv, dst) in ssm.chunks_mut(s).enumerate() {
                             let i = (hv * (u.t - 1) + keep - 1) * s;
-                            dst.copy_from_slice(&hist[i..i + s]);
+                            copies.push((dst, &hist[i..i + s]));
                         }
                     }
                     LayerState::Attn { .. } => ls.truncate(u.pos + keep, kvdim, ratio(l)),
                 }
             }
+            copies
+                .into_par_iter()
+                .for_each(|(dst, src)| dst.copy_from_slice(src));
             for (p, rec) in st.ple.iter_mut().zip(&u.ple) {
                 if let (Some(p), Some(rec)) = (p, rec) {
                     (p.history, p.conv) = rec[keep - 1].clone();
                 }
             }
             st.pos = u.pos + keep;
-            if self.mtp {
-                let n = u.mtp_len + keep - !u.paired as usize;
-                st.mtp.truncate(n, kvdim, ratio(c.layers));
-                st.pending = Some(u.hs[keep - 1].clone());
-            }
         }
     }
 
@@ -992,6 +1098,7 @@ impl Model {
             "output_hc_down.weight",
             "output_hc_up.weight",
             hs,
+            usize::MAX,
         )
     }
 
@@ -1005,12 +1112,14 @@ impl Model {
         probe: Option<Probe>,
     ) -> io::Result<Vec<f32>> {
         let hs = self.layers(st, tokens, probe, None)?;
+        self.mtp_catch_up(st, &hs, tokens)?;
         Ok(self.head(&hs[hs.len() - 1..]).remove(0))
     }
 
     /// Like `forward_batch`, returning every token's logits (for perplexity).
     pub fn forward_all(&self, st: &mut State, tokens: &[u32]) -> io::Result<Vec<Vec<f32>>> {
         let hs = self.layers(st, tokens, None, None)?;
+        self.mtp_catch_up(st, &hs, tokens)?;
         Ok(self.head(&hs))
     }
 
@@ -1086,7 +1195,7 @@ impl Model {
         xs: &[Vec<f32>],
         conv: &mut Store,
         ssm: &mut Store,
-        mut undo: Option<&mut LinUndo>,
+        undo: Option<&mut LinUndo>,
     ) -> Vec<Vec<f32>> {
         #[cfg(feature = "cuda")]
         if let Some(g) = self.cuda.as_ref().filter(|_| undo.is_none())
@@ -1105,6 +1214,7 @@ impl Model {
         let w = self.vec(&format!("{p}.ssm_conv1d.weight"));
         let k = c.conv_k;
         let inv = 1.0 / (dk as f32).sqrt();
+        let mut convs = Vec::new();
         let cos: Vec<Vec<f32>> = qkvz
             .iter()
             .map(|qkvz| {
@@ -1131,8 +1241,8 @@ impl Model {
                 conv.copy_within(qkv_len.., 0);
                 let n = conv.len();
                 conv[n - qkv_len..].copy_from_slice(qkv);
-                if let Some(u) = undo.as_deref_mut() {
-                    u.0.push(conv.to_vec());
+                if undo.is_some() {
+                    convs.extend_from_slice(conv);
                 }
                 // L2-normalise q and k; q also takes the 1/sqrt(dk) readout scale.
                 let (q, rest) = co.split_at_mut(key_dim);
@@ -1151,7 +1261,7 @@ impl Model {
         let t = xs.len();
         // SSM state after each token but the last, per head, to undo a batch.
         let keep = if undo.is_some() { t - 1 } else { 0 };
-        let mut hist = Store::zeros(nv * (keep * dv * dk).max(1));
+        let mut hist = vec![0.0f32; nv * (keep * dv * dk).max(1)];
         // Parallel over value heads, sequential over tokens: [head][token][dv].
         let mut flat = vec![0.0f32; nv * t * dv];
         flat.par_chunks_mut(t * dv)
@@ -1194,7 +1304,7 @@ impl Model {
             })
             .collect();
         if let Some(u) = undo {
-            u.1 = hist;
+            *u = (Saved::Cpu(convs), Saved::Cpu(hist));
         }
         self.mm(&format!("{p}.ssm_out.weight"), &outs)
     }
@@ -1729,6 +1839,19 @@ pub(crate) fn split_fused(name: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_high_counts_recent_high_ids() {
+        let low = 1u32;
+        let high = DRAFT_ROWS as u32;
+        assert_eq!(note_high(0, &[low; 10]), 0);
+        let mixed: Vec<u32> = (0..6).flat_map(|_| [high, low]).collect();
+        assert!(note_high(0, &mixed).count_ones() >= DRAFT_HIGH);
+        let h = note_high(note_high(0, &mixed), &[low; 32]);
+        assert_eq!(h, 0);
+        let five: Vec<u32> = (0..5).flat_map(|_| [high, low]).collect();
+        assert!(note_high(0, &five).count_ones() < DRAFT_HIGH);
+    }
 
     #[test]
     fn rope_rotates_pairs() {

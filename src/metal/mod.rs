@@ -268,7 +268,12 @@ fn piece(ty: GgmlType) -> usize {
 
 /// Rows each lane group of `mv`/`mvid` computes (`MV_R` in kernels.metal).
 fn mv_r(ty: GgmlType) -> usize {
-    if ty == GgmlType::MXFP4 { 4 } else { 2 }
+    use GgmlType::*;
+    match ty {
+        MXFP4 => 4,
+        F32 | F16 | BF16 | Q8_0 => 1,
+        _ => 2,
+    }
 }
 
 #[repr(C)]
@@ -380,7 +385,7 @@ impl Gpu {
                 types
                     .iter()
                     .flat_map(|&(t, n)| {
-                        [1, 2, 4, 8].map(|k| ((t, k), pipe(&format!("{prefix}_{n}_{k}"))))
+                        [1, 2, 3, 4, 8].map(|k| ((t, k), pipe(&format!("{prefix}_{n}_{k}"))))
                     })
                     .collect()
             };
@@ -431,8 +436,23 @@ impl Gpu {
         self.mmt.contains_key(&ty) && cols.is_multiple_of(32)
     }
 
-    /// A shared buffer of at least `bytes` bytes.
+    /// A shared buffer of at least `bytes` bytes, zeroed.
     pub fn buf(&self, bytes: usize) -> Buf {
+        let (b, fresh) = self.alloc(bytes);
+        if !fresh {
+            // Callers may rely on zeroed memory, as from a new buffer.
+            unsafe { b.ptr.write_bytes(0, b.bytes) };
+        }
+        b
+    }
+
+    /// `buf` without the zeroing: for one the GPU writes before anything reads it.
+    pub fn buf_dirty(&self, bytes: usize) -> Buf {
+        self.alloc(bytes).0
+    }
+
+    /// A buffer from the pool, or a new one (then true).
+    fn alloc(&self, bytes: usize) -> (Buf, bool) {
         let bytes = bytes.max(16);
         // ponytail: power-of-two classes waste up to half; finer classes if memory matters.
         let class = bytes.next_power_of_two().max(4096);
@@ -448,11 +468,7 @@ impl Gpu {
             msg_send![&self.device, newBufferWithLength: class, options: 0usize]
         });
         let ptr: *mut u8 = unsafe { msg_send![&id, contents] };
-        if !fresh {
-            // Callers may rely on zeroed memory, as from a new buffer.
-            unsafe { ptr.write_bytes(0, bytes) };
-        }
-        Buf {
+        let b = Buf {
             id: Arc::new(Pooled {
                 id,
                 class,
@@ -460,7 +476,8 @@ impl Gpu {
             }),
             ptr,
             bytes,
-        }
+        };
+        (b, fresh)
     }
 
     /// Rows of f32 packed one after another in a new buffer.
@@ -725,7 +742,11 @@ impl Batch<'_> {
                 128,
             );
         } else {
-            let n = ntok.next_power_of_two().min(8);
+            let n = if ntok == 3 {
+                3
+            } else {
+                ntok.next_power_of_two().min(8)
+            };
             let pieces = m.cols / piece(m.ty);
             let lpr = pieces.next_power_of_two().clamp(1, 32);
             self.bytes(&(lpr as u32), 5);
@@ -1117,19 +1138,24 @@ mod tests {
     #[test]
     fn gpu_matches_cpu() {
         let Some(gpu) = Gpu::new() else { return };
-        let (rows, cols) = (40, 512);
-        for ty in [
-            GgmlType::Q8_0,
-            GgmlType::Q4K,
-            GgmlType::IQ4NL,
-            GgmlType::BF16,
-            GgmlType::F32,
-            GgmlType::MXFP4,
-            GgmlType::Q4_0,
-            GgmlType::Q5_0,
-            GgmlType::Q6K,
-            GgmlType::Q5K,
-        ] {
+        let rows = 40;
+        // 2048 columns: simdgroups share a row (`split`).
+        for (cols, ty) in [512, 2048].into_iter().flat_map(|cols| {
+            [
+                GgmlType::Q8_0,
+                GgmlType::Q4K,
+                GgmlType::IQ4NL,
+                GgmlType::BF16,
+                GgmlType::F32,
+                GgmlType::MXFP4,
+                GgmlType::Q4_0,
+                GgmlType::Q5_0,
+                GgmlType::Q6K,
+                GgmlType::Q5K,
+                GgmlType::F16,
+            ]
+            .map(|ty| (cols, ty))
+        }) {
             let (be, bb) = ty.block().unwrap();
             let mut st = 5u32;
             let mut data: Vec<u8> = (0..rows * cols / be * bb)
@@ -1141,6 +1167,7 @@ mod tests {
             match ty {
                 GgmlType::F32 => data.chunks_mut(4).for_each(|b| b[3] = 0x3f),
                 GgmlType::BF16 => data.chunks_mut(2).for_each(|b| b[1] = 0x3f),
+                GgmlType::F16 => data.chunks_mut(2).for_each(|b| b[1] = 0x3c | b[1] & 0x83),
                 GgmlType::MXFP4 => data.chunks_mut(bb).for_each(|b| b[0] = 120 + b[0] % 10),
                 GgmlType::Q6K => data.chunks_mut(bb).for_each(|b| b[209] &= 0x3b),
                 _ => data.chunks_mut(bb).for_each(|b| {
@@ -1157,7 +1184,7 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            for n in [1, 3, 11] {
+            for n in [1, 2, 3, 4, 8, 11] {
                 let got = gpu.matmul(&m, &xs[..n]);
                 for (x, g) in xs.iter().zip(&got) {
                     let mut want = vec![0.0; rows];
@@ -1170,28 +1197,142 @@ mod tests {
                     }
                 }
             }
-            // Two matrices over 37 and 11 users (tiled), user u reading x row (7u) % 11.
+            // Two matrices over 37 and 11 users (tiled) or at most 8 each (`mvid`),
+            // user u reading x row (7u) % 11.
             let w = gpu.wrap_matrix(&m);
-            let counts = [37, 11];
-            let users = counts.iter().sum::<usize>();
-            let x = gpu.upload(&xs);
-            let mut idx = gpu.buf(users * 4);
-            idx.u32s_mut()
-                .iter_mut()
-                .enumerate()
-                .for_each(|(u, o)| *o = (7 * u % 11) as u32);
-            let y = gpu.buf(users * rows * 4);
+            for counts in [[37, 11], [2, 1], [3, 4], [8, 5]] {
+                let users = counts.iter().sum::<usize>();
+                let x = gpu.upload(&xs);
+                let mut idx = gpu.buf(users * 4);
+                idx.u32s_mut()
+                    .iter_mut()
+                    .enumerate()
+                    .for_each(|(u, o)| *o = (7 * u % 11) as u32);
+                let y = gpu.buf(users * rows * 4);
+                let mut b = gpu.batch();
+                b.matmul_id(&m, &[&w, &w], &counts, x.at(0), Some(idx.at(0)), y.at(0));
+                b.run();
+                for (u, g) in y.f32s()[..users * rows].chunks(rows).enumerate() {
+                    let mut want = vec![0.0; rows];
+                    m.matvec_f32(&xs[7 * u % 11], &mut want);
+                    for (a, b) in g.iter().zip(&want) {
+                        assert!(
+                            (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
+                            "{ty:?} id: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `attn_few` and `attn_join` against the sums done here, over every key
+    /// and over a list of keys per token, with chunks left empty.
+    #[test]
+    fn attn_few_matches_cpu() {
+        let Some(gpu) = Gpu::new() else { return };
+        let (nh, nkv, hd, t) = (16, 2, 64, 3);
+        let gen_f =
+            |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
+        for (pos, use_sel, chunks) in [
+            (0, false, 1),
+            (20, false, 4),
+            (300, false, 16),
+            (300, true, 16),
+        ] {
+            let keys = pos + t;
+            let q = gen_f(t * nh * hd, 0.37);
+            let (k, v) = (gen_f(keys * nkv * hd, 0.11), gen_f(keys * nkv * hd, 0.23));
+            let gate = gen_f(t * nh * 2 * hd, 0.05);
+            let lists: Vec<Vec<u32>> = (0..t)
+                .map(|ti| {
+                    (0..(pos + ti + 1) as u32)
+                        .filter(|k| !use_sel || k % 3 != 1)
+                        .collect()
+                })
+                .collect();
+            let mut sel = gpu.buf(t * keys * 4);
+            let mut off = gpu.buf((t + 1) * 4);
+            let mut o = 0;
+            for (ti, l) in lists.iter().enumerate() {
+                off.u32s_mut()[ti] = o as u32;
+                sel.u32s_mut()[o..o + l.len()].copy_from_slice(l);
+                o += l.len();
+            }
+            off.u32s_mut()[t] = o as u32;
+            let [qb, kb, vb, gb] = [&q, &k, &v, &gate].map(|x| gpu.upload(&[x]));
+            let part = gpu.buf(t * nh * chunks * hd * 4);
+            let ml = gpu.buf(t * nh * chunks * 8);
+            let out = gpu.buf(t * nh * hd * 4);
+            let scale = 1.0 / (hd as f32).sqrt();
             let mut b = gpu.batch();
-            b.matmul_id(&m, &[&w, &w], &counts, x.at(0), Some(idx.at(0)), y.at(0));
+            b.call(
+                "attn_few_64",
+                &[
+                    qb.at(0).into(),
+                    kb.at(0).into(),
+                    vb.at(0).into(),
+                    part.at(0).into(),
+                    ml.at(0).into(),
+                    sel.at(0).into(),
+                    off.at(0).into(),
+                    nh.into(),
+                    nkv.into(),
+                    scale.into(),
+                    pos.into(),
+                    (use_sel as u32).into(),
+                    chunks.into(),
+                ],
+                [nkv, t, chunks],
+                hd / 2,
+            );
+            b.barrier();
+            b.call(
+                "attn_join",
+                &[
+                    part.at(0).into(),
+                    ml.at(0).into(),
+                    gb.at(0).into(),
+                    out.at(0).into(),
+                    hd.into(),
+                    nh.into(),
+                    chunks.into(),
+                ],
+                [nh, t, 1],
+                hd,
+            );
             b.run();
-            for (u, g) in y.f32s()[..users * rows].chunks(rows).enumerate() {
-                let mut want = vec![0.0; rows];
-                m.matvec_f32(&xs[7 * u % 11], &mut want);
-                for (a, b) in g.iter().zip(&want) {
-                    assert!(
-                        (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
-                        "{ty:?} id: {a} vs {b}"
-                    );
+            for (ti, list) in lists.iter().enumerate() {
+                for h in 0..nh {
+                    let qh = &q[(ti * nh + h) * hd..][..hd];
+                    let at = |x: &[f32], key: u32| {
+                        x[(key as usize * nkv + h / (nh / nkv)) * hd..][..hd].to_vec()
+                    };
+                    let s: Vec<f32> = list
+                        .iter()
+                        .map(|&key| {
+                            at(&k, key).iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale
+                        })
+                        .collect();
+                    let m = s.iter().fold(f32::MIN, |a, &b| a.max(b));
+                    let mut want = vec![0.0f32; hd];
+                    let mut sum = 0.0;
+                    for (&key, s) in list.iter().zip(&s) {
+                        let p = (s - m).exp();
+                        sum += p;
+                        want.iter_mut()
+                            .zip(at(&v, key))
+                            .for_each(|(w, v)| *w += p * v);
+                    }
+                    let gt = &gate[(ti * nh * 2 + h * 2 + 1) * hd..][..hd];
+                    let got = &out.f32s()[(ti * nh + h) * hd..][..hd];
+                    for ((a, w), g) in got.iter().zip(&want).zip(gt) {
+                        let b = w / sum / (1.0 + (-g).exp());
+                        assert!(
+                            (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
+                            "pos {pos} sel {use_sel} t {ti} head {h}: {a} vs {b}"
+                        );
+                    }
                 }
             }
         }
@@ -1260,7 +1401,7 @@ mod latency {
             let w = gpu.weight(&m);
             let xb = gpu.buf(cols * 4 * 64);
             let yb = gpu.buf(rows * 4 * 64);
-            for ntok in [1, 4, 64] {
+            for ntok in [1, 2, 4, 64] {
                 let reps = 50;
                 let mut b = gpu.batch();
                 for _ in 0..reps {

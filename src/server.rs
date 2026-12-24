@@ -430,7 +430,7 @@ impl Engine {
 
     fn prefill(&self, st: &mut State, ids: &[u32]) -> io::Result<Vec<f32>> {
         let mut logits = vec![];
-        for c in ids.chunks(self.batch.max(1)) {
+        for c in ids.chunks(self.model.batch_len(ids.len(), self.batch)) {
             logits = self.model.forward_batch(st, c, None)?;
         }
         Ok(logits)

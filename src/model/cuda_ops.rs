@@ -207,7 +207,7 @@ impl Ops for CudaOps<'_> {
             Act::SwiGlu => Glu::SwiGlu,
             Act::SwiGluOai { alpha, limit } => Glu::SwiGluOai { alpha, limit },
         };
-        let Some(yb) = g.experts(layer, &ids, &m.experts, &toks, x.buf.ptr(), act, bias)? else {
+        let Some(yb) = g.experts(layer, &ids, &m.experts, &toks, x.buf.ptr(), act, bias, 0)? else {
             // No kernel or no room for these experts: the layer's MoE on the CPU.
             let (xs, lg) = (self.read(x), self.read(logits));
             let y = CpuOps(m).moe(layer, &xs, &lg, f)?;
@@ -277,7 +277,10 @@ impl Model {
             g.mm(&ms[i], ws[i], x, None, t, y.ptr(), None);
             y
         };
-        let (qkvz, ba) = (mm(0, x.ptr()), mm(1, x.ptr()));
+        let (qkvz, ba) = {
+            let _same = g.same_x(x.ptr());
+            (mm(0, x.ptr()), mm(1, x.ptr()))
+        };
         let zs = ms[0].rows;
         let co = g.buf(t * cl * 4);
         let (cs, ss) = (conv.cuda(g), ssm.cuda(g));
@@ -328,6 +331,7 @@ impl Model {
                 dv.into(),
                 cl.into(),
                 t.into(),
+                0u64.into(),
             ],
         );
         g.launch(

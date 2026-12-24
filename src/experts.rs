@@ -138,7 +138,7 @@ impl ExpertStore {
     }
 
     /// Bytes read from the file for one expert of `layer`.
-    fn layer_expert_bytes(&self, layer: usize) -> u64 {
+    pub(crate) fn layer_expert_bytes(&self, layer: usize) -> u64 {
         self.layers[layer].iter().flatten().map(|x| x.stride).sum()
     }
 
@@ -284,6 +284,25 @@ impl ExpertCache {
     /// Whether every expert of the model fits in the budget at once.
     pub fn holds_all(&self) -> bool {
         self.budget >= self.store.total_bytes() as u64
+    }
+
+    /// Experts of a layer.
+    #[cfg(feature = "cuda")]
+    pub fn num_experts(&self) -> usize {
+        self.store.num_experts
+    }
+
+    /// Whether every expert stays in RAM, mapped or loaded: none is read from
+    /// disk, and one dropped elsewhere need not come back.
+    #[cfg(feature = "cuda")]
+    pub fn stays(&self) -> bool {
+        self.holds_all() && !self.store.direct
+    }
+
+    /// Whether all of `layer`'s expert matrices are Q4_K.
+    #[cfg(feature = "cuda")]
+    pub fn is_q4k(&self, layer: usize) -> bool {
+        self.store.layers[layer].is_some_and(|s| s.iter().all(|s| s.ty == GgmlType::Q4K))
     }
 
     /// Bytes of all experts of the model.
@@ -549,6 +568,248 @@ impl ExpertCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `layers` layers of `n` random Q4_K experts (`ff` x `d`) in a file of
+    /// their own.
+    #[cfg(feature = "cuda")]
+    fn q4k_store(
+        name: &str,
+        (layers, n): (usize, usize),
+        (d, ff): (usize, usize),
+        direct: bool,
+        rand: &mut impl FnMut() -> u32,
+    ) -> (Arc<ExpertStore>, std::path::PathBuf) {
+        let slice = |base: usize, rows: usize, cols: usize| Slice {
+            shard: 0,
+            base: base as u64,
+            stride: (rows * cols / 256 * 144) as u64,
+            ty: GgmlType::Q4K,
+            rows,
+            cols,
+        };
+        // Gate and up (ff x d), then down (d x ff), expert after expert.
+        let one = ff * d / 256 * 144;
+        let bytes: Vec<u8> = (0..layers * 3 * n * one)
+            .map(|i| match i % 144 {
+                // d and dmin small and finite.
+                1 | 3 => 0x10 + (rand() % 8) as u8,
+                _ => rand() as u8,
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!("thetaspool-{name}-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let store = ExpertStore {
+            files: vec![DirectFile::open(&path).unwrap()],
+            layers: (0..layers)
+                .map(|l| {
+                    let at = l * 3 * n * one;
+                    Some([
+                        slice(at, ff, d),
+                        slice(at + n * one, ff, d),
+                        slice(at + 2 * n * one, d, ff),
+                    ])
+                })
+                .collect(),
+            num_experts: n,
+            expert_bytes: 3 * one,
+            direct,
+        };
+        (Arc::new(store), path)
+    }
+
+    /// Experts copied ahead while VRAM is short: chunks of slots are given up
+    /// right after the copies start, and results stay the CPU's.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn prefetch_survives_full_vram() {
+        use crate::cuda::{Cuda, Glu, split};
+        if !split::available() {
+            return;
+        }
+        let (layers, n, d, ff, t) = (6usize, 64usize, 512, 256, 16);
+        let mut seed = 2u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fffffff;
+            seed >> 3
+        };
+        let (store, path) = q4k_store("ahead", (layers, n), (d, ff), false, &mut rand);
+        let x: Vec<f32> = (0..t * d)
+            .map(|_| (rand() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let users: Vec<Vec<usize>> = (0..n).map(|k| (0..1 + k % t).collect()).collect();
+        let cache = ExpertCache::new(store.clone(), 256 << 20, 1);
+        assert!(cache.stays());
+        let Some(g) = Cuda::new(store.expert_bytes, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let g = Arc::new(g);
+        let xb = g.upload(&x);
+        // What the CPU gets for each layer's experts.
+        let want: Vec<Vec<Vec<f32>>> = (0..layers)
+            .map(|l| {
+                let all: Vec<usize> = (0..n).collect();
+                let exs = cache.get(l, &all).unwrap();
+                exs.iter()
+                    .zip(&users)
+                    .map(|(ex, u)| {
+                        let xs: Vec<&[f32]> = u.iter().map(|&t| &x[t * d..][..d]).collect();
+                        split::forward(ex, &xs)
+                    })
+                    .collect()
+            })
+            .collect();
+        for round in 0..20 {
+            // Room for a layer and a half, in chunks of 8.
+            g.test_slots(96, 8);
+            for l in 0..layers {
+                // A different half of the experts each time, or so.
+                let ids: Vec<usize> = (0..n).filter(|_| rand() % 2 == 0).collect();
+                let us: Vec<Vec<usize>> = ids.iter().map(|&e| users[e].clone()).collect();
+                g.test_full(if round % 4 == 3 { 0 } else { 2 });
+                let y = g
+                    .experts(l, &ids, &cache, &us, xb.ptr(), Glu::SwiGlu, None, 0)
+                    .unwrap();
+                g.test_full(0);
+                let y = y.expect("run on the GPU");
+                let got = g.read(y.ptr(), us.iter().map(Vec::len).sum::<usize>() * d);
+                let want = ids.iter().flat_map(|&e| &want[l][e]);
+                let same = got
+                    .iter()
+                    .zip(want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "round {round} layer {l}");
+                g.prefetch((l + 1) % layers, &cache, 48, t * n / 2, true)
+                    .unwrap();
+                // As the routes would end it: at once, part sent, or let be.
+                if rand() % 3 != 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(rand() as u64 % 2000));
+                    g.stop_prefetch();
+                }
+            }
+        }
+        // Joins the last copy thread: the process may exit under it.
+        g.test_full(0);
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A reply's calls (one token, or a few drafts): misses go to the CPU or
+    /// are copied, and the CPU's go up for later. Same bits wherever each ran.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn reply_split_matches_cpu() {
+        use crate::cuda::{Cuda, Glu, split};
+        if !split::available() {
+            return;
+        }
+        let (layers, n, d, ff, t) = (3usize, 32usize, 512, 256, 4);
+        let mut seed = 3u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fffffff;
+            seed >> 3
+        };
+        let (store, path) = q4k_store("reply", (layers, n), (d, ff), false, &mut rand);
+        let x: Vec<f32> = (0..t * d)
+            .map(|_| (rand() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let cache = ExpertCache::new(store.clone(), 256 << 20, 1);
+        let Some(g) = Cuda::new(store.expert_bytes, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let g = std::sync::Arc::new(g);
+        let xb = g.upload(&x);
+        // Room for a third of them: the rest are misses again and again.
+        g.test_slots(n, 8);
+        for step in 0..200 {
+            let l = step % layers;
+            let tokens = if step % 2 == 0 { 1 } else { t };
+            let mut ids: Vec<usize> = (0..4).map(|_| rand() as usize % n).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut users: Vec<Vec<usize>> = ids
+                .iter()
+                .map(|_| (0..1 + rand() as usize % tokens).collect())
+                .collect();
+            let cpu = g.plan_experts(l, &mut ids, &mut users, true);
+            let y = g
+                .experts(l, &ids, &cache, &users, xb.ptr(), Glu::SwiGlu, None, cpu)
+                .unwrap()
+                .expect("run on the GPU");
+            let got = g.read(y.ptr(), users.iter().map(Vec::len).sum::<usize>() * d);
+            let want: Vec<f32> = cache
+                .get(l, &ids)
+                .unwrap()
+                .iter()
+                .zip(&users)
+                .flat_map(|(ex, u)| {
+                    let xs: Vec<&[f32]> = u.iter().map(|&t| &x[t * d..][..d]).collect();
+                    split::forward(ex, &xs)
+                })
+                .collect();
+            let same = got
+                .iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "step {step}, {cpu} of {} on the CPU", ids.len());
+        }
+        g.test_full(0);
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A prompt's experts with some computed on the CPU, as when they are not
+    /// in VRAM, against all of them on the GPU: the same bits, for 1 to 70
+    /// users of an expert.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cpu_split_matches_gpu() {
+        use crate::cuda::{Cuda, Glu, split};
+        if !split::available() {
+            return;
+        }
+        let (n, d, ff, t) = (71usize, 512, 256, 70);
+        let mut seed = 1u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fffffff;
+            seed >> 3
+        };
+        let (store, path) = q4k_store("split", (1, n), (d, ff), true, &mut rand);
+        // Activations of sizes from 1e-4 to 1e2, some rows zero.
+        let x: Vec<f32> = (0..t * d)
+            .map(|i| {
+                let size = 10f32.powi((i / d % 7) as i32 - 4);
+                let v = ((rand() % 2001) as f32 / 1000.0 - 1.0) * size;
+                if i / d == 5 { 0.0 } else { v }
+            })
+            .collect();
+        // Expert `k` has `k` users; expert 0, which stays on the GPU, one.
+        let users: Vec<Vec<usize>> = (0..n).map(|k| (0..k.max(1)).collect()).collect();
+        let total: usize = users.iter().map(Vec::len).sum();
+        let ids: Vec<usize> = (0..n).collect();
+        let run = |cpu: usize| {
+            let g = std::sync::Arc::new(Cuda::new(store.expert_bytes, None, 0)?);
+            let cache = ExpertCache::new(store.clone(), 64 << 20, 1);
+            let xb = g.upload(&x);
+            let y = g
+                .experts(0, &ids, &cache, &users, xb.ptr(), Glu::SwiGlu, None, cpu)
+                .unwrap()
+                .unwrap();
+            Some(g.read(y.ptr(), total * d))
+        };
+        let Some(want) = run(0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let got = run(n - 1).unwrap();
+        let differ = got
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differ, 0, "of {}", want.len());
+        assert!(want.iter().any(|&v| v != 0.0));
+        std::fs::remove_file(path).ok();
+    }
 
     #[test]
     fn budget_is_in_bytes() {

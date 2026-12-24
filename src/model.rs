@@ -267,8 +267,38 @@ enum LayerState {
         k: Store,
         v: Store,
         idx_raw: Vec<Vec<f32>>,
-        idx_blocks: Vec<Vec<f32>>,
+        idx_blocks: Blocks,
     },
+}
+
+/// The indexer's pooled block keys, and on CUDA their copy in VRAM (filled
+/// on use).
+#[derive(Clone, Default)]
+struct Blocks {
+    keys: Vec<Vec<f32>>,
+    #[cfg(feature = "cuda")]
+    dev: Store,
+}
+
+impl Blocks {
+    fn truncate(&mut self, n: usize) {
+        self.keys.truncate(n);
+        #[cfg(feature = "cuda")]
+        self.dev.truncate(n * self.keys.first().map_or(0, Vec::len));
+    }
+}
+
+impl std::ops::Deref for Blocks {
+    type Target = Vec<Vec<f32>>;
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
+impl std::ops::DerefMut for Blocks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.keys
+    }
 }
 
 #[derive(Clone)]
@@ -366,6 +396,9 @@ struct Undo {
     lin: Vec<Option<LinUndo>>,
     /// Per PLE layer: (history, conv rows) after each token.
     ple: Vec<Option<Vec<PleUndo>>>,
+    /// Instead of `lin` on the CUDA GPU.
+    #[cfg(feature = "cuda")]
+    cuda: Vec<Option<cuda_layers::LinUndoCuda>>,
 }
 
 impl LayerState {
@@ -374,7 +407,7 @@ impl LayerState {
             k: Store::default(),
             v: Store::default(),
             idx_raw: vec![],
-            idx_blocks: vec![],
+            idx_blocks: Blocks::default(),
         }
     }
 
@@ -494,8 +527,15 @@ impl Model {
             .filter(|(n, t)| t.dims.len() >= 2 && !n.contains("_exps") && !n.contains("token_embd"))
             .map(|(_, t)| t.nbytes as usize)
             .sum();
+        // The trunk's largest expert, and the MTP block's when larger.
         #[cfg(feature = "cuda")]
-        let expert_bytes = store.expert_bytes;
+        let (expert_bytes, big) = {
+            let size = |l| store.layer_expert_bytes(l) as usize;
+            let trunk = (0..cfg.layers).map(size).max().unwrap_or(0);
+            let big = (mtp.is_some() && size(cfg.layers) > trunk)
+                .then(|| (cfg.layers, size(cfg.layers), store.num_experts));
+            (trunk, big)
+        };
         let experts = ExpertCache::new(store, expert_budget, io_threads);
         Ok(Self {
             #[cfg(target_os = "macos")]
@@ -512,7 +552,7 @@ impl Model {
                     })
             }),
             #[cfg(feature = "cuda")]
-            cuda: crate::cuda::Cuda::new(expert_bytes, trunk).map(Arc::new),
+            cuda: crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new),
             #[cfg(feature = "vulkan")]
             vulkan: crate::vulkan::Vulkan::new(),
             cfg,
@@ -520,6 +560,16 @@ impl Model {
             experts,
             mtp: mtp.is_some(),
         })
+    }
+
+    /// Tokens in each batch of a `len`-token prompt run in batches of at most
+    /// `cap`. On CUDA the batches are even: a small last one loads nearly the
+    /// same experts for a few tokens.
+    pub fn batch_len(&self, len: usize, cap: usize) -> usize {
+        if self.backend() != "cuda" {
+            return cap.max(1);
+        }
+        len.div_ceil(len.div_ceil(cap.max(1)).max(1)).max(1)
     }
 
     /// The compute backend in use: `"metal"`, `"cuda"`, `"vulkan"` or `"cpu"`.
@@ -579,6 +629,12 @@ impl Model {
     #[cfg(feature = "cuda")]
     pub fn cuda_expert_stats(&self) -> Option<(u64, u64, usize)> {
         self.cuda.as_ref().map(|c| c.expert_stats())
+    }
+
+    /// cuMemAlloc calls so far: steady decoding must not add to them.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_allocations(&self) -> Option<usize> {
+        self.cuda.as_ref().map(|c| c.allocations())
     }
 
     /// `name` times each of `xs`, on the GPU when it can.
@@ -740,6 +796,8 @@ impl Model {
         tokens: &[u32],
         mut probe: Option<Probe>,
         mut undo: Option<&mut Undo>,
+        // The caller reads the last row only: the others may be left out.
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] last: bool,
     ) -> io::Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         if c.arch == Arch::GptOss {
@@ -766,9 +824,8 @@ impl Model {
         }
         #[cfg(feature = "cuda")]
         if probe.is_none()
-            && undo.is_none()
             && let Some(g) = &self.cuda
-            && let Some(out) = self.layers_cuda(g, st, tokens, &hs)?
+            && let Some(out) = self.layers_cuda(g, st, tokens, &hs, undo.as_deref_mut(), last)?
         {
             return Ok(out);
         }
@@ -895,6 +952,13 @@ impl Model {
         let proj = self.mm(&format!("{p}.nextn.eh_proj.weight"), &ins);
         let mut res: Vec<Vec<f32>> = proj.chunks(hc).map(|s| s.concat()).collect();
         let pos = kv.attn_len(self.kvdim());
+        #[cfg(feature = "cuda")]
+        if let Some(g) = &self.cuda
+            && let Some(res) = self.mtp_cuda(g, kv, &res, pos)?
+        {
+            let logits = rows.map(|rows| self.mtp_head(&res, rows));
+            return Ok((res, logits));
+        }
         self.block(l, &p, kv, &mut res, pos, None)?;
         let logits = rows.map(|rows| self.mtp_head(&res, rows));
         Ok((res, logits))
@@ -959,24 +1023,42 @@ impl Model {
         if !self.mtp {
             return Ok(());
         }
+        // Fewer rows than tokens: `layers_cuda` ran the block on the rows
+        // where it had them, and hands on the last one only.
+        if hs.len() < tokens.len() {
+            st.pending = hs.last().cloned();
+            return Ok(());
+        }
+        let (lead, from, first) = self.mtp_begin(st, tokens);
+        let prev: Vec<Vec<f32>> = lead
+            .into_iter()
+            .chain(hs[from..hs.len() - 1].iter().cloned())
+            .collect();
+        if !prev.is_empty() {
+            self.mtp_block(&mut st.mtp, &prev, &tokens[first..], None)?;
+        }
+        st.pending = hs.last().cloned();
+        Ok(())
+    }
+
+    /// Before a batch's catch-up: the row that waited for its token (unless
+    /// `draft` used it), how many of the batch's rows it used, and the index
+    /// of the token that goes with the first row left.
+    fn mtp_begin(&self, st: &mut State, tokens: &[u32]) -> (Option<Vec<f32>>, usize, usize) {
         st.high = note_high(st.high, tokens);
-        let mut prev: Vec<Vec<f32>> = st.pending.take().into_iter().collect();
-        let mut first = prev.is_empty() as usize;
-        prev.extend(hs[..hs.len() - 1].iter().cloned());
+        let mut lead = st.pending.take();
+        let mut first = lead.is_none() as usize;
+        let mut from = 0;
         if let Some(t) = st.paired.take() {
             if t == tokens[0] {
-                prev.remove(0);
+                from = lead.take().is_none() as usize;
                 first = 1;
             } else {
                 // Another token followed: `draft`'s entry is wrong.
                 self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
             }
         }
-        if !prev.is_empty() {
-            self.mtp_block(&mut st.mtp, &prev, &tokens[first..], None)?;
-        }
-        st.pending = hs.last().cloned();
-        Ok(())
+        (lead, from, first)
     }
 
     /// Up to `n` greedy draft tokens to follow `last` (not yet run), from the MTP
@@ -992,8 +1074,7 @@ impl Model {
         let len = st.mtp.attn_len(self.kvdim());
         let mut tok = last;
         let mut out = Vec::with_capacity(n);
-        // Product of the drafts' probabilities.
-        let mut all = 1.0f32;
+        let mut all = 1.0; // probability that the drafts so far are all right
         for _ in 0..n {
             let rows = Some(self.mtp_rows(st.high));
             let (r, lg) = self.mtp_block(&mut st.mtp, &[h], &[tok], rows)?;
@@ -1001,7 +1082,7 @@ impl Model {
             tok = argmax(lg);
             let top = lg[tok as usize];
             // Softmax probability of `tok`.
-            all /= lg.iter().map(|x| (x - top).exp()).sum::<f32>();
+            all /= exp_sum(lg, top);
             if all < DRAFT_MIN_P {
                 break;
             }
@@ -1032,7 +1113,7 @@ impl Model {
         batch.extend(drafts);
         // Without drafts there is nothing to take back.
         let mut undo = (!drafts.is_empty()).then(Undo::default);
-        let hs = self.layers(st, &batch, None, undo.as_mut())?;
+        let hs = self.layers(st, &batch, None, undo.as_mut(), false)?;
         let mut out = Vec::with_capacity(batch.len());
         for (i, lg) in self.head(&hs).iter().enumerate() {
             let y = pick(lg);
@@ -1060,6 +1141,11 @@ impl Model {
             for (l, ls) in st.layers.iter_mut().enumerate() {
                 match ls {
                     LayerState::Linear { conv, ssm } => {
+                        #[cfg(feature = "cuda")]
+                        if let (Some(g), Some(Some(rec))) = (&self.cuda, u.cuda.get(l)) {
+                            self.rewind_cuda(g, rec, conv, ssm, keep);
+                            continue;
+                        }
                         let (convs, hist) = u.lin[l].as_ref().unwrap();
                         let n = conv.len();
                         copies.push((conv, &convs[(keep - 1) * n..keep * n]));
@@ -1111,14 +1197,14 @@ impl Model {
         tokens: &[u32],
         probe: Option<Probe>,
     ) -> io::Result<Vec<f32>> {
-        let hs = self.layers(st, tokens, probe, None)?;
+        let hs = self.layers(st, tokens, probe, None, true)?;
         self.mtp_catch_up(st, &hs, tokens)?;
         Ok(self.head(&hs[hs.len() - 1..]).remove(0))
     }
 
     /// Like `forward_batch`, returning every token's logits (for perplexity).
     pub fn forward_all(&self, st: &mut State, tokens: &[u32]) -> io::Result<Vec<Vec<f32>>> {
-        let hs = self.layers(st, tokens, None, None)?;
+        let hs = self.layers(st, tokens, None, None, false)?;
         self.mtp_catch_up(st, &hs, tokens)?;
         Ok(self.head(&hs))
     }
@@ -1645,10 +1731,16 @@ impl Model {
         tokens: &[u32],
         undo: Option<&mut Vec<PleUndo>>,
     ) -> io::Result<Vec<Vec<f32>>> {
-        let (hist, embs) = self.ple_embs(&st.history, tokens)?;
+        let kv = self.ple_kv(p, &st.history, tokens)?;
+        Ok(self.ple_mix(p, st, hs, kv, undo))
+    }
+
+    /// What a PLE layer takes from the tokens alone.
+    fn ple_kv(&self, p: &str, history: &[u32], tokens: &[u32]) -> io::Result<PleKv> {
+        let (hist, embs) = self.ple_embs(history, tokens)?;
         let keys = self.mm(&format!("{p}.ple_key.weight"), &embs);
         let values = self.mm(&format!("{p}.ple_value.weight"), &embs);
-        Ok(self.ple_mix(p, st, hs, (hist, keys, values), undo))
+        Ok((hist, keys, values))
     }
 
     /// The reads of `ple`, from n-gram `history`: per token the history after
@@ -1774,27 +1866,46 @@ fn route(lg: &[f32], k: usize) -> (Vec<usize>, Vec<f32>, f32) {
 /// The expert ids `routes` use, ascending, and for each its (token, slot) users.
 #[allow(clippy::type_complexity)]
 fn route_users(routes: &[Route]) -> (Vec<usize>, Vec<Vec<(usize, usize)>>) {
-    let mut uniq: Vec<usize> = routes.iter().flat_map(|r| r.0.iter().copied()).collect();
-    uniq.sort_unstable();
-    uniq.dedup();
-    let users = uniq
-        .iter()
-        .map(|&e| {
-            routes
-                .iter()
-                .enumerate()
-                .filter_map(|(ti, r)| r.0.iter().position(|&i| i == e).map(|s| (ti, s)))
-                .collect()
-        })
-        .collect();
-    (uniq, users)
+    // One pass over the routes: a long prompt has thousands of them.
+    let n = routes.iter().flat_map(|r| &r.0).max().map_or(0, |&e| e + 1);
+    let mut users = vec![Vec::new(); n];
+    for (ti, r) in routes.iter().enumerate() {
+        for (slot, &e) in r.0.iter().enumerate() {
+            users[e].push((ti, slot));
+        }
+    }
+    users
+        .into_iter()
+        .enumerate()
+        .filter(|(_, u): &(usize, Vec<_>)| !u.is_empty())
+        .unzip()
 }
 
 pub fn argmax(x: &[f32]) -> u32 {
-    x.iter()
+    // A vocabulary of logits is a fair part of a MiB: in parts, on all threads.
+    // The last of equal values wins, as `max_by` picks it.
+    let best = |(p, part): (usize, &[f32])| {
+        let m = part.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1));
+        m.map_or((0, f32::NEG_INFINITY), |(i, &v)| (p * LOGIT_PART + i, v))
+    };
+    x.par_chunks(LOGIT_PART)
         .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(best)
+        .reduce_with(|a, b| if b.1.total_cmp(&a.1).is_ge() { b } else { a })
         .map_or(0, |(i, _)| i as u32)
+}
+
+/// Logits a thread takes at a time.
+const LOGIT_PART: usize = 8 << 10;
+
+/// `sum(exp(x - top))`, the softmax denominator of the logit `top`, in parts on
+/// all threads and added in order.
+fn exp_sum(x: &[f32], top: f32) -> f32 {
+    let parts: Vec<f32> = x
+        .par_chunks(LOGIT_PART)
+        .map(|p| p.iter().map(|x| (x - top).exp()).sum())
+        .collect();
+    parts.iter().sum()
 }
 
 /// `x / sqrt(sum(x^2) + eps)`, in place.

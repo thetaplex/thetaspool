@@ -321,7 +321,7 @@ fn batch(a: &Args, m: &Model) -> usize {
 fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Args) -> Vec<f32> {
     let batch = batch(a, model);
     let mut logits = Vec::new();
-    for chunk in ids.chunks(batch) {
+    for chunk in ids.chunks(model.batch_len(ids.len(), batch)) {
         logits = model
             .forward_batch(st, chunk, None)
             .unwrap_or_else(|e| die(e));

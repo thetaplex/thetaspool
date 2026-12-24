@@ -10,12 +10,14 @@
 //! then RAM, then SSD. All work runs in order on one stream, so a buffer
 //! dropped on the CPU can be reused by later work at once.
 
-use crate::experts::Key;
+use crate::experts::{Expert, Key};
 use crate::gguf::GgmlType;
 use crate::quant::{QMatrix, int_path};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A shared library and its symbols.
@@ -69,7 +71,26 @@ macro_rules! api {
     };
 }
 
+pub mod split;
+
 type P = *mut c_void;
+/// Each expert's matrix addresses and their shapes, then the experts whose
+/// slots are still to be filled.
+/// The bytes of experts and the slots they go to.
+fn expert_pieces(to: &[(u64, Arc<Expert>)]) -> Vec<(u64, &[u8])> {
+    let mut pieces = Vec::with_capacity(3 * to.len());
+    for (slot, ex) in to {
+        let mut o = *slot;
+        for i in 0..3 {
+            let p = ex.proj(i).data;
+            pieces.push((o, p));
+            o += align(p.len()) as u64;
+        }
+    }
+    pieces
+}
+
+type Resident = (Vec<[u64; 3]>, [Shape; 3], Vec<(u64, Arc<Expert>)>);
 
 api!(Driver {
     cuInit: fn(u32);
@@ -88,6 +109,10 @@ api!(Driver {
     cuMemsetD8Async: fn(u64, u8, usize, P);
     cuStreamCreate: fn(*mut P, u32);
     cuStreamSynchronize: fn(P);
+    cuStreamWaitEvent: fn(P, P, u32);
+    cuEventCreate: fn(*mut P, u32);
+    cuEventRecord: fn(P, P);
+    cuEventElapsedTime: fn(*mut f32, P, P);
     cuModuleLoadData: fn(*mut P, *const c_void);
     cuModuleGetFunction: fn(*mut P, P, *const c_char);
     cuLaunchKernel: fn(P, u32, u32, u32, u32, u32, u32, u32, P, *mut P, *mut P);
@@ -136,28 +161,47 @@ const TYPES: [(GgmlType, &str); 14] = [
 
 // Types with `quant::int_path` (int8 activations, as the CPU path) use the
 // integer kernels `mmq_*` (`__dp4a`).
+/// Rows per warp in `mm_*` of float types (`FR` in kernels.cu).
+const FR: usize = 2;
 /// Rows per warp in `mmq_*` (`QR` in kernels.cu).
 const QR: usize = 2;
 
-const OPS: [&str; 21] = [
+/// (Expert, token) pairs from which a call is part of a prompt: 17 tokens,
+/// more than a draft.
+const PROMPT_USERS: usize = 17 * 8;
+
+const OPS: [&str; 34] = [
+    "dn_conv_long",
+    "dn_gates",
+    "dn_rec_tile",
     "hyper_silu",
     "hyper_mix",
     "inject",
     "moe_inject",
     "inject_norm",
     "row_dot",
+    "ple_gate",
+    "ple_conv",
     "dn_conv",
     "dn_l2",
     "dn_rec",
     "dn_out",
     "norm_rope",
+    "index_score",
+    "index_select",
     "attention",
+    "attention_part",
+    "attention_join",
+    "attention4",
     "quant_q8",
     "swiglu",
     "swiglu_oai",
     "rms_norm",
     "add_rows",
     "cat_rows",
+    "mtp_cat",
+    "to_half",
+    "max16",
     "rope",
     "attn",
     "moe_sum",
@@ -169,11 +213,50 @@ fn bytemuck_mut(v: &mut [f32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), size_of_val(v)) }
 }
 
+/// Pinned buffer of `start_read`: router logits of a 4096-token prompt, or
+/// its rows for the experts that the CPU computes.
+const SIDE: usize = 32 << 20;
+
 /// Pinned staging ring for uploads (and downloads, after a sync).
 const STAGE: usize = 64 << 20;
+/// Pinned ring of a prompt's expert uploads: about one layer's misses.
+const FEED: usize = 256 << 20;
 const NT: usize = 8;
+/// An expert costs the GPU as much as this many of its tokens, before them.
+const GPU_BASE: usize = 32;
+
+/// A tiled block covers 64 x 64, so a short matrix needs many users to fill
+/// the GPU with blocks.
+fn dense_tiled(users: usize, rows: usize) -> bool {
+    users >= 256 || (users >= 32 && rows >= 1024)
+}
+
+/// The kernel an expert takes for its own number of users: 1, a few, more, or
+/// tiled, which costs least from a few users on (sooner for more rows). Never
+/// by what else is in the launch, so that a result does not depend on it (the
+/// Q4_K ones round alike anyway; others may not).
+fn expert_class(users: usize, rows: usize) -> usize {
+    match users {
+        n if n > 64 => 4,
+        n if n > if rows >= 1024 { 2 } else { 4 } => 3,
+        0 | 1 => 0,
+        2..=4 => 1,
+        _ => 2,
+    }
+}
+/// Bytes of one batch on the feed stream: a few ms of PCIe.
+const PACE: usize = if cfg!(test) { 1 << 20 } else { 8 << 20 };
+/// Copy bytes that are worth a launch of their own: the missed experts run in
+/// up to four groups, each as soon as its copies land.
+const PART: usize = 16 << 20;
 /// Slack beyond the trunk weights and expert slots: activations, KV caches.
 const HEADROOM: usize = 1 << 30;
+/// Words for `max16`: more than a model has dense matrices.
+const MAXES: usize = 4096;
+/// Expert slots are allocated this many bytes at a time.
+const CHUNK: usize = 64 << 20;
+/// Pool buffers from this size are the prompt's: freed when it ends.
+const BIG: usize = 16 << 20;
 
 /// The kernel source compiled to PTX for compute capability `arch` (e.g. 75).
 pub fn compile(arch: u32) -> Result<Vec<u8>, String> {
@@ -294,6 +377,29 @@ pub enum Glu {
     },
 }
 
+/// An input's int8 form (`quant_q8`): blocks, their scales and sums.
+type Quant = Arc<[DevBuf; 3]>;
+
+/// An input's half form (`to_half`): values and each row's inverse scale.
+type Half = Arc<[DevBuf; 2]>;
+
+/// Input `x`, and its int8 and half forms once a matrix made them (with the
+/// block and row counts).
+struct SharedQ {
+    x: u64,
+    quant: Option<(usize, bool, Quant)>,
+    half: Option<(usize, Half)>,
+}
+
+/// While held, `x` must not change (see `Cuda::same_x`).
+pub struct SameX<'g>(&'g Cuda);
+
+impl Drop for SameX<'_> {
+    fn drop(&mut self) {
+        *self.0.shared_q.lock().unwrap() = None;
+    }
+}
+
 /// VRAM slots for routed experts, least recently used out.
 #[derive(Default)]
 struct Slots {
@@ -303,9 +409,18 @@ struct Slots {
     bytes: usize,
     all: Vec<u64>,
     free: Vec<u64>,
+    /// The allocations the slots are cut from (first address, one past last).
+    chunks: Vec<(u64, u64)>,
     /// Slot and last use of each resident expert.
     map: HashMap<Key, (u64, u64, [Shape; 3])>,
+    /// `max` as first set: what a prompt took is given back up to this.
+    most: usize,
     tick: u64,
+    /// Experts a prompt loaded over others, to be the next ones out.
+    passing: Vec<Key>,
+    /// The same of those `prefetch` copied: out first only after the call
+    /// they are for, or they would be flushed before the ones that stay.
+    coming: Vec<Key>,
     hits: u64,
     misses: u64,
 }
@@ -314,23 +429,85 @@ struct Slots {
 struct St {
     /// Trunk weights on the GPU by host address and length; None: no room.
     weights: HashMap<(usize, usize), Option<u64>>,
+    /// Tokens each expert got so far: which ones to copy ahead first.
+    uses: HashMap<Key, u32>,
     /// Small f32 tensors on the GPU, by name.
     consts: HashMap<String, DevBuf>,
-    slots: Slots,
+    /// The word `max16` fills for a dense Q8_0 or BF16 weight, by GPU copy:
+    /// what the big half tile scales it by.
+    scales: HashMap<u64, u64>,
+    /// Slot pools: the trunk's experts, and those of the layers from
+    /// `big_from` on (the MTP block's Q8_0 ones are twice the size).
+    slots: [Slots; 2],
+    big_from: usize,
 }
+
+/// A resident expert: its slot, the last call that used it, its shapes.
+type Entry = (u64, u64, [Shape; 3]);
+
+/// The copies `prefetch` has under way.
+struct Ahead {
+    /// Returns how many experts at the end of `taken` it did not send.
+    thread: std::thread::JoinHandle<usize>,
+    pool: usize,
+    taken: Taken,
+}
+
+/// Who may give up a slot (`take_slot`), found on the first need: valid while
+/// the slots' lock is held and the tick stays. All of the call's residents get
+/// the new tick before it is built, so it never names one of them.
+type Victims = Option<Vec<(u64, Key)>>;
+
+/// Per expert copied ahead: its key, its slot, and the expert that had it.
+type Taken = Vec<(Key, u64, Option<(Key, Entry)>)>;
 
 pub struct Cuda {
     d: Driver,
     ctx: P,
     stream: P,
+    /// `start_read`: its own stream, the event it waits for, its pinned buffer.
+    side: (P, P, usize),
     funcs: HashMap<&'static str, P>,
     pool: Pool,
+    allocs: AtomicUsize,
+    /// Per (layer, context past the indexer's budget): whether it has kernels.
+    pub runs: Mutex<HashMap<(usize, bool), bool>>,
+    /// A prompt's chunk ran and no smaller batch since.
+    prompt: AtomicBool,
     st: Mutex<St>,
     /// Pinned host memory that small uploads go through (address, next free
     /// byte): a copy from pageable memory can wait for the stream.
     stage: Mutex<(usize, usize)>,
+    /// A prompt's missing experts go up on their own stream, while the resident
+    /// ones run: the stream, the event it records, its pinned ring (0: none).
+    feed: (P, P, Mutex<(usize, usize)>),
+    /// Experts that `prefetch` copies and the main stream has yet to wait for.
+    ahead: Mutex<Vec<Key>>,
+    /// The thread that puts them on the feed stream: filling the ring takes
+    /// the host as long as the copy, and it has the next layer to launch.
+    copying: Mutex<Option<Ahead>>,
+    /// Set to have that thread send no more batches.
+    stop: AtomicBool,
+    /// Measured here, 0 until then: the CPU's seconds per expert and token (an
+    /// expert's `n` tokens cost `n + 1` of them), a copy's per byte, and the
+    /// GPU's per expert and token (`n + GPU_BASE` of them for one).
+    rates: Mutex<(f64, f64, f64, f64)>,
+    /// Events before and after a batch on the feed stream, and its bytes
+    /// while its time is still to be read (else 0).
+    timing: (P, P, Mutex<usize>),
+    /// Tests: this many allocations fail, as when VRAM is full.
+    #[cfg(test)]
+    deny: std::sync::atomic::AtomicUsize,
+    /// The int8 form of one input, while several matrices take it (`same_x`).
+    shared_q: Mutex<Option<SharedQ>>,
     /// Device name.
     pub name: String,
+    /// sm_75 or newer: the `mmq_*_t` kernels (int8 tensor-core products).
+    tensor: bool,
+    /// SMs of the device.
+    sms: usize,
+    /// `MAXES` words, one for each matrix in `St::scales`.
+    maxes: u64,
 }
 
 // The context and stream may be used from any thread (`bind` makes the
@@ -345,10 +522,16 @@ fn align(n: usize) -> usize {
 impl Cuda {
     /// The first NVIDIA GPU, or `None` (no driver, no device, no NVRTC). The
     /// largest expert is `expert_bytes`; the trunk weights take `trunk_bytes`.
+    /// `big`: a (layer, expert bytes, experts) with larger experts, which get
+    /// slots of their own, so that the others do not pay for their size.
     /// `THETASPOOL_VRAM_GB` caps the VRAM used (default: all free less 0.5 GB).
-    pub fn new(expert_bytes: usize, trunk_bytes: usize) -> Option<Self> {
+    pub fn new(
+        expert_bytes: usize,
+        big: Option<(usize, usize, usize)>,
+        trunk_bytes: usize,
+    ) -> Option<Self> {
         let d = Driver::load(Lib::open(DRIVER)?).ok()?;
-        match Self::init(d, expert_bytes, trunk_bytes) {
+        match Self::init(d, expert_bytes, big, trunk_bytes) {
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!("cuda: {e}; running on the CPU");
@@ -357,7 +540,12 @@ impl Cuda {
         }
     }
 
-    fn init(d: Driver, expert_bytes: usize, trunk_bytes: usize) -> Result<Self, String> {
+    fn init(
+        d: Driver,
+        expert_bytes: usize,
+        big: Option<(usize, usize, usize)>,
+        trunk_bytes: usize,
+    ) -> Result<Self, String> {
         let err = |what: &str, r: i32| format!("{what} failed ({r})");
         unsafe {
             let r = (d.cuInit)(0);
@@ -370,6 +558,8 @@ impl Cuda {
             let (mut major, mut minor) = (0, 0);
             (d.cuDeviceGetAttribute)(&mut major, 75, dev);
             (d.cuDeviceGetAttribute)(&mut minor, 76, dev);
+            let mut sms = 0;
+            (d.cuDeviceGetAttribute)(&mut sms, 16, dev);
             let mut name = [0 as c_char; 128];
             (d.cuDeviceGetName)(name.as_mut_ptr(), 128, dev);
             let name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
@@ -379,6 +569,7 @@ impl Cuda {
                 return Err(err("cuDevicePrimaryCtxRetain", r));
             }
             (d.cuCtxSetCurrent)(ctx);
+            let tensor = major * 10 + minor >= 75;
             let ptx = compile((major * 10 + minor) as u32)?;
             let mut module = std::ptr::null_mut();
             let r = (d.cuModuleLoadData)(&mut module, ptx.as_ptr().cast());
@@ -394,9 +585,31 @@ impl Cuda {
             let names = (TYPES
                 .iter()
                 .map(|t| t.1)
-                .map(|n| &*format!("mm_{n}").leak()))
+                .flat_map(|n| ["", "_1", "_4"].map(|k| &*format!("mm_{n}{k}").leak())))
+            .chain(["mm_f32_t", "mm_f16_t", "mm_bf16_t"])
             .chain(
-                mmq.flat_map(|t| [format!("mmq_{}", t.1), format!("mmq_{}_1", t.1)])
+                tensor
+                    .then_some([
+                        "mmq_q8_0_t2",
+                        "mmq_q4_k_t128",
+                        "mm_bf16_h",
+                        "mm_bf16_b",
+                        "mm_q8_0_b",
+                        "attention_h",
+                        "attention_h32",
+                        "sel_mask",
+                    ])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                TYPES
+                    .iter()
+                    .filter(|t| tensor && int_path(t.0) && t.0 != GgmlType::Q6K)
+                    .map(|t| &*format!("mmq_{}_t", t.1).leak()),
+            )
+            .chain(
+                mmq.flat_map(|t| ["", "_1", "_4"].map(|n| format!("mmq_{}{n}", t.1)))
                     .map(|n| &*n.leak()),
             );
             for n in names.chain(OPS) {
@@ -410,9 +623,30 @@ impl Cuda {
             }
             let mut stream = std::ptr::null_mut();
             (d.cuStreamCreate)(&mut stream, 0);
+            let (mut side, mut event, mut behind) = Default::default();
+            (d.cuStreamCreate)(&mut side, 0);
+            (d.cuEventCreate)(&mut event, 0);
+            if (d.cuMemHostAlloc)(&mut behind, SIDE, 0) != 0 {
+                behind = std::ptr::null_mut();
+            }
+            let (mut feed, mut fed, mut ring) = Default::default();
+            (d.cuStreamCreate)(&mut feed, 0);
+            (d.cuEventCreate)(&mut fed, 0);
+            let (mut t0, mut t1) = Default::default();
+            (d.cuEventCreate)(&mut t0, 0);
+            (d.cuEventCreate)(&mut t1, 0);
+            if (d.cuMemHostAlloc)(&mut ring, FEED, 0) != 0 {
+                ring = std::ptr::null_mut();
+            }
             let mut stage = std::ptr::null_mut();
             if (d.cuMemHostAlloc)(&mut stage, STAGE, 0) != 0 {
                 stage = std::ptr::null_mut();
+            }
+            // Taken once, not beside each matrix: an odd size would take the
+            // matrix another page of VRAM, which the expert slots count on.
+            let mut maxes = 0;
+            if (d.cuMemAlloc_v2)(&mut maxes, 4 * MAXES) != 0 {
+                maxes = 0;
             }
             let (mut free, mut total) = (0, 0);
             (d.cuMemGetInfo_v2)(&mut free, &mut total);
@@ -421,30 +655,65 @@ impl Cuda {
                 .and_then(|v| v.parse::<f64>().ok())
                 .map_or(free.saturating_sub(512 << 20), |g| (g * 1e9) as usize);
             let bytes = align(expert_bytes) + 3 * 256;
-            let max = usable.saturating_sub(trunk_bytes + HEADROOM) / bytes.max(1);
+            let room = usable.saturating_sub(trunk_bytes + HEADROOM);
+            // ponytail: all the large experts, up to 1/8 of the room; share
+            // one byte budget if a model has more of them than fit there.
+            let (big_from, big_bytes, big_max) = big.map_or((usize::MAX, 0, 0), |(l, b, n)| {
+                let b = align(b) + 3 * 256;
+                (l, b, n.min(room / 8 / b))
+            });
+            let max = (room - big_max * big_bytes) / bytes.max(1);
             eprintln!(
-                "cuda: {name} (sm_{major}{minor}), {:.1} of {:.1} GB free; room for {max} experts ({:.1} GB)",
+                "cuda: {name} (sm_{major}{minor}), {:.1} of {:.1} GB free; room for {} experts ({:.1} GB)",
                 free as f64 / 1e9,
                 total as f64 / 1e9,
-                (max * bytes) as f64 / 1e9
+                max + big_max,
+                (max * bytes + big_max * big_bytes) as f64 / 1e9
             );
-            Ok(Self {
+            let pool = |max, bytes| Slots {
+                max,
+                most: max,
+                bytes,
+                ..Default::default()
+            };
+            let gpu = Self {
+                allocs: AtomicUsize::new(0),
+                runs: Mutex::new(HashMap::new()),
+                prompt: AtomicBool::new(false),
                 d,
                 ctx,
                 stream,
+                side: (side, event, behind as usize),
                 funcs,
                 pool: Arc::default(),
                 stage: Mutex::new((stage as usize, 0)),
+                feed: (feed, fed, Mutex::new((ring as usize, 0))),
+                rates: Mutex::default(),
+                timing: (t0, t1, Mutex::new(0)),
+                #[cfg(test)]
+                deny: Default::default(),
+                ahead: Mutex::default(),
+                copying: Mutex::default(),
+                stop: AtomicBool::new(false),
+                shared_q: Mutex::new(None),
                 st: Mutex::new(St {
-                    slots: Slots {
-                        max,
-                        bytes,
-                        ..Default::default()
-                    },
+                    slots: [pool(max, bytes), pool(big_max, big_bytes)],
+                    big_from,
                     ..Default::default()
                 }),
                 name,
-            })
+                tensor,
+                sms: sms as usize,
+                maxes,
+            };
+            // Before the trunk fills VRAM: the MTP block computes last, and a
+            // few MB short sent its experts to the CPU on a first prompt.
+            {
+                let mut st = gpu.st.lock().unwrap();
+                let s = &mut st.slots[1];
+                while gpu.grow(s, s.max) {}
+            }
+            Ok(gpu)
         }
     }
 
@@ -471,63 +740,221 @@ impl Cuda {
         self.ok(unsafe { (self.d.cuStreamSynchronize)(self.stream) }, "sync");
     }
 
+    /// cuMemAlloc, or None when VRAM is full.
+    /// Tests: at most `max` expert slots, grown `step` at a time, so VRAM is
+    /// held in several chunks.
+    #[cfg(test)]
+    pub(crate) fn test_slots(&self, max: usize, step: usize) {
+        let s = &mut self.st.lock().unwrap().slots[0];
+        (s.max, s.most) = (max, max);
+        while s.all.len() < max && self.grow(s, (s.all.len() + step).min(max)) {}
+    }
+
+    /// Tests: fail the next `n` allocations, after dropping the idle buffers
+    /// so that there are some.
+    #[cfg(test)]
+    pub(crate) fn test_full(&self, n: usize) {
+        self.join_copy();
+        self.drain(0);
+        self.deny.store(n, Ordering::Relaxed);
+    }
+
     /// `bytes` of fresh device memory, or None when the GPU has no room.
     fn alloc_raw(&self, bytes: usize) -> Option<u64> {
         self.bind();
         let mut p = 0;
-        if unsafe { (self.d.cuMemAlloc_v2)(&mut p, bytes) } == 0 {
-            return Some(p);
-        }
-        // Give pooled buffers back and try once more.
-        self.sync();
-        for (_, v) in self.pool.lock().unwrap().drain() {
-            for p in v {
-                let _ = unsafe { (self.d.cuMemFree_v2)(p) };
-            }
+        self.allocs.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if self.deny.load(Ordering::Relaxed) > 0 {
+            self.deny.fetch_sub(1, Ordering::Relaxed);
+            return None;
         }
         (unsafe { (self.d.cuMemAlloc_v2)(&mut p, bytes) } == 0).then_some(p)
     }
 
-    /// `bytes` of device memory for a long-lived use, making room by giving
-    /// up expert slots if needed.
+    /// Free the pool's idle buffers of `from` bytes or more.
+    fn drain(&self, from: usize) {
+        // The side stream's copies too: they read pool buffers.
+        self.sync();
+        if self.side.2 != 0 {
+            self.ok(unsafe { (self.d.cuStreamSynchronize)(self.side.0) }, "sync");
+        }
+        for (_, v) in self
+            .pool
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|c| *c.0 >= from)
+        {
+            for p in v.drain(..) {
+                let _ = unsafe { (self.d.cuMemFree_v2)(p) };
+            }
+        }
+    }
+
+    /// `bytes` of device memory. Once the experts have taken all of VRAM, give
+    /// up as many slots as it needs and no more: the pool keeps what it holds,
+    /// so steady decoding stops allocating. Only with no slot left to give are
+    /// its idle buffers freed.
     fn alloc_keep(&self, st: &mut St, bytes: usize) -> Option<u64> {
+        if let Some(p) = self.alloc_raw(bytes) {
+            return Some(p);
+        }
+        self.sync();
+        // A chunk given up below may hold slots that `prefetch` is filling.
+        // Without `stop` it sends them all: nothing unsent stays in the map.
+        self.join_copy();
+        self.ok(unsafe { (self.d.cuStreamSynchronize)(self.feed.0) }, "sync");
         loop {
+            // Counted, not asked of the driver: what is freed stays in its
+            // heaps, where the next allocations come from.
+            let mut freed = 0;
+            while freed < bytes {
+                let Some(n) = self.shed(st) else {
+                    self.drain(0);
+                    return self.alloc_raw(bytes);
+                };
+                freed += n;
+            }
             if let Some(p) = self.alloc_raw(bytes) {
                 return Some(p);
             }
-            let s = &mut st.slots;
+        }
+    }
+
+    /// A slot: a free one, else the least recently used one's that the latest
+    /// call does not use, its expert back to RAM. `pass`: the key to go out
+    /// first again when it took another's place.
+    /// Also returns the expert that had the slot.
+    fn take_slot(
+        &self,
+        s: &mut Slots,
+        load: Load,
+        pass: Option<Key>,
+        victims: &mut Victims,
+    ) -> Option<(u64, Option<(Key, Entry)>)> {
+        if s.free.is_empty() && s.all.len() < s.max && !self.grow(s, s.max) {
+            s.max = s.all.len();
+        }
+        if let Some(slot) = s.free.pop() {
+            return Some((slot, None));
+        }
+        // Those that the latest call does not use, the longest unused last.
+        let list = victims.get_or_insert_with(|| {
+            let old = s.map.iter().filter(|e| (e.1).1 < s.tick);
+            let mut list: Vec<(u64, Key)> = old.map(|(&k, v)| (v.1, k)).collect();
+            // By use only: ties in key order would go a layer after another,
+            // the order in which the next token wants them back.
+            list.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+            list
+        });
+        let k = list.pop()?.1;
+        let old = s.map.remove(&k)?;
+        let (slot, _, sh) = old;
+        load.give(k, |i, b| {
+            let o = sh[..i].iter().map(|m| align(m.bytes()) as u64).sum::<u64>();
+            self.read_into(slot + o, b);
+        });
+        s.passing.extend(pass);
+        Some((slot, Some((k, old))))
+    }
+
+    /// More slots in one allocation: cuMemAlloc rounds each up to 2 MB, a
+    /// tenth and more of an expert. False when there are as many as `max` or
+    /// VRAM is full.
+    fn grow(&self, s: &mut Slots, max: usize) -> bool {
+        // No bytes: the large pool of a model without large experts.
+        let n = (CHUNK / s.bytes.max(1))
+            .max(1)
+            .min(max.saturating_sub(s.all.len()));
+        if n == 0 {
+            return false;
+        }
+        let Some(p) = self.alloc_raw(n * s.bytes) else {
+            return false;
+        };
+        let slots = (0..n as u64).map(|i| p + i * s.bytes as u64);
+        s.all.extend(slots.clone());
+        s.free.extend(slots);
+        s.chunks.push((p, p + (n * s.bytes) as u64));
+        true
+    }
+
+    /// Give up one chunk of expert slots and return its size; None when there
+    /// is none to give. The stream must be idle.
+    fn shed(&self, st: &mut St) -> Option<usize> {
+        let (s, i) = st.slots.iter_mut().find_map(|s| {
             // Not the experts of the latest call: its kernels may still be queued.
             let now = s.tick;
-            let victim = s.free.pop().or_else(|| {
-                let k = *s
-                    .map
-                    .iter()
-                    .filter(|e| (e.1).1 < now)
-                    .min_by_key(|e| (e.1).1)?
-                    .0;
-                s.map.remove(&k).map(|v| v.0)
+            let used: Vec<u64> = s.map.values().filter(|v| v.1 >= now).map(|v| v.0).collect();
+            let i = (0..s.chunks.len()).rev().find(|&i| {
+                let (a, b) = s.chunks[i];
+                !used.iter().any(|&p| a <= p && p < b)
             })?;
-            s.all.retain(|&p| p != victim);
-            s.max = s.all.len();
-            self.sync();
-            let _ = unsafe { (self.d.cuMemFree_v2)(victim) };
+            Some((s, i))
+        })?;
+        let (a, b) = s.chunks.remove(i);
+        let inside = |p: u64| a <= p && p < b;
+        s.map.retain(|_, v| !inside(v.0));
+        s.all.retain(|&p| !inside(p));
+        s.free.retain(|&p| !inside(p));
+        s.max = s.all.len();
+        let _ = unsafe { (self.d.cuMemFree_v2)(a) };
+        Some((b - a) as usize)
+    }
+
+    /// A batch of `t` tokens starts.
+    pub fn batch(&self, t: usize) {
+        if t > 16 {
+            self.prompt.store(true, Ordering::Relaxed);
+        } else if self.prompt.swap(false, Ordering::Relaxed) {
+            self.end_prompt();
         }
+    }
+
+    /// The prompt's chunks are over: free its large buffers and take the slots
+    /// it borrowed back. Only here, never on a miss.
+    fn end_prompt(&self) {
+        self.drain(BIG);
+        let mut st = self.st.lock().unwrap();
+        // The large experts first: they are few.
+        for s in st.slots.iter_mut().rev() {
+            while self.grow(s, s.most) {}
+            s.max = s.all.len();
+        }
+    }
+
+    /// Calls of cuMemAlloc so far.
+    pub fn allocations(&self) -> usize {
+        self.allocs.load(Ordering::Relaxed)
     }
 
     /// A zeroed device buffer of at least `bytes` bytes.
     pub fn buf(&self, bytes: usize) -> DevBuf {
-        let class = bytes.max(256).next_power_of_two();
+        let b = self.scratch(bytes);
+        self.bind();
+        self.ok(
+            unsafe { (self.d.cuMemsetD8Async)(b.ptr, 0, b.class, self.stream) },
+            "memset",
+        );
+        b
+    }
+
+    /// A device buffer of at least `bytes` bytes holding old values: only for
+    /// one that is written before it is read. A memset is a driver call, and a
+    /// decode token takes thousands of buffers.
+    pub fn scratch(&self, bytes: usize) -> DevBuf {
+        // Eight classes to each power of two: at most 1/8 of a buffer unused.
+        let step = (bytes.max(4096).next_power_of_two() / 16).max(256);
+        let class = bytes.max(1).next_multiple_of(step);
         let reused = self.pool.lock().unwrap().get_mut(&class).and_then(Vec::pop);
         // Short of memory: give up expert slots (they refill from RAM).
         let ptr = reused
+            // Without the lock, which a caller may hold; with it only once
+            // VRAM is full.
             .or_else(|| self.alloc_raw(class))
             .or_else(|| self.alloc_keep(&mut self.st.lock().unwrap(), class))
             .unwrap_or_else(|| panic!("cuda: out of memory for {class} bytes"));
-        self.bind();
-        self.ok(
-            unsafe { (self.d.cuMemsetD8Async)(ptr, 0, class, self.stream) },
-            "memset",
-        );
         DevBuf {
             ptr,
             class,
@@ -560,6 +987,83 @@ impl Cuda {
         self.ok(r, "copy to GPU");
     }
 
+    /// `put` of many pieces: they are copied into the pinned ring on all
+    /// threads, which is what a long prompt's experts wait for.
+    pub fn put_many(&self, pieces: &[(u64, &[u8])]) {
+        self.put_through(pieces, &self.stage, STAGE, self.stream);
+    }
+
+    /// `put_many` through the pinned `ring` of `size` bytes, on `stream`.
+    fn put_through(
+        &self,
+        mut pieces: &[(u64, &[u8])],
+        ring: &Mutex<(usize, usize)>,
+        size: usize,
+        stream: P,
+    ) -> usize {
+        use rayon::prelude::*;
+        self.bind();
+        // Not the main thread's own uploads: it has the next kernels to
+        // launch, and would wait here instead.
+        let paced = stream == self.feed.0 && std::thread::current().name() == Some("feed");
+        while let Some(&(dst, first)) = pieces.first() {
+            let mut stage = ring.lock().unwrap();
+            if stage.0 == 0 || first.len() > size / 4 {
+                drop(stage);
+                self.put(dst, first);
+                pieces = &pieces[1..];
+                continue;
+            }
+            // As many as fit in what is left of the ring.
+            let mut at = Vec::new();
+            let mut end = stage.1;
+            for (_, p) in pieces {
+                let batch = end - stage.1;
+                if end + p.len() > size || at.len() >= 64 || paced && batch >= PACE {
+                    break;
+                }
+                at.push(stage.0 + end);
+                end += align(p.len());
+            }
+            if paced {
+                // Whole experts a batch: three pieces each.
+                at.truncate(at.len() / 3 * 3);
+                end = at
+                    .len()
+                    .checked_sub(1)
+                    .map_or(stage.1, |i| at[i] - stage.0 + align(pieces[i].1.len()));
+            }
+            if at.is_empty() {
+                self.ok(unsafe { (self.d.cuStreamSynchronize)(stream) }, "sync");
+                stage.1 = 0;
+                continue;
+            }
+            let (now, rest) = pieces.split_at(at.len());
+            now.par_iter().zip(&at).for_each(|((_, p), &a)| {
+                // SAFETY: `a` is this piece's own part of the pinned ring.
+                unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), a as *mut u8, p.len()) };
+            });
+            // Only once the batch before has landed: the GPU copies in the
+            // order it was asked, so what the main stream sends to the GPU
+            // meanwhile waits for one batch, not for all of them.
+            if paced {
+                self.ok(unsafe { (self.d.cuStreamSynchronize)(stream) }, "sync");
+                if self.stop.load(Ordering::Relaxed) {
+                    return pieces.len();
+                }
+            }
+            for (&(dst, p), &a) in now.iter().zip(&at) {
+                let r = unsafe {
+                    (self.d.cuMemcpyHtoDAsync_v2)(dst, (a as *const u8).cast(), p.len(), stream)
+                };
+                self.ok(r, "copy to GPU");
+            }
+            stage.1 = end;
+            pieces = rest;
+        }
+        0
+    }
+
     /// Copy `bytes` from device address `src` to `dst` on the stream.
     pub fn copy_d2d(&self, dst: u64, src: u64, bytes: usize) {
         if bytes == 0 {
@@ -572,7 +1076,7 @@ impl Cuda {
 
     /// A new device buffer holding `data`.
     pub fn upload<T: Copy>(&self, data: &[T]) -> DevBuf {
-        let b = self.buf(size_of_val(data));
+        let b = self.scratch(size_of_val(data));
         self.put(b.ptr, data);
         b
     }
@@ -591,6 +1095,32 @@ impl Cuda {
         let mut out = vec![0.0f32; n];
         self.read_into(src, bytemuck_mut(&mut out));
         out
+    }
+
+    /// Start a `read` of `n` f32 that work launched after it does not delay:
+    /// it is copied on a side stream once the work so far is done. False when
+    /// it cannot (too big). One at a time; `finish_read` takes the values.
+    // No lock: the model runs one batch at a time (the server holds its engine).
+    pub fn start_read(&self, src: u64, n: usize) -> bool {
+        let (side, event, buf) = self.side;
+        if buf == 0 || n == 0 || 4 * n > SIDE {
+            return false;
+        }
+        self.bind();
+        unsafe {
+            self.ok((self.d.cuEventRecord)(event, self.stream), "event");
+            self.ok((self.d.cuStreamWaitEvent)(side, event, 0), "wait event");
+            let r = (self.d.cuMemcpyDtoHAsync_v2)((buf as *mut u8).cast(), src, 4 * n, side);
+            self.ok(r, "copy from GPU");
+        }
+        true
+    }
+
+    pub fn finish_read(&self, n: usize) -> Vec<f32> {
+        self.bind();
+        self.ok(unsafe { (self.d.cuStreamSynchronize)(self.side.0) }, "sync");
+        // SAFETY: the copy of `start_read` is done and filled `n` values.
+        unsafe { std::slice::from_raw_parts(self.side.2 as *const f32, n) }.to_vec()
     }
 
     /// `out.len()` bytes from `src`, waiting for them.
@@ -633,9 +1163,26 @@ impl Cuda {
         if let Some(w) = st.weights.get(&key) {
             return *w;
         }
+        // The big half tile's scale needs the largest weight: found on the GPU,
+        // into a word of `maxes`.
+        let step = match m.ty {
+            GgmlType::Q8_0 if self.tensor => 34,
+            GgmlType::BF16 if self.tensor => 2,
+            _ => 0,
+        };
         let p = self.alloc_keep(&mut st, m.data.len());
         if let Some(p) = p {
             self.put(p, m.data);
+            let at = st.scales.len();
+            if let Some(n) = m.data.len().checked_div(step)
+                && self.maxes != 0
+                && at < MAXES
+            {
+                let mx = self.maxes + 4 * at as u64;
+                self.put(mx, &[0u32]);
+                self.max16(p, n, step, mx);
+                st.scales.insert(p, mx);
+            }
         }
         st.weights.insert(key, p);
         p
@@ -643,14 +1190,91 @@ impl Cuda {
 
     /// The GPU copy of a small f32 tensor named `key`, made by `f` on first use.
     pub fn consts(&self, key: &str, f: impl FnOnce() -> Vec<f32>) -> u64 {
-        let mut st = self.st.lock().unwrap();
-        if let Some(b) = st.consts.get(key) {
+        if let Some(b) = self.st.lock().unwrap().consts.get(key) {
             return b.ptr;
         }
+        // Uploaded without the lock: `scratch` takes it when VRAM is full.
         let b = self.upload(&f());
-        let p = b.ptr;
-        st.consts.insert(key.to_string(), b);
-        p
+        self.st
+            .lock()
+            .unwrap()
+            .consts
+            .entry(key.to_string())
+            .or_insert(b)
+            .ptr
+    }
+
+    /// The largest of the `n` 16-bit floats at `w`, `step` bytes apart, into the
+    /// zeroed word at `mx`.
+    fn max16(&self, w: u64, n: usize, step: usize, mx: u64) {
+        let a: [Arg; 4] = [w.into(), mx.into(), n.into(), step.into()];
+        self.launch("max16", [4 * self.sms, 1, 1], 256, &a);
+    }
+
+    /// Where `weight` had the matrix at `w` measured. Its own function, so the
+    /// lock does not outlive the look-up.
+    fn weight_scale(&self, w: u64) -> Option<u64> {
+        self.st.lock().unwrap().scales.get(&w).copied()
+    }
+
+    /// Whether the tensor core kernels are there.
+    pub fn tensor(&self) -> bool {
+        self.tensor
+    }
+
+    /// Matrices that take `x` while the result is held quantise it once; `x`
+    /// must not change until then.
+    pub fn same_x(&self, x: u64) -> SameX<'_> {
+        *self.shared_q.lock().unwrap() = Some(SharedQ {
+            x,
+            quant: None,
+            half: None,
+        });
+        SameX(self)
+    }
+
+    /// The first `nb` 32-value blocks of `x` as int8.
+    fn quant(&self, x: u64, nb: usize, coarse: bool) -> Quant {
+        let mut shared = self.shared_q.lock().unwrap();
+        let mut slot = shared.as_mut().filter(|s| s.x == x);
+        if let Some((n, c, q)) = slot.as_ref().and_then(|s| s.quant.as_ref())
+            && *n >= nb
+            && *c == coarse
+        {
+            return q.clone();
+        }
+        let q = Arc::new([nb * 32, nb * 4, nb * 4].map(|n| self.scratch(n)));
+        let a: [Arg; 6] = [
+            x.into(),
+            (&q[0]).into(),
+            (&q[1]).into(),
+            (&q[2]).into(),
+            nb.into(),
+            (coarse as u32).into(),
+        ];
+        self.launch("quant_q8", [nb.div_ceil(8), 1, 1], 256, &a);
+        if let Some(s) = slot.take() {
+            s.quant = Some((nb, coarse, q.clone()));
+        }
+        q
+    }
+
+    /// The first `rows` rows of `x` (`cols` wide) in half.
+    fn half(&self, x: u64, rows: usize, cols: usize) -> Half {
+        let mut shared = self.shared_q.lock().unwrap();
+        let mut slot = shared.as_mut().filter(|s| s.x == x);
+        if let Some((n, h)) = slot.as_ref().and_then(|s| s.half.as_ref())
+            && *n >= rows
+        {
+            return h.clone();
+        }
+        let h = Arc::new([rows * cols * 2, rows * 4].map(|n| self.scratch(n)));
+        let a: [Arg; 4] = [x.into(), (&h[0]).into(), (&h[1]).into(), cols.into()];
+        self.launch("to_half", [rows, 1, 1], 256, &a);
+        if let Some(s) = slot.take() {
+            s.half = Some((rows, h.clone()));
+        }
+        h
     }
 
     /// Run kernel `name` on `grid` blocks of `block` threads.
@@ -714,6 +1338,7 @@ impl Cuda {
             [bias.unwrap_or(0), 0],
             ntok,
             ntok,
+            dense_tiled(ntok, m.rows),
             1,
         );
     }
@@ -729,6 +1354,7 @@ impl Cuda {
         [bias, bid]: [u64; 2],
         ntok: usize,
         most: usize,
+        tiled: bool,
         nmat: usize,
     ) {
         let name = TYPES.iter().find(|t| t.0 == m.ty).expect("matrix type").1;
@@ -738,25 +1364,97 @@ impl Cuda {
             row_bytes,
             ..
         } = m;
+        // Fewer registers for one user per matrix (decode) or a few (a draft's
+        // verify): the kernel built for that many is much faster.
+        let (few, nt) = match most {
+            1 => ("_1", 1),
+            2..=4 => ("_4", 4),
+            _ => ("", NT),
+        };
+        // Not for Q6_K: two scales per sub.
+        let tiled = tiled && m.ty != GgmlType::Q6K;
+        // A dense prompt product with a 256 x 128 block for every SM: the big
+        // half tile, one block an SM.
+        if matches!(m.ty, GgmlType::Q8_0 | GgmlType::BF16)
+            && tiled
+            && self.tensor
+            && wtab == 0
+            && off == 0
+            && idx.is_none()
+            && cols % 64 == 0
+            && rows.div_ceil(256) * ntok.div_ceil(128) >= self.sms
+            && let Some(sc) = self.weight_scale(w)
+        {
+            let half = self.half(x, ntok, cols);
+            let [xh, inv] = &*half;
+            self.launch(
+                &format!("mm_{name}_b"),
+                [ntok.div_ceil(128), rows.div_ceil(256), 1],
+                256,
+                &[
+                    w.into(),
+                    0u64.into(),
+                    0u64.into(),
+                    xh.into(),
+                    inv.into(),
+                    0u64.into(),
+                    y.into(),
+                    bias.into(),
+                    bid.into(),
+                    rows.into(),
+                    cols.into(),
+                    row_bytes.into(),
+                    ntok.into(),
+                    sc.into(),
+                ],
+            );
+            return;
+        }
         if int_path(m.ty) {
             // x as int8 per 32 values, then the integer kernel.
-            let nb = xrows * cols / 32;
-            let (q, d, s) = (self.buf(nb * 32), self.buf(nb * 4), self.buf(nb * 4));
-            let a: [Arg; 5] = [x.into(), (&q).into(), (&d).into(), (&s).into(), nb.into()];
-            self.launch("quant_q8", [nb.div_ceil(8), 1, 1], 256, &a);
-            // One user per matrix (decode): the variant with fewer registers.
-            let (one, nt) = if most == 1 { ("_1", 1) } else { ("", NT) };
+            let quant = self.quant(x, xrows * cols / 32, m.ty == GgmlType::Q4K);
+            let [q, d, s] = &*quant;
+            // 128 rows a block, when that still leaves every SM a block: the
+            // same results, the activations read half as often.
+            let wide = m.ty == GgmlType::Q8_0
+                && cols % 128 == 0
+                && rows > 64
+                && rows.div_ceil(128) * most.div_ceil(64) * nmat >= self.sms;
+            // And 128 users a block, past 64 of them.
+            let long = m.ty == GgmlType::Q4K && most > 64;
+            let (few, nt, nr) = if tiled && self.tensor {
+                let t = match (wide, long) {
+                    (true, _) => "_t2",
+                    (_, true) => "_t128",
+                    _ => "_t",
+                };
+                (t, if t == "_t128" { 128 } else { 64 }, 64)
+            } else {
+                (
+                    few,
+                    nt,
+                    8 * if m.ty == GgmlType::Q4K && nt == 4 {
+                        4
+                    } else {
+                        QR
+                    },
+                )
+            };
             self.launch(
-                &format!("mmq_{name}{one}"),
-                [rows.div_ceil(8 * QR), most.div_ceil(nt), nmat],
+                &format!("mmq_{name}{few}"),
+                if few == "_t2" {
+                    [most.div_ceil(64), rows.div_ceil(128), nmat]
+                } else {
+                    [rows.div_ceil(nr), most.div_ceil(nt), nmat]
+                },
                 256,
                 &[
                     w.into(),
                     wtab.into(),
                     off.into(),
-                    (&q).into(),
-                    (&d).into(),
-                    (&s).into(),
+                    q.into(),
+                    d.into(),
+                    s.into(),
                     idx.unwrap_or(0).into(),
                     y.into(),
                     bias.into(),
@@ -769,9 +1467,45 @@ impl Cuda {
             );
             return;
         }
+        // BF16 on tensor cores in half, where it would take the float tile.
+        if m.ty == GgmlType::BF16
+            && tiled
+            && self.tensor
+            && cols % 16 == 0
+            && rows.div_ceil(128) * most.div_ceil(64) * nmat >= self.sms
+        {
+            self.launch(
+                "mm_bf16_h",
+                [most.div_ceil(64), rows.div_ceil(128), nmat],
+                256,
+                &[
+                    w.into(),
+                    wtab.into(),
+                    off.into(),
+                    x.into(),
+                    idx.unwrap_or(0).into(),
+                    y.into(),
+                    bias.into(),
+                    bid.into(),
+                    rows.into(),
+                    cols.into(),
+                    row_bytes.into(),
+                    ntok.into(),
+                ],
+            );
+            return;
+        }
+        // Float weights and many users: the tiled kernel.
+        let (few, nt, nr) = match m.ty {
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 if tiled && cols % 16 == 0 => {
+                ("_t", 64, 64)
+            }
+            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => (few, nt, 8 * FR),
+            _ => (few, nt, 8),
+        };
         self.launch(
-            &format!("mm_{name}"),
-            [rows.div_ceil(8), most.div_ceil(NT), nmat],
+            &format!("mm_{name}{few}"),
+            [rows.div_ceil(nr), most.div_ceil(nt), nmat],
             256,
             &[
                 w.into(),
@@ -826,12 +1560,22 @@ impl Cuda {
         layer: usize,
         ids: &[usize],
         load: Load,
-    ) -> io::Result<Option<(Vec<[u64; 3]>, [Shape; 3])>> {
+        prompt: bool,
+    ) -> io::Result<Option<Resident>> {
         let mut st = self.st.lock().unwrap();
-        let s = &mut st.slots;
+        let pool = (layer >= st.big_from) as usize;
+        let s = &mut st.slots[pool];
         if ids.len() > s.max {
             return Ok(None);
         }
+        // Only now that the kernels reading them are launched: until then they
+        // must count as the latest call's, which `alloc_keep` does not free.
+        for k in std::mem::take(&mut s.passing) {
+            if let Some(v) = s.map.get_mut(&k) {
+                v.1 = 0;
+            }
+        }
+        s.passing = std::mem::take(&mut s.coming);
         s.tick += 1;
         let tick = s.tick;
         let key = |e: usize| (layer as u16, e as u16);
@@ -853,76 +1597,396 @@ impl Cuda {
         .into_iter();
         let mut out = Vec::with_capacity(ids.len());
         let mut shape = None;
-        for &e in ids {
-            let (slot, sh) = if let Some(v) = s.map.get(&key(e)) {
-                s.hits += 1;
-                (v.0, v.2)
-            } else {
-                s.misses += 1;
-                let ex = loaded.next().expect("loaded expert");
-                if !(0..3).all(|i| self.supports(&ex.proj(i))) {
-                    return Ok(None);
-                }
-                let sh: [Shape; 3] = [0, 1, 2].map(|i| ex.proj(i).into());
-                let mut slot = s.free.pop();
-                if slot.is_none() && s.all.len() < s.max {
-                    slot = self.alloc_raw(s.bytes);
-                    match slot {
-                        Some(p) => s.all.push(p),
-                        None => s.max = s.all.len(),
+        // A prompt that needs more experts than VRAM holds would replace all
+        // of them on every pass. What it loads over another expert goes first
+        // out again, so it cycles through a few slots and the rest stay.
+        // New experts are copied all at once, after their slots are known.
+        let mut loaded_to = Vec::new();
+        let mut victims = None;
+        let fits = 'all: {
+            for &e in ids {
+                let (slot, sh) = if let Some(v) = s.map.get(&key(e)) {
+                    s.hits += 1;
+                    (v.0, v.2)
+                } else {
+                    s.misses += 1;
+                    let ex = loaded.next().expect("loaded expert");
+                    if !(0..3).all(|i| self.supports(&ex.proj(i))) {
+                        break 'all false;
                     }
+                    let sh: [Shape; 3] = [0, 1, 2].map(|i| ex.proj(i).into());
+                    let pass = prompt.then(|| key(e));
+                    let Some((slot, _)) = self.take_slot(s, load, pass, &mut victims) else {
+                        break 'all false;
+                    };
+                    loaded_to.push((slot, ex.clone()));
+                    s.map.insert(key(e), (slot, tick, sh));
+                    load.forget(key(e));
+                    (slot, sh)
+                };
+                if *shape.get_or_insert(sh) != sh {
+                    break 'all false;
                 }
-                let slot = slot.or_else(|| {
-                    // Least recently used, not used by this call; back to RAM.
-                    let k = *s
-                        .map
-                        .iter()
-                        .filter(|e| (e.1).1 < tick)
-                        .min_by_key(|e| (e.1).1)?
-                        .0;
-                    let (slot, _, sh) = s.map.remove(&k)?;
-                    load.give(k, |i, b| {
-                        let o = sh[..i].iter().map(|m| align(m.bytes()) as u64).sum::<u64>();
-                        self.read_into(slot + o, b);
-                    });
-                    Some(slot)
-                });
-                let Some(slot) = slot else { return Ok(None) };
-                let mut o = slot;
-                for i in 0..3 {
-                    let p = ex.proj(i).data;
-                    self.put(o, p);
-                    o += align(p.len()) as u64;
-                }
-                s.map.insert(key(e), (slot, tick, sh));
-                load.forget(key(e));
-                (slot, sh)
-            };
-            if *shape.get_or_insert(sh) != sh {
-                return Ok(None);
+                let a = align(sh[0].bytes()) as u64;
+                let b = a + align(sh[1].bytes()) as u64;
+                out.push([slot, slot + a, slot + b]);
             }
-            let a = align(sh[0].bytes()) as u64;
-            let b = a + align(sh[1].bytes()) as u64;
-            out.push([slot, slot + a, slot + b]);
+            true
+        };
+        if !fits {
+            self.await_ahead();
+            self.upload_experts(&loaded_to, false);
+            return Ok(None);
         }
-        Ok(shape.map(|sh| (out, sh)))
+        Ok(shape.map(|sh| (out, sh, loaded_to)))
+    }
+
+    /// Copy experts to their slots; with `aside`, on the feed stream and make
+    /// the main stream wait for them there.
+    /// Invariant: the feed stream is not ordered after the main one, so `aside`
+    /// overwrites an evicted slot at once. That holds only while every caller
+    /// has read this layer's router logits back to the host first: that read
+    /// waits for all earlier kernels, so for all that read the old slot. A
+    /// caller that routes on the GPU must pass `aside` false.
+    fn upload_experts(&self, to: &[(u64, Arc<Expert>)], aside: bool) {
+        let pieces = expert_pieces(to);
+        let aside = aside && !pieces.is_empty() && self.feed.2.lock().unwrap().0 != 0;
+        if aside {
+            self.copy_aside(&pieces);
+            self.await_feed();
+        } else {
+            self.put_many(&pieces);
+        }
+    }
+
+    /// Copy on the feed stream, and record the event after it.
+    /// Returns how many pieces `stop` kept it from sending.
+    fn copy_aside(&self, pieces: &[(u64, &[u8])]) -> usize {
+        let (feed, fed, ring) = &self.feed;
+        let (t0, t1, pending) = &self.timing;
+        self.time_copy();
+        // Small batches tell of latency, not of the rate. One at a time: only
+        // one thread is here at once.
+        let bytes: usize = pieces.iter().map(|p| p.1.len()).sum();
+        let time = bytes >= 16 << 20 && *pending.lock().unwrap() == 0;
+        if time {
+            self.ok(unsafe { (self.d.cuEventRecord)(*t0, *feed) }, "event");
+        }
+        let left = self.put_through(pieces, ring, FEED, *feed);
+        if time {
+            self.ok(unsafe { (self.d.cuEventRecord)(*t1, *feed) }, "event");
+            let unsent: usize = pieces[pieces.len() - left..]
+                .iter()
+                .map(|p| p.1.len())
+                .sum();
+            *pending.lock().unwrap() = bytes - unsent;
+        }
+        self.ok(unsafe { (self.d.cuEventRecord)(*fed, *feed) }, "event");
+        left
+    }
+
+    /// Wait until the thread of `prefetch` has put all its copies on the
+    /// feed stream. It takes no lock but the ring's.
+    fn join_copy(&self) -> Option<(usize, usize, Taken)> {
+        let ahead = self.copying.lock().unwrap().take()?;
+        let unsent = ahead.thread.join().expect("expert copy thread");
+        Some((unsent, ahead.pool, ahead.taken))
+    }
+
+    /// Have `prefetch` send no more, and give the slots of the experts that
+    /// it did not send back to the experts they held, which are still there.
+    pub fn stop_prefetch(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let joined = self.join_copy();
+        self.stop.store(false, Ordering::Relaxed);
+        let Some((unsent, pool, taken)) = joined else {
+            return;
+        };
+        let mut st = self.st.lock().unwrap();
+        let s = &mut st.slots[pool];
+        let mut ahead = self.ahead.lock().unwrap();
+        for &(key, slot, old) in &taken[taken.len() - unsent..] {
+            s.map.remove(&key);
+            s.coming.retain(|&k| k != key);
+            ahead.retain(|&k| k != key);
+            match old {
+                Some((k, entry)) => _ = s.map.insert(k, entry),
+                None => s.free.push(slot),
+            }
+        }
+    }
+
+    /// `await_feed` for what `prefetch` copies: the main stream may then
+    /// write its slots.
+    fn await_ahead(&self) {
+        self.join_copy();
+        self.await_feed();
+    }
+
+    /// Add the timed batch to the copy rate, once it is done.
+    fn time_copy(&self) {
+        let (t0, t1, pending) = &self.timing;
+        let mut bytes = pending.lock().unwrap();
+        if *bytes == 0 {
+            return;
+        }
+        self.bind();
+        let mut ms = 0.0;
+        match unsafe { (self.d.cuEventElapsedTime)(&mut ms, *t0, *t1) } {
+            // Not ready.
+            600 => return,
+            r => self.ok(r, "event time"),
+        }
+        let byte = f64::from(ms) / 1e3 / *bytes as f64;
+        *bytes = 0;
+        let mut rates = self.rates.lock().unwrap();
+        rates.1 = if rates.1 == 0.0 {
+            byte
+        } else {
+            0.8 * rates.1 + 0.2 * byte
+        };
+    }
+
+    /// Make the main stream wait for the copies on the feed stream.
+    fn await_feed(&self) {
+        self.ok(
+            unsafe { (self.d.cuStreamWaitEvent)(self.stream, self.feed.1, 0) },
+            "wait event",
+        );
+    }
+
+    /// Before `layer`'s routes are known, while earlier layers compute: copy
+    /// its experts that are not in VRAM, the most used first, until VRAM
+    /// holds `n` of them. The next `experts` waits for the copies.
+    ///
+    /// The slots they take were last read by earlier calls of `experts`, which
+    /// this layer's router read-back waited for: the latest call's are not
+    /// taken (`take_slot`).
+    ///
+    /// With a CPU split, only those expected to get more tokens than the CPU
+    /// takes less time for than their copy: of the layer's `tokens` (chunk
+    /// tokens times routes), the share that the expert got so far.
+    pub fn prefetch(
+        self: &Arc<Self>,
+        layer: usize,
+        load: Load,
+        n: usize,
+        tokens: usize,
+        split: bool,
+    ) -> io::Result<()> {
+        self.stop_prefetch();
+        // Only from RAM, where eviction needs no copy back.
+        if !load.stays() || self.feed.2.lock().unwrap().0 == 0 {
+            return Ok(());
+        }
+        let (cpu, byte, ..) = *self.rates.lock().unwrap();
+        let mut st = self.st.lock().unwrap();
+        let pool = (layer >= st.big_from) as usize;
+        let St { slots, uses, .. } = &mut *st;
+        let s = &mut slots[pool];
+        let key = |e: usize| (layer as u16, e as u16);
+        let all = load.num_experts();
+        let mut away: Vec<usize> = (0..all).filter(|&e| !s.map.contains_key(&key(e))).collect();
+        let want = n.saturating_sub(all - away.len());
+        away.sort_by_key(|&e| std::cmp::Reverse(uses.get(&key(e)).copied()));
+        away.truncate(want);
+        // Nothing known (a layer's first chunk, no batch timed yet): all.
+        let used = |e: usize| uses.get(&key(e)).copied().unwrap_or(0) as f64;
+        let total: f64 = (0..all).map(used).sum();
+        if split && cpu > 0.0 && byte > 0.0 && total > 0.0 {
+            // The CPU takes `cpu (n + 1)` for an expert's `n` tokens.
+            let least = byte * s.bytes as f64 / cpu - 1.0;
+            away.retain(|&e| used(e) / total * tokens as f64 > least);
+        }
+        drop(st);
+        self.copy_ahead(layer, &away, load, true)
+    }
+
+    /// Start copying `layer`'s experts `away` into slots, on the feed stream.
+    /// `guess`: ahead of the routes, so they go out again first and
+    /// `stop_prefetch` ends it; else all are sent, and stay.
+    fn copy_ahead(
+        self: &Arc<Self>,
+        layer: usize,
+        away: &[usize],
+        load: Load,
+        guess: bool,
+    ) -> io::Result<()> {
+        if away.is_empty() || self.feed.2.lock().unwrap().0 == 0 {
+            return Ok(());
+        }
+        let mut st = self.st.lock().unwrap();
+        let pool = (layer >= st.big_from) as usize;
+        let s = &mut st.slots[pool];
+        let key = |e: usize| (layer as u16, e as u16);
+        let mut to = Vec::with_capacity(away.len());
+        let mut taken = Vec::with_capacity(away.len());
+        let mut victims = None;
+        let mut ahead = self.ahead.lock().unwrap();
+        let before = s.passing.len();
+        for (e, ex) in away.iter().zip(load.get(layer, away)?) {
+            if !(0..3).all(|i| self.supports(&ex.proj(i))) {
+                break;
+            }
+            let pass = guess.then(|| key(*e));
+            let Some((slot, old)) = self.take_slot(s, load, pass, &mut victims) else {
+                break;
+            };
+            let sh: [Shape; 3] = [0, 1, 2].map(|i| ex.proj(i).into());
+            s.map.insert(key(*e), (slot, s.tick, sh));
+            load.forget(key(*e));
+            to.push((slot, ex));
+            taken.push((key(*e), slot, old));
+            ahead.push(key(*e));
+        }
+        if guess {
+            s.coming = s.passing.split_off(before);
+        }
+        let me = self.clone();
+        let copy = std::thread::Builder::new()
+            // Only "feed" is paced, and so stoppable (`put_through`).
+            .name(if guess { "feed" } else { "later" }.into())
+            .spawn(move || me.copy_aside(&expert_pieces(&to)) / 3)?;
+        *self.copying.lock().unwrap() = Some(Ahead {
+            thread: copy,
+            pool,
+            taken,
+        });
+        Ok(())
     }
 
     /// VRAM expert cache (hits, misses, resident experts).
     pub fn expert_stats(&self) -> (u64, u64, usize) {
         let st = self.st.lock().unwrap();
-        (st.slots.hits, st.slots.misses, st.slots.map.len())
+        st.slots.iter().fold((0, 0, 0), |(h, m, n), s| {
+            (h + s.hits, m + s.misses, n + s.map.len())
+        })
     }
 
-    /// Experts `ids` of `layer` on their users: gate and up products, then
-    /// `act`, then down products. `users[i]` lists the rows of `x` routed to
-    /// expert `ids[i]`; experts not in VRAM are read through `load`. With
-    /// `bias` ([gate, up, down] tables), expert `ids[i]` adds row `ids[i]`.
-    /// Returns the outputs, one row per (expert, user) in that order; None
-    /// when an expert has no kernel or there is no room.
+    /// Order a layer's experts for `experts`: those in VRAM, those to copy
+    /// up (both by number of users, so that those of one kernel are together),
+    /// then those for the CPU to compute meanwhile, whose number is returned.
+    /// These are a prompt's missing ones with the fewest tokens, until the
+    /// CPU's time meets the copy time of the rest, and only while the copies
+    /// take longer than the GPU needs for those it holds. `split`: these experts can
+    /// run on this CPU.
+    pub fn plan_experts<T>(
+        &self,
+        layer: usize,
+        ids: &mut Vec<usize>,
+        users: &mut Vec<Vec<T>>,
+        split: bool,
+    ) -> usize {
+        let total: usize = users.iter().map(Vec::len).sum();
+        let (bytes, (mut here, mut away)) = {
+            let mut st = self.st.lock().unwrap();
+            // Halved each long chunk, so an old topic does not decide long.
+            if total >= PROMPT_USERS {
+                st.uses
+                    .iter_mut()
+                    .filter(|e| e.0.0 == layer as u16)
+                    .for_each(|e| *e.1 /= 2);
+            }
+            for (&e, u) in ids.iter().zip(users.iter()) {
+                *st.uses.entry((layer as u16, e as u16)).or_default() += u.len() as u32;
+            }
+            let s = &st.slots[(layer >= st.big_from) as usize];
+            let held = |e: &(usize, Vec<T>)| s.map.contains_key(&(layer as u16, e.0 as u16));
+            let both = ids.drain(..).zip(users.drain(..));
+            (s.bytes, both.partition::<Vec<_>, _>(held))
+        };
+        // Those still being copied ahead last: the others need no wait.
+        let ahead = self.ahead.lock().unwrap().clone();
+        here.sort_by_key(|e| (ahead.contains(&(layer as u16, e.0 as u16)), e.1.len()));
+        away.sort_by_key(|e| e.1.len());
+        let mut cpu = 0;
+        if split && total >= PROMPT_USERS && !away.is_empty() {
+            self.time_copy();
+            let (c, byte, g, _) = *self.rates.lock().unwrap();
+            // Zero until a batch was timed: nothing goes to the CPU then.
+            let copy = byte * bytes as f64;
+            let lead = g * here.iter().map(|e| e.1.len() + GPU_BASE).sum::<usize>() as f64;
+            if c == 0.0 {
+                // The first batch is there to be timed.
+                cpu = away.len().min(rayon::current_num_threads());
+            } else {
+                let (mut work, mut left) = (0.0, away.len() as f64 * copy);
+                for e in &away {
+                    let w = c * (e.1.len() + 1) as f64;
+                    if left <= lead || w >= copy || work + w > left - copy {
+                        break;
+                    }
+                    work += w;
+                    left -= copy;
+                    cpu += 1;
+                }
+            }
+        } else if split && !away.is_empty() {
+            // A reply's miss holds the GPU for its copy, or a core for its
+            // product while the GPU runs the others: the cheaper one. Nothing
+            // timed: the CPU, to time it.
+            self.time_copy();
+            let (_, byte, _, c) = *self.rates.lock().unwrap();
+            let copy = byte * bytes as f64;
+            cpu = away
+                .iter()
+                .take_while(|e| c == 0.0 || c * ((e.1.len() + 1) as f64) < copy)
+                .count();
+            // Only CPU calls time the rate: age it while none runs, so that
+            // one slow sample does not keep the CPU off for good.
+            if cpu == 0 {
+                self.rates.lock().unwrap().3 *= 0.99;
+            }
+        }
+        if split && !away.is_empty() {
+            // The GPU path needs one expert.
+            cpu = cpu.min(here.len() + away.len() - 1);
+        }
+        // Uploaded the most users first: they are the GPU's longest work, so
+        // the first copies to land hide the rest.
+        let mut up = away.split_off(cpu);
+        up.reverse();
+        for (e, u) in here.into_iter().chain(up).chain(away) {
+            ids.push(e);
+            users.push(u);
+        }
+        cpu
+    }
+
+    /// The last `ids` of `experts` on the CPU: `x` is the rows of all, `out`
+    /// gets theirs.
+    fn cpu_group(
+        &self,
+        (layer, ids, prompt): (usize, &[usize], bool),
+        load: Load,
+        users: &[Vec<usize>],
+        (x, cols): (&[f32], usize),
+        out: u64,
+    ) -> io::Result<()> {
+        let start = std::time::Instant::now();
+        let units: usize = users.iter().map(|u| u.len() + 1).sum();
+        let exs = load.get(layer, ids)?;
+        let one = |(ex, u): (&Arc<Expert>, &Vec<usize>)| {
+            let xs: Vec<&[f32]> = u.iter().map(|&t| &x[t * cols..][..cols]).collect();
+            split::forward(ex, &xs)
+        };
+        let outs: Vec<Vec<f32>> = exs.par_iter().zip(users).map(one).collect();
+        let c = start.elapsed().as_secs_f64() / units as f64;
+        let mut rates = self.rates.lock().unwrap();
+        let rate = if prompt { &mut rates.0 } else { &mut rates.3 };
+        *rate = if *rate == 0.0 {
+            c
+        } else {
+            0.8 * *rate + 0.2 * c
+        };
+        drop(rates);
+        self.put(out, &outs.concat());
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn experts(
-        &self,
+        self: &Arc<Self>,
         layer: usize,
         ids: &[usize],
         load: Load,
@@ -930,56 +1994,206 @@ impl Cuda {
         x: u64,
         act: Glu,
         bias: Option<[u64; 3]>,
+        // The last `cpu` experts run on the CPU (`plan_experts`; SwiGLU Q4_K
+        // without bias).
+        cpu: usize,
     ) -> io::Result<Option<DevBuf>> {
+        let gpu = ids.len() - cpu;
         let xrows = users.iter().flatten().max().map_or(0, |&t| t + 1);
-        let Some((ptrs, sh)) = self.resident(layer, ids, load)? else {
+        let total: usize = users.iter().map(Vec::len).sum();
+        // Also when the copies were another layer's: a miss below may take
+        // one of their slots.
+        let ahead = std::mem::take(&mut *self.ahead.lock().unwrap());
+        // Those in VRAM already, when they come first: a prompt runs them while
+        // the rest are copied up.
+        let lead = {
+            let st = self.st.lock().unwrap();
+            let s = &st.slots[(layer >= st.big_from) as usize];
+            let here = |e: &&usize| {
+                let k = (layer as u16, **e as u16);
+                s.map.contains_key(&k) && !ahead.contains(&k)
+            };
+            ids[..gpu].iter().take_while(here).count()
+        };
+        let prompt = total >= PROMPT_USERS;
+        let resident = self.resident(layer, &ids[..gpu], load, prompt);
+        // Not running them here: what comes next may write any slot.
+        if !ahead.is_empty() && !matches!(resident, Ok(Some(_))) {
+            self.await_ahead();
+        }
+        let Some((ptrs, sh, fresh)) = resident? else {
             return Ok(None);
         };
         let (ff, d) = (sh[0].rows, sh[2].rows);
-        let total: usize = users.iter().map(Vec::len).sum();
-        let most = users.iter().map(Vec::len).max().unwrap_or(0);
-        let idx: Vec<u32> = users.iter().flatten().map(|&t| t as u32).collect();
-        let mut off = vec![0u32];
-        for u in users {
-            off.push(off.last().unwrap() + u.len() as u32);
-        }
-        let tab = |i: usize| self.upload(&ptrs.iter().map(|p| p[i]).collect::<Vec<u64>>());
-        let tabs = [tab(0), tab(1), tab(2)];
-        let (idx, off) = (self.upload(&idx), self.upload(&off));
-        let bid = self.upload(&ids.iter().map(|&e| e as u32).collect::<Vec<_>>());
-        let b = |i: usize| bias.map(|t| (t[i], bid.ptr));
-        let (gb, ub, yb) = (
-            self.buf(total * ff * 4),
-            self.buf(total * ff * 4),
-            self.buf(total * d * 4),
-        );
-        let n = ids.len();
-        let xi = Some(idx.ptr);
-        let mm = |i: usize, x: (u64, usize), xi: Option<u64>, y: u64| {
-            self.mm_kernel(
-                sh[i],
-                [0, tabs[i].ptr, off.ptr],
-                x,
-                xi,
-                y,
-                b(i).map_or([0, 0], |(t, i)| [t, i]),
-                0,
-                most,
-                n,
-            )
+        // One set of buffers for both groups: sizes that vary with the split
+        // would pile up in the pool and cost expert slots.
+        let [gb, ub, yb] = [ff, ff, d].map(|w| self.scratch(total * w * 4));
+        let rows: usize = users[..lead].iter().map(Vec::len).sum();
+        // Read before this layer's kernels are queued: a read waits for them.
+        // On the side stream when it fits, so the kernels do not wait for it.
+        let xn = xrows * sh[0].cols;
+        let side = cpu > 0 && self.start_read(x, xn);
+        let xh = (cpu > 0 && !side).then(|| self.read(x, xn));
+        let tables = |r: std::ops::Range<usize>| {
+            self.group_tables(&ptrs[r.clone()], &ids[r.clone()], &users[r])
         };
-        mm(0, (x, xrows), xi, gb.ptr);
-        mm(1, (x, xrows), xi, ub.ptr);
-        self.glu(act, gb.ptr, ub.ptr, total * ff);
-        mm(2, (gb.ptr, total), None, yb.ptr);
+        let run = |r: std::ops::Range<usize>, row: usize, t: &DevBuf| {
+            let (ids, users) = (&ids[r.clone()], &users[r]);
+            let bufs = [gb.at(row * ff), ub.at(row * ff), yb.at(row * d)];
+            self.run_group(sh, ids, users, (x, xrows), act, bias, bufs, t);
+        };
+        if prompt && lead < gpu {
+            // A prompt's misses go up and run in groups. Their tables, and the
+            // lead's, are uploaded before any kernel is queued: an upload behind
+            // kernels would wait for every copy asked for until they end.
+            // The misses in groups by bytes, each launched after its own
+            // copies: `fresh` is in the order of `ids`. Each expert's kernel
+            // goes by its own users, so the groups do not change results.
+            let size = |ex: &Expert| (0..3).map(|i| ex.proj(i).data.len()).sum::<usize>();
+            let bytes: usize = fresh.iter().map(|f| size(&f.1)).sum();
+            let per = bytes.div_ceil((bytes / PART).clamp(1, 4));
+            let (mut from, mut sent, mut next, mut part) = (lead, 0, 0, 0);
+            let mut groups = Vec::new();
+            for (i, ptr) in ptrs.iter().enumerate().take(gpu).skip(lead) {
+                if fresh.get(next).is_some_and(|f| f.0 == ptr[0]) {
+                    part += size(&fresh[next].1);
+                    next += 1;
+                }
+                if (per > 0 && part >= per) || i + 1 == gpu {
+                    groups.push((from..i + 1, sent..next));
+                    (from, sent, part) = (i + 1, next, 0);
+                }
+            }
+            let lead_tables = tables(0..lead);
+            let ready: Vec<DevBuf> = groups.iter().map(|g| tables(g.0.clone())).collect();
+            // Once, when there are enough to tell: the GPU's time for those.
+            let time = lead >= 32 && self.rates.lock().unwrap().2 == 0.0;
+            let start = time.then(|| {
+                self.sync();
+                std::time::Instant::now()
+            });
+            if lead > 0 {
+                run(0..lead, 0, &lead_tables);
+            }
+            if let Some(start) = start {
+                self.sync();
+                let units: usize = users[..lead].iter().map(|u| u.len() + GPU_BASE).sum();
+                self.rates.lock().unwrap().2 = start.elapsed().as_secs_f64() / units as f64;
+            }
+            if !ahead.is_empty() {
+                self.await_ahead();
+            }
+            let mut row = rows;
+            for ((group, copies), t) in groups.into_iter().zip(&ready) {
+                self.upload_experts(&fresh[copies], true);
+                run(group.clone(), row, t);
+                row += users[group].iter().map(Vec::len).sum::<usize>();
+            }
+        } else {
+            if !ahead.is_empty() {
+                self.await_ahead();
+            }
+            self.upload_experts(&fresh, prompt);
+            run(0..gpu, 0, &tables(0..gpu));
+        }
+        if cpu > 0 {
+            let xh = xh.unwrap_or_else(|| self.finish_read(xn));
+            let at: usize = users[..gpu].iter().map(Vec::len).sum();
+            let x = (&xh[..], sh[0].cols);
+            self.cpu_group(
+                (layer, &ids[gpu..], prompt),
+                load,
+                &users[gpu..],
+                x,
+                yb.at(at * d),
+            )?;
+            // A reply's: up to VRAM meanwhile, for their next use.
+            if !prompt && load.stays() {
+                self.stop_prefetch();
+                self.copy_ahead(layer, &ids[gpu..], load, false)?;
+            }
+        }
         Ok(Some(yb))
+    }
+
+    /// The small tables of a group's kernels in VRAM. A group that waits for
+    /// copies needs them before its copies are asked for: an upload from the
+    /// main stream waits for every copy that the GPU has been asked for.
+    fn group_tables(&self, ptrs: &[[u64; 3]], ids: &[usize], users: &[Vec<usize>]) -> DevBuf {
+        let total: usize = users.iter().map(Vec::len).sum();
+        // One upload for all the small tables: the matrices' addresses (a u64
+        // as two words), then the users' rows, where each expert's users
+        // start, and the expert numbers.
+        let n = ids.len();
+        let mut tables: Vec<u32> = Vec::with_capacity(8 * n + total + 1);
+        for i in 0..3 {
+            tables.extend(ptrs.iter().flat_map(|p| [p[i] as u32, (p[i] >> 32) as u32]));
+        }
+        tables.extend(users.iter().flatten().map(|&t| t as u32));
+        let mut end = 0;
+        tables.push(end);
+        for u in users {
+            end += u.len() as u32;
+            tables.push(end);
+        }
+        tables.extend(ids.iter().map(|&e| e as u32));
+        self.upload(&tables)
+    }
+
+    /// The kernels of `experts` for some of them (their `group_tables` in
+    /// `tables`), output to `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_group(
+        &self,
+        sh: [Shape; 3],
+        ids: &[usize],
+        users: &[Vec<usize>],
+        (x, xrows): (u64, usize),
+        act: Glu,
+        bias: Option<[u64; 3]>,
+        [gb, ub, out]: [u64; 3],
+        tables: &DevBuf,
+    ) {
+        let total: usize = users.iter().map(Vec::len).sum();
+        let ff = sh[0].rows;
+        let n = ids.len();
+        let tab = |i: usize| tables.at(2 * n * i);
+        let (idx, off) = (tables.at(6 * n), tables.at(6 * n + total));
+        let bid = tables.at(6 * n + total + n + 1);
+        let b = |i: usize| bias.map(|t| (t[i], bid));
+        let xi = Some(idx);
+        // Experts of one class in a row share a launch.
+        let mm = |i: usize, x: (u64, usize), xi: Option<u64>, y: u64| {
+            let class = |u: &Vec<usize>| expert_class(u.len(), sh[i].rows);
+            let mut z = 0;
+            for run in users.chunk_by(|a, b| class(a) == class(b)) {
+                let at = |p: u64, size: usize| p + (z * size) as u64;
+                self.mm_kernel(
+                    sh[i],
+                    [0, at(tab(i), 8), at(off, 4)],
+                    x,
+                    xi,
+                    y,
+                    b(i).map_or([0, 0], |(t, i)| [t, at(i, 4)]),
+                    0,
+                    run.iter().map(Vec::len).max().unwrap_or(0),
+                    class(&run[0]) >= 3,
+                    run.len(),
+                );
+                z += run.len();
+            }
+        };
+        mm(0, (x, xrows), xi, gb);
+        mm(1, (x, xrows), xi, ub);
+        self.glu(act, gb, ub, total * ff);
+        mm(2, (gb, total), None, out);
     }
 
     /// Each expert's SwiGLU on its users (`users[i]`: rows of `xs` routed to
     /// expert `ids[i]` of `layer`), output per expert, per user; None as for
     /// `experts`.
     pub fn run_experts(
-        &self,
+        self: &Arc<Self>,
         layer: usize,
         ids: &[usize],
         load: Load,
@@ -987,10 +2201,19 @@ impl Cuda {
         xs: &[Vec<f32>],
     ) -> io::Result<Option<Vec<Vec<Vec<f32>>>>> {
         let x = self.upload_rows(xs);
-        let Some(yb) = self.experts(layer, ids, load, users, x.ptr, Glu::SwiGlu, None)? else {
+        let Some(yb) = self.experts(layer, ids, load, users, x.ptr, Glu::SwiGlu, None, 0)? else {
             return Ok(None);
         };
-        let d = self.st.lock().unwrap().slots.map[&(layer as u16, ids[0] as u16)].2[2].rows;
+        let key = (layer as u16, ids[0] as u16);
+        let st = self.st.lock().unwrap();
+        let d = st
+            .slots
+            .iter()
+            .find_map(|s| s.map.get(&key))
+            .expect("resident")
+            .2[2]
+            .rows;
+        drop(st);
         let total: usize = users.iter().map(Vec::len).sum();
         let y = self.read(yb.ptr, total * d);
         let mut rows = y.chunks(d.max(1)).map(<[f32]>::to_vec);
@@ -1040,6 +2263,414 @@ impl From<QMatrix<'_>> for Shape {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn half_attention_matches_float64() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        let mut seed = 5u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fff_ffff;
+            (seed % 2001) as f32 / 1000.0 - 1.0
+        };
+        let (nh, nkv) = (16usize, 2usize);
+        let mut worst = 0.0f64;
+        // The first token alone in a block, a block's edge, many blocks; the
+        // large q sizes give scores tens apart.
+        for (hd, t, pos, size, select) in [
+            (256usize, 17usize, 0usize, 1.0f32, false),
+            (256, 40, 100, 6.0, false),
+            (64, 70, 33, 1e-4, false),
+            (256, 50, 200, 3.0, true),
+        ] {
+            let n = pos + t;
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * size).collect();
+            let k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
+            let v: Vec<f32> = (0..n * nkv * hd)
+                .map(|i| rand() * (1 + i % 7) as f32)
+                .collect();
+            let gate: Vec<f32> = (0..t * nh * 2 * hd).map(|_| rand()).collect();
+            // Selected keys: some chunks none, every token its own.
+            let lists: Vec<Vec<u32>> = (0..t)
+                .map(|i| {
+                    let last = (pos + i) as u32;
+                    let keep = |j: &u32| {
+                        !select
+                            || *j == last
+                            || ((j / 64).is_multiple_of(2) && !(j + i as u32).is_multiple_of(3))
+                    };
+                    (0..=last).filter(keep).collect()
+                })
+                .collect();
+            let (qb, kb, vb, gb) = (g.upload(&q), g.upload(&k), g.upload(&v), g.upload(&gate));
+            let out = g.scratch(t * nh * hd * 4);
+            let words = n.div_ceil(32);
+            let mask = select.then(|| {
+                let sel = g.upload(&lists.concat());
+                let mut off = vec![0u32];
+                lists
+                    .iter()
+                    .for_each(|l| off.push(off.last().unwrap() + l.len() as u32));
+                let off = g.upload(&off);
+                let mask = g.scratch(t * words * 4);
+                g.launch(
+                    "sel_mask",
+                    [t, 1, 1],
+                    256,
+                    &[(&sel).into(), (&off).into(), (&mask).into(), words.into()],
+                );
+                mask
+            });
+            let scale = 1.0 / (hd as f32).sqrt();
+            g.launch(
+                if hd == 256 {
+                    "attention_h32"
+                } else {
+                    "attention_h"
+                },
+                [nkv, t.div_ceil(16), 1],
+                256,
+                &[
+                    (&qb).into(),
+                    (&kb).into(),
+                    (&vb).into(),
+                    (&gb).into(),
+                    (&out).into(),
+                    mask.as_ref().map_or(0, DevBuf::ptr).into(),
+                    words.into(),
+                    hd.into(),
+                    nh.into(),
+                    nkv.into(),
+                    pos.into(),
+                    t.into(),
+                    scale.into(),
+                ],
+            );
+            let out = g.read(out.ptr(), t * nh * hd);
+            for ti in 0..t {
+                for h in 0..nh {
+                    let kvh = h / (nh / nkv);
+                    let row = |x: &[f32], j: usize| x[(j * nkv + kvh) * hd..][..hd].to_vec();
+                    let qr = &q[(ti * nh + h) * hd..][..hd];
+                    let s: Vec<f64> = lists[ti]
+                        .iter()
+                        .map(|&j| {
+                            let kr = row(&k, j as usize);
+                            let dot: f64 = qr
+                                .iter()
+                                .zip(&kr)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                .sum();
+                            dot * f64::from(scale)
+                        })
+                        .collect();
+                    let top = s.iter().copied().fold(f64::MIN, f64::max);
+                    let total: f64 = s.iter().map(|s| (s - top).exp()).sum();
+                    let mut want = vec![0.0f64; hd];
+                    for (&j, s) in lists[ti].iter().zip(&s) {
+                        let p = (s - top).exp() / total;
+                        for (w, v) in want.iter_mut().zip(row(&v, j as usize)) {
+                            *w += p * f64::from(v);
+                        }
+                    }
+                    for (d, want) in want.iter().enumerate() {
+                        let gt = f64::from(gate[ti * nh * 2 * hd + h * 2 * hd + hd + d]);
+                        let want = want / (1.0 + (-gt).exp());
+                        let got = f64::from(out[(ti * nh + h) * hd + d]);
+                        // Of the largest value size there is.
+                        worst = worst.max((got - want).abs() / 7.0);
+                    }
+                }
+            }
+            eprintln!("hd {hd} t {t} pos {pos} select {select}: worst so far {worst:.2e}");
+        }
+        assert!(worst < 5e-3);
+    }
+
+    #[test]
+    fn half_tiles_match_exact_sums() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        let mut seed = 3u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fffffff;
+            seed >> 3
+        };
+        // Partial blocks of rows, users and columns' rounds. Sizes from 1e-6
+        // to 1e3, some rows of zeros.
+        let (rows, cols, users) = (300usize, 336usize, 2600usize);
+        let value = |i: usize, r: u32| {
+            let size = 10f32.powi((i % 10) as i32 - 6);
+            if i % 17 == 5 {
+                0.0
+            } else {
+                (r % 2001) as f32 / 1000.0 * size - size
+            }
+        };
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| {
+                let v = value(i / cols + (i % cols) / 48, rand());
+                f32::from_bits(v.to_bits() & 0xffff_0000)
+            })
+            .collect();
+        let data: Vec<u8> = w
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let x: Vec<f32> = (0..users * cols)
+            .map(|i| value(i / cols + (i % cols) / 40, rand()))
+            .collect();
+        let (wb, xb) = (g.upload(&data), g.upload(&x));
+        let y = g.buf(users * rows * 4);
+        g.launch(
+            "mm_bf16_h",
+            [users.div_ceil(64), rows.div_ceil(128), 1],
+            256,
+            &[
+                wb.ptr.into(),
+                0u64.into(),
+                0u64.into(),
+                xb.ptr.into(),
+                0u64.into(),
+                y.ptr.into(),
+                0u64.into(),
+                0u64.into(),
+                rows.into(),
+                cols.into(),
+                (2 * cols).into(),
+                users.into(),
+            ],
+        );
+        let y = g.read(y.ptr, users * rows);
+        let mut worst = 0.0f64;
+        for u in (0..users).step_by(37).chain([users - 1]) {
+            for r in 0..rows {
+                let terms =
+                    (0..cols).map(|k| f64::from(w[r * cols + k]) * f64::from(x[u * cols + k]));
+                let (sum, size) = terms.fold((0.0, 0.0), |(s, a), t| (s + t, a + t.abs()));
+                let err = (f64::from(y[u * rows + r]) - sum).abs();
+                worst = worst.max(err / size.max(1e-30));
+            }
+        }
+        eprintln!("worst error {worst:.2e} of the sum of magnitudes");
+        assert!(worst < 1e-3);
+    }
+
+    #[test]
+    fn big_tiles_match_exact_sums() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        let mut seed = 5u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fffffff;
+            seed >> 3
+        };
+        // Partial blocks of rows and users. Row and activation sizes from 1e-4
+        // to 10 (the weights take no scale: they are within half's range).
+        let (rows, cols, users) = (300usize, 448usize, 700usize);
+        let mut value = |i: usize| {
+            let size = 10f32.powi((i % 6) as i32 - 4);
+            (rand() % 2001) as f32 / 1000.0 * size - size
+        };
+        let x: Vec<f32> = (0..users * cols)
+            .map(|i| value(i / cols + (i % cols) / 40))
+            .collect();
+        let bf: Vec<f32> = (0..rows * cols)
+            .map(|i| f32::from_bits(value(i / cols).to_bits() & 0xffff_0000))
+            .collect();
+        let bf_data: Vec<u8> = bf
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        // Q8_0: a block's scale (f16) and 32 int8.
+        let scales = [(0x068eu16, 1e-4f32), (0x1419, 1e-3), (0x211f, 1e-2)];
+        let (mut q_data, mut q8) = (Vec::new(), Vec::new());
+        for i in 0..rows * cols / 32 {
+            let (h, _) = scales[i % 3];
+            let d = ((h & 1023) as f32 + 1024.0) * 2f32.powi(i32::from(h >> 10) - 25);
+            q_data.extend(h.to_le_bytes());
+            for k in 0..32 {
+                let q = ((i * 31 + k * 7) % 255) as u8 as i8;
+                q_data.push(q as u8);
+                q8.push(d * f32::from(q));
+            }
+        }
+        let xb = g.upload(&x);
+        // Weights far above half's range, and scales down in f16's subnormals.
+        let large: Vec<f32> = bf.iter().map(|v| v * 8192.0).collect();
+        let large_data: Vec<u8> = large
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let small = [17u16, 34, 168];
+        let (mut s_data, mut s8) = (q_data.clone(), q8.clone());
+        for (i, block) in s_data.chunks_mut(34).enumerate() {
+            block[..2].copy_from_slice(&small[i % 3].to_le_bytes());
+            let d = f32::from(small[i % 3]) * 2f32.powi(-24);
+            for (v, &q) in s8[32 * i..][..32].iter_mut().zip(&block[2..]) {
+                *v = d * f32::from(q as i8);
+            }
+        }
+        for (name, ty, w, data, row_bytes) in [
+            ("mm_bf16_b", GgmlType::BF16, &bf, &bf_data, 2 * cols),
+            ("mm_bf16_b", GgmlType::BF16, &large, &large_data, 2 * cols),
+            ("mm_q8_0_b", GgmlType::Q8_0, &q8, &q_data, cols / 32 * 34),
+            ("mm_q8_0_b", GgmlType::Q8_0, &s8, &s_data, cols / 32 * 34),
+        ] {
+            let wb = g.upload(data);
+            let y = g.buf(users * rows * 4);
+            let mx = g.upload(&[0u32]);
+            let step = if ty == GgmlType::BF16 { 2 } else { 34 };
+            g.max16(wb.ptr, data.len() / step, step, mx.ptr);
+            let half = g.half(xb.ptr, users, cols);
+            let [xh, inv] = &*half;
+            g.launch(
+                name,
+                [users.div_ceil(128), rows.div_ceil(256), 1],
+                256,
+                &[
+                    wb.ptr.into(),
+                    0u64.into(),
+                    0u64.into(),
+                    xh.into(),
+                    inv.into(),
+                    0u64.into(),
+                    y.ptr.into(),
+                    0u64.into(),
+                    0u64.into(),
+                    rows.into(),
+                    cols.into(),
+                    row_bytes.into(),
+                    users.into(),
+                    (&mx).into(),
+                ],
+            );
+            let y = g.read(y.ptr, users * rows);
+            let mut worst = 0.0f64;
+            for u in (0..users).step_by(13).chain([users - 1]) {
+                for r in 0..rows {
+                    let terms =
+                        (0..cols).map(|k| f64::from(w[r * cols + k]) * f64::from(x[u * cols + k]));
+                    let (sum, size) = terms.fold((0.0, 0.0), |(s, a), t| (s + t, a + t.abs()));
+                    let err = (f64::from(y[u * rows + r]) - sum).abs();
+                    worst = worst.max(err / size.max(1e-30));
+                }
+            }
+            eprintln!("{name}: worst error {worst:.2e} of the sum of magnitudes");
+            assert!(worst < 1e-3);
+        }
+    }
+
+    #[test]
+    fn long_q4k_tiles_round_alike() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        let (rows, cols) = (200usize, 512usize);
+        let data: Vec<u8> = (0..rows * cols / 256 * 144)
+            .map(|i| match i % 144 {
+                // d and dmin small and finite.
+                1 | 3 => 0x11,
+                _ => (i * 37 % 61) as u8,
+            })
+            .collect();
+        let w = g.upload(&data);
+        // Partial blocks of users: one short of 128, then a few past it.
+        for users in [65usize, 127, 150] {
+            let x: Vec<f32> = (0..users * cols)
+                .map(|i| ((i * 29 % 101) as f32 - 50.0) / 17.0)
+                .collect();
+            let x = g.upload(&x);
+            let run = |name: &str, nt: usize| {
+                let y = g.buf(users * rows * 4);
+                let quant = g.quant(x.ptr, users * cols / 32, true);
+                let [q, d, s] = &*quant;
+                g.launch(
+                    name,
+                    [rows.div_ceil(64), users.div_ceil(nt), 1],
+                    256,
+                    &[
+                        w.ptr.into(),
+                        0u64.into(),
+                        0u64.into(),
+                        q.into(),
+                        d.into(),
+                        s.into(),
+                        0u64.into(),
+                        y.ptr.into(),
+                        0u64.into(),
+                        0u64.into(),
+                        rows.into(),
+                        cols.into(),
+                        (cols / 256 * 144).into(),
+                        users.into(),
+                    ],
+                );
+                let out = g.read(y.ptr, users * rows);
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            let (a, b) = (run("mmq_q4_k_t", 64), run("mmq_q4_k_t128", 128));
+            assert!(a == b, "{users} users");
+        }
+    }
+
+    #[test]
+    fn wide_tiles_round_alike() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        // Partial blocks of rows and users.
+        let (rows, cols, users) = (200usize, 256usize, 150usize);
+        let data: Vec<u8> = (0..rows * cols / 32 * 34)
+            .map(|i| (i * 37 % 61) as u8)
+            .collect();
+        let x: Vec<f32> = (0..users * cols)
+            .map(|i| ((i * 29 % 101) as f32 - 50.0) / 17.0)
+            .collect();
+        let (w, x) = (g.upload(&data), g.upload(&x));
+        let run = |name: &str, grid: [usize; 3]| {
+            let y = g.buf(users * rows * 4);
+            let quant = g.quant(x.ptr, users * cols / 32, false);
+            let [q, d, s] = &*quant;
+            g.launch(
+                name,
+                grid,
+                256,
+                &[
+                    w.ptr.into(),
+                    0u64.into(),
+                    0u64.into(),
+                    q.into(),
+                    d.into(),
+                    s.into(),
+                    0u64.into(),
+                    y.ptr.into(),
+                    0u64.into(),
+                    0u64.into(),
+                    rows.into(),
+                    cols.into(),
+                    (cols / 32 * 34).into(),
+                    users.into(),
+                ],
+            );
+            let out = g.read(y.ptr, users * rows);
+            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        assert_eq!(run("mmq_q8_0_t", [4, 3, 1]), run("mmq_q8_0_t2", [3, 2, 1]));
+    }
+
     use super::*;
 
     /// The kernels compile, where NVRTC is installed (no GPU needed).
@@ -1052,15 +2683,163 @@ mod tests {
         compile(75).unwrap();
     }
 
+    /// The long chunk's recurrence against the per-row one.
     #[test]
-    fn gpu_matches_cpu() {
-        let Some(gpu) = Cuda::new(1 << 20, 0) else {
+    fn dn_rec_tile_matches_dn_rec() {
+        let Some(g) = Cuda::new(1 << 20, None, 0) else {
             eprintln!("no CUDA GPU; skipped");
             return;
         };
-        let (rows, cols) = (40, 512);
-        for (ty, _) in TYPES {
+        let (nk, nv, dk, dv, t) = (2usize, 4usize, 128usize, 128usize, 35usize);
+        let c = 2 * nk * dk + nv * dv;
+        let mut seed = 1u32;
+        let mut rand = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(48271) % 0x7fffffff;
+                    seed as f32 / 0x7fffffff as f32 - 0.5
+                })
+                .collect()
+        };
+        // q and k small, as L2-normalised ones are: else the state blows up.
+        let co: Vec<f32> = rand(t * c).iter().map(|v| v * 0.2).collect();
+        let ba = rand(t * 2 * nv);
+        let (a, bias, ssm) = (rand(nv), rand(nv), rand(nv * dv * dk));
+        let (co, ba, a, bias) = (g.upload(&co), g.upload(&ba), g.upload(&a), g.upload(&bias));
+        let run = |tiled: bool| {
+            let (s, o) = (g.upload(&ssm), g.scratch(t * nv * dv * 4));
+            let gb = g.scratch(2 * t * nv * 4);
+            if tiled {
+                let args = [
+                    (&ba).into(),
+                    (&a).into(),
+                    (&bias).into(),
+                    (&gb).into(),
+                    nv.into(),
+                    t.into(),
+                ];
+                g.launch("dn_gates", [(nv * t).div_ceil(256), 1, 1], 256, &args);
+                let args = [
+                    (&co).into(),
+                    (&gb).into(),
+                    (&s).into(),
+                    (&o).into(),
+                    nk.into(),
+                    nv.into(),
+                    dv.into(),
+                    c.into(),
+                    t.into(),
+                ];
+                g.launch("dn_rec_tile", [nv * dv / 64, 1, 1], 256, &args);
+            } else {
+                let args = [
+                    (&co).into(),
+                    (&ba).into(),
+                    (&s).into(),
+                    (&o).into(),
+                    (&a).into(),
+                    (&bias).into(),
+                    nk.into(),
+                    nv.into(),
+                    dk.into(),
+                    dv.into(),
+                    c.into(),
+                    t.into(),
+                    0u64.into(),
+                ];
+                g.launch("dn_rec", [(nv * dv).div_ceil(4), 1, 1], 128, &args);
+            }
+            (g.read(o.ptr(), t * nv * dv), g.read(s.ptr(), ssm.len()))
+        };
+        let (want, got) = (run(false), run(true));
+        for (w, g) in [(&want.0, &got.0), (&want.1, &got.1)] {
+            for (x, y) in w.iter().zip(g) {
+                assert!((x - y).abs() < 1e-4 * (1.0 + x.abs()), "{x} vs {y}");
+            }
+        }
+    }
+
+    /// An expert takes the tiled kernel or not by its users: same bits.
+    #[test]
+    fn q4k_kernels_round_alike() {
+        let Some(g) = Cuda::new(1 << 20, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let mut st = 7u32;
+        let mut rand = move || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        for (rows, cols) in [(104, 2048), (264, 512)] {
+            let data: Vec<u8> = (0..rows * cols / 256 * 144)
+                .map(|i| match i % 144 {
+                    // d and dmin small and finite.
+                    1 | 3 => 0x20,
+                    _ => (rand() >> 8) as u8,
+                })
+                .collect();
+            let m = QMatrix::new(GgmlType::Q4K, rows, cols, &data);
+            let w = g.upload(&data);
+            let x: Vec<f32> = (0..70 * cols)
+                .map(|_| (rand() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let x = g.upload(&x);
+            let run = |users: usize, tiled: bool| {
+                let y = g.scratch(users * rows * 4);
+                g.mm_kernel(
+                    (&m).into(),
+                    [w.ptr, 0, 0],
+                    (x.ptr, users),
+                    None,
+                    y.ptr,
+                    [0, 0],
+                    users,
+                    users,
+                    tiled,
+                    1,
+                );
+                g.read(y.ptr, users * rows)
+            };
+            for users in [1, 3, 33, 70] {
+                let (a, b) = (run(users, false), run(users, true));
+                assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert!(a.iter().any(|&v| v != 0.0));
+            }
+        }
+    }
+
+    /// The CPU's product, as the GPU defines it: Q4_K there has one scale per
+    /// 256 activations, so the reference is the dequantised weights times x
+    /// quantised so.
+    fn cpu(m: &QMatrix, x: &[f32], y: &mut [f32]) {
+        if m.ty != GgmlType::Q4K {
+            return m.matvec(x, y);
+        }
+        let x: Vec<f32> = x
+            .chunks(256)
+            .flat_map(|c| {
+                let d = c.iter().fold(0.0f32, |a, v| a.max(v.abs())) / 127.0;
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                c.iter().map(move |v| (v * inv).round() * d)
+            })
+            .collect();
+        m.matvec_f32(&x, y);
+    }
+
+    #[test]
+    fn gpu_matches_cpu() {
+        let Some(gpu) = Cuda::new(1 << 20, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let rows = 104;
+        // 192: a width the Q8_0 tile cannot read as raw rows.
+        for (cols, (ty, _)) in [512, 192].iter().flat_map(|&c| TYPES.map(|t| (c, t))) {
             let (be, bb) = ty.block().unwrap();
+            if cols % be != 0 {
+                continue;
+            }
             let mut st = 5u32;
             let mut data: Vec<u8> = (0..rows * cols / be * bb)
                 .map(|_| {
@@ -1084,19 +2863,47 @@ mod tests {
             // buffer would hand to the next type.
             let data: &'static [u8] = Box::leak(data.into_boxed_slice());
             let m = QMatrix::new(ty, rows, cols, data);
-            let xs: Vec<Vec<f32>> = (0..11)
+            let xs: Vec<Vec<f32>> = (0..337)
                 .map(|t| {
                     (0..cols)
                         .map(|i| ((i * (t + 1)) as f32 * 0.37).sin())
                         .collect()
                 })
                 .collect();
-            for n in [1, 3, 11] {
+            // Two matrices with many users each, as experts in a prompt.
+            let (w, x) = (gpu.upload(data), gpu.upload(&xs.concat()));
+            let wtab = gpu.upload(&[w.ptr; 2]);
+            let off = gpu.upload(&[0u32, 300, 337]);
+            let y = gpu.scratch(rows * 4 * xs.len());
+            gpu.mm_kernel(
+                (&m).into(),
+                [0, wtab.ptr, off.ptr],
+                (x.ptr, xs.len()),
+                None,
+                y.ptr,
+                [0, 0],
+                0,
+                300,
+                true,
+                2,
+            );
+            let got = gpu.read(y.ptr, rows * xs.len());
+            for (x, g) in xs.iter().zip(got.chunks(rows)) {
+                let mut want = vec![0.0; rows];
+                cpu(&m, x, &mut want);
+                for (a, b) in g.iter().zip(&want) {
+                    assert!(
+                        (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
+                        "{ty:?} tiled: {a} vs {b}"
+                    );
+                }
+            }
+            for n in [1, 3, 11, 70, 300] {
                 let got = gpu.matmul(&m, &xs[..n]).unwrap();
                 for (x, g) in xs.iter().zip(&got) {
                     let mut want = vec![0.0; rows];
                     // The CPU's integer path where the GPU uses one.
-                    m.matvec(x, &mut want);
+                    cpu(&m, x, &mut want);
                     let err = g
                         .iter()
                         .zip(&want)
@@ -1123,37 +2930,214 @@ mod bench {
 
     /// Time per one-token product, many matrices in a row:
     /// `cargo test --release --features cuda --lib cuda::bench -- --ignored --nocapture`.
+    /// Rounding of the tiled kernels and of the ones below them (asked for 16
+    /// users at a time) against f64 sums over the same int8 activations: the
+    /// error of each product, over the sum of its terms' magnitudes.
+    #[test]
+    #[ignore]
+    fn tiled_error() {
+        let g = Cuda::new(1 << 20, None, 0).unwrap();
+        let mut st = 7u32;
+        let mut rand = move || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            st >> 8
+        };
+        let experts: &[usize] = &[300, 256, 129, 64, 65, 33, 7, 31];
+        for (ty, rows, cols, users) in [
+            (GgmlType::Q8_0, 260, 2048, &[885][..]),
+            (GgmlType::Q4K, 2048, 512, experts),
+            (GgmlType::Q4K, 512, 2048, experts),
+            (GgmlType::BF16, 260, 8192, &[885]),
+            (GgmlType::F32, 260, 2048, &[885]),
+        ] {
+            let (be, bb) = ty.block().unwrap();
+            let nmat = users.len();
+            let total: usize = users.iter().sum();
+            // Weights of each matrix, with scales of a few hundredths.
+            let data: Vec<Vec<u8>> = (0..nmat)
+                .map(|_| {
+                    let mut d: Vec<u8> = (0..rows * cols / be * bb)
+                        .map(|_| (rand() >> 8) as u8)
+                        .collect();
+                    match ty {
+                        GgmlType::F32 => d.chunks_mut(4).for_each(|b| b[3] = 0x3d),
+                        GgmlType::BF16 => d.chunks_mut(2).for_each(|b| b[1] = 0x3d),
+                        GgmlType::Q8_0 => d.chunks_mut(bb).for_each(|b| b[1] = 0x20 | (b[1] & 3)),
+                        _ => d.chunks_mut(bb).for_each(|b| {
+                            b[1] = 0x20 | (b[1] & 3);
+                            b[3] = 0x24 | (b[3] & 3);
+                        }),
+                    }
+                    d
+                })
+                .collect();
+            // Activations around 1, one in 500 about 100 times that.
+            let x: Vec<f32> = (0..total * cols)
+                .map(|_| {
+                    let v = (rand() % 2001) as f32 / 1000.0 - 1.0;
+                    if rand() % 500 == 0 { v * 100.0 } else { v }
+                })
+                .collect();
+            let ws: Vec<DevBuf> = data.iter().map(|d| g.upload(d)).collect();
+            let ms: Vec<QMatrix> = data
+                .iter()
+                .map(|d| QMatrix::new(ty, rows, cols, d))
+                .collect();
+            let (xb, y) = (g.upload(&x), g.scratch(total * rows * 4));
+            let wtab = g.upload(&ws.iter().map(|w| w.ptr).collect::<Vec<_>>());
+            let mut off = vec![0u32];
+            users
+                .iter()
+                .for_each(|&n| off.push(off[off.len() - 1] + n as u32));
+            let offs = g.upload(&off);
+            let most = *users.iter().max().unwrap();
+            if nmat == 1 {
+                g.mm(&ms[0], ws[0].ptr, xb.ptr, None, total, y.ptr, None);
+            } else {
+                g.mm_kernel(
+                    (&ms[0]).into(),
+                    [0, wtab.ptr, offs.ptr],
+                    (xb.ptr, total),
+                    None,
+                    y.ptr,
+                    [0, 0],
+                    0,
+                    most,
+                    dense_tiled(most, rows),
+                    nmat,
+                );
+            }
+            let tiled = g.read(y.ptr, total * rows);
+            let mut old = Vec::with_capacity(total * rows);
+            for (z, w) in ws.iter().enumerate() {
+                for u in (off[z] as usize..off[z + 1] as usize).step_by(16) {
+                    let n = 16.min(off[z + 1] as usize - u);
+                    let y = g.scratch(n * rows * 4);
+                    g.mm(&ms[z], w.ptr, xb.at(u * cols), None, n, y.ptr, None);
+                    old.extend(g.read(y.ptr, n * rows));
+                }
+            }
+            // x as the kernels see it.
+            let seen: Vec<f64> = if int_path(ty) {
+                x.chunks(32)
+                    .flat_map(|c| {
+                        let sc = c.iter().fold(0.0f32, |a, v| a.max(v.abs())) / 127.0;
+                        let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+                        c.iter().map(move |v| sc as f64 * (v * inv).round() as f64)
+                    })
+                    .collect()
+            } else {
+                x.iter().map(|&v| v as f64).collect()
+            };
+            let mut stat = [[0.0f64; 3]; 2];
+            let mut worst = [(0, 0); 2];
+            let mut w = vec![0.0f32; cols];
+            for z in 0..nmat {
+                for r in 0..rows {
+                    let row = &data[z][r * cols / be * bb..];
+                    for (b, w) in w.chunks_mut(be).enumerate() {
+                        crate::quant::dequant_block(ty, &row[b * bb..], w);
+                    }
+                    for u in off[z] as usize..off[z + 1] as usize {
+                        let (mut sum, mut abs) = (0.0f64, 0.0f64);
+                        for (&w, &x) in w.iter().zip(&seen[u * cols..]) {
+                            sum += w as f64 * x;
+                            abs += (w as f64 * x).abs();
+                        }
+                        for (k, got) in [&tiled, &old].iter().enumerate() {
+                            let e = (got[u * rows + r] as f64 - sum) / abs;
+                            stat[k][0] += e.abs();
+                            stat[k][1] += e;
+                            if e.abs() > stat[k][2] {
+                                stat[k][2] = e.abs();
+                                worst[k] = (r, u);
+                            }
+                        }
+                    }
+                }
+            }
+            let n = (total * rows) as f64;
+            for (k, name) in ["tiled", "old"].iter().enumerate() {
+                let [mean, bias, max] = stat[k];
+                eprintln!(
+                    "{ty:?} {rows}x{cols} {name}: mean {:.2e} bias {:+.2e} max {max:.2e} at {:?}",
+                    mean / n,
+                    bias / n,
+                    worst[k]
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn matvec_time() {
-        let g = Cuda::new(1 << 20, 0).unwrap();
-        for (ty, rows, cols) in [
-            (GgmlType::Q8_0, 12288, 2048),
-            (GgmlType::Q8_0, 2048, 4096),
-            (GgmlType::Q4K, 512, 2048),
-            (GgmlType::Q4K, 2048, 512),
-            (GgmlType::Q6K, 2048, 512),
-            (GgmlType::MXFP4, 2880, 2880),
+        let g = Cuda::new(1 << 20, None, 0).unwrap();
+        // (type, rows, cols, matrices): the shapes of Qwen4-35B-A3B; 8
+        // matrices are a layer's routed experts.
+        let only = std::env::var("BENCH").unwrap_or_default();
+        for (ty, rows, cols, nmat) in [
+            (GgmlType::Q8_0, 12288, 2048, 1),
+            (GgmlType::Q8_0, 2048, 4096, 1),
+            (GgmlType::Q8_0, 512, 2048, 1),
+            (GgmlType::Q8_0, 260, 8192, 1),
+            (GgmlType::Q8_0, 8192, 256, 1),
+            (GgmlType::Q4K, 512, 2048, 8),
+            (GgmlType::Q4K, 2048, 512, 8),
+            (GgmlType::BF16, 260, 8192, 1),
+            (GgmlType::BF16, 8192, 256, 1),
+            (GgmlType::F32, 256, 2048, 1),
         ] {
+            let name = format!("{ty:?} {rows}x{cols}x{nmat}");
+            if !name.contains(&only) {
+                continue;
+            }
             let (be, bb) = ty.block().unwrap();
             let data = vec![0x11u8; rows * cols / be * bb];
             let m = QMatrix::new(ty, rows, cols, &data);
             let w = g.upload(&data);
-            let x = g.upload(&vec![0.5f32; cols * 8]);
-            let y = g.buf(rows * 4 * 8);
-            for ntok in [1, 8] {
-                let n = 200;
+            let wtab = g.upload(&vec![w.ptr; nmat]);
+            for ntok in [1, 2, 4, 8, 39, 885] {
+                // Experts: each matrix has `ntok` users of its own.
+                if nmat > 1 && ntok > 39 {
+                    continue;
+                }
+                let x = g.upload(&vec![0.5f32; cols * ntok * nmat]);
+                let y = g.scratch(rows * 4 * ntok * nmat);
+                let off = g.upload(&(0..=nmat).map(|i| (i * ntok) as u32).collect::<Vec<_>>());
+                let run = || {
+                    if nmat == 1 {
+                        g.mm(&m, w.ptr, x.ptr, None, ntok, y.ptr, None);
+                    } else {
+                        g.mm_kernel(
+                            (&m).into(),
+                            [0, wtab.ptr, off.ptr],
+                            (x.ptr, ntok * nmat),
+                            None,
+                            y.ptr,
+                            [0, 0],
+                            0,
+                            ntok,
+                            dense_tiled(ntok, rows),
+                            nmat,
+                        );
+                    }
+                };
+                run();
                 g.sync();
                 let t = std::time::Instant::now();
-                for _ in 0..n {
-                    g.mm(&m, w.ptr, x.ptr, None, ntok, y.ptr, None);
+                let mut n = 0;
+                while t.elapsed().as_secs_f64() < 0.1 {
+                    (0..4).for_each(|_| run());
+                    g.sync();
+                    n += 4;
                 }
-                g.sync();
                 let dt = t.elapsed().as_secs_f64() / n as f64;
                 eprintln!(
-                    "{ty:?} {rows}x{cols} t={ntok}: {:.1} us, {:.0} GB/s",
-                    dt * 1e6,
-                    data.len() as f64 / dt / 1e9
+                    "{name} t={ntok}: {:.3} ms, {:.0} GB/s, {:.2} TMAC/s",
+                    dt * 1e3,
+                    (data.len() * nmat) as f64 / dt / 1e9,
+                    (rows * cols * ntok * nmat) as f64 / dt / 1e12
                 );
             }
         }

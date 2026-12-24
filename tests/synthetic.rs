@@ -285,7 +285,10 @@ fn build(dir: &Path, split: bool, mtp: bool) -> (PathBuf, Option<PathBuf>) {
             EXPERTS,
             &mut seed,
         );
-        for (n, c, r) in [("gate", D, FF), ("up", D, FF), ("down", FF, D)] {
+        // The MTP block's experts are larger, as published: on CUDA they get
+        // VRAM slots of their own.
+        let ff = if l == LAYERS { 2 * FF } else { FF };
+        for (n, c, r) in [("gate", D, ff), ("up", D, ff), ("down", ff, D)] {
             t.push((
                 format!("{p}.ffn_{n}_exps.weight"),
                 vec![c, r, EXPERTS],
@@ -542,6 +545,52 @@ fn large_batch_matches_512_chunks() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Once tokens of these sizes have been decoded, the pool holds every buffer
+/// they need: no cuMemAlloc (and so no cuMemFree) per token.
+#[cfg(feature = "cuda")]
+#[test]
+fn steady_decode_allocates_nothing() {
+    let dir = tmpdir("allocs");
+    let (path, mtp) = build(&dir, false, true);
+    let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    // Plain decoding, then draft and verify (the MTP model's two expert sizes).
+    for mtp in [None, mtp.as_deref()] {
+        let model = Model::open(&path, mtp, 1 << 30, 2).unwrap();
+        if model.backend() != "cuda" {
+            break;
+        }
+        let mut st = model.new_state();
+        model.forward_batch(&mut st, &tokens, None).unwrap();
+        // From the same state each time, so the sizes are the same.
+        let decode = || {
+            let mut st = st.clone();
+            for &t in &tokens[..8] {
+                if mtp.is_none() {
+                    model.forward(&mut st, t, None).unwrap();
+                    continue;
+                }
+                let d = model.draft(&mut st, t, 3).unwrap();
+                let stop = |_| false;
+                model
+                    .verify(
+                        &mut st,
+                        t,
+                        &d,
+                        &mut |lg| thetaspool::model::argmax(lg),
+                        &stop,
+                    )
+                    .unwrap();
+            }
+        };
+        decode();
+        decode();
+        let warm = model.cuda_allocations();
+        decode();
+        assert_eq!(model.cuda_allocations(), warm, "mtp {}", mtp.is_some());
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn verify_keeps_only_accepted_drafts() {
     let dir = tmpdir("verify");
@@ -578,6 +627,16 @@ fn verify_keeps_only_accepted_drafts() {
             model.forward_batch(&mut st, &tokens[..n], None).unwrap();
             (probe(&st), st.bytes())
         };
+        // A long prompt at once (a GPU may run its MTP block on the rows where
+        // they are) drafts what the same tokens in two short batches do.
+        let mut halves = model.new_state();
+        model
+            .forward_batch(&mut halves, &tokens[..9], None)
+            .unwrap();
+        model
+            .forward_batch(&mut halves, &tokens[9..], None)
+            .unwrap();
+        assert_eq!(fresh(tokens.len()), (probe(&halves), halves.bytes()));
         let mut drafted = 0;
         // (drafts after tokens[9], how many the "trunk" agrees with)
         for (drafts, ok) in [

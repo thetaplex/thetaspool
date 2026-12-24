@@ -9,6 +9,8 @@ All notable changes are recorded here. The format follows
 ### Changed
 
 - Metal: with `--mtp`, Qwen4 replies are 1.7 to 1.9 times faster than in 0.1.4 on an M3 Pro, and 2 to 22% faster without MTP ([measurements](docs/reference/benchmarks/2026-12-24-metal-m3-pro.md)). The MTP block now runs on the GPU in one submission, drafting stops when a draft is unlikely to be accepted, and long contexts share attention work between tokens.
+- CUDA: Qwen4 runs much faster on a T4 than in 0.1.4: prompts of 900 to 4,900 tokens 8 to 13 times, replies 1.5 to 1.8 times, and 7 to 9 times with `--mtp` ([measurements](docs/reference/benchmarks/2026-12-24-cuda-t4.md), ADR 22).
+- CUDA: greedy text can differ from 0.1.4, because the new kernels round differently. The same prompt still gives the same text, with MTP on or off.
 - The expert cache counts its budget in bytes, not in experts, so the larger MTP experts no longer take it over the budget.
 
 ## [0.1.4] - 2026-12-22

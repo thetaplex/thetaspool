@@ -27,7 +27,9 @@ context: |
       On an 8 GB Graviton (CPU, default 4.5 GB cache, 2026-12-14) it lost badly: reply -33..-45%,
       +35% bytes read, agent turns 99.8 vs 84.7 s. Do not retry on small machines.
     - Design decisions are ADRs in docs/adr/NNNN-*.md (Nygard), immutable once accepted.
-    - Code edits are executed by Gemini Neon through `agy`; Claude reviews, builds and tests.
+    - Claude Opus plans, picks the executor, reviews every diff, and runs the tests and benchmarks.
+      Claude Haiku executes small, fully specified edits; Claude Sonnet executes concurrency, SIMD
+      and layer code.
 
 rules:
   proposal:

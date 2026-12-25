@@ -28,9 +28,9 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
 | `--think` | off | Let the model think (default: empty think block) |
 | `--ignore-eos` | off | Meant for benchmarks: never pick an end token, so the reply has exactly `-n` tokens |
-| `--mtp [FILE]` | off | Turn on MTP drafting with the model's draft block: alone, it finds the `mtp-*.gguf` next to the model; with FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`). `--mtp auto` is the same as `--mtp`. |
-| `--draft N` | 3 with `--mtp`, else 0 | Tokens drafted per step; output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
-| `--draft auto` | off | Draft only while it is measured to pay: from the MTP block with `--mtp`, else from text the prompt and reply already hold. Output is unchanged. Applies to greedy replies (`run`, and `serve` at temperature 0); sampled replies of `serve` draft as without it |
+| `--mtp [FILE]` | off | Turn on MTP drafting with the model's draft block: alone, it finds the `mtp-*.gguf` next to the model; with FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`). `--mtp auto` is the same as `--mtp`. `--mtp` alone is the same as `--mtp --draft auto`. |
+| `--draft N` | auto with `--mtp`, else 0 | Fixes the number of tokens drafted per step. `--draft 0` turns drafting off. Output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
+| `--draft auto` | auto with `--mtp`, else off | Draft only while it is measured to pay: from the MTP block with `--mtp`, else from text the prompt and reply already hold. Output is unchanged. Applies to greedy replies (`run`, and `serve` at temperature 0). Sampled `serve` replies draft 3 tokens per step with `--mtp`, and no tokens without it |
 
 Writes the generated text to stdout and statistics to stderr.
 

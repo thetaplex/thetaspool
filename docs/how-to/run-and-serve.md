@@ -186,12 +186,11 @@ against 30.9 GB), and the disk is the limit.
 ./target/release/thetaspool run models/qwen4-35b-a3b --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
-MTP is off by default; `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files; `--mtp FILE` names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
+MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files; `--mtp FILE` names it. `--mtp` alone is the same as `--mtp --draft auto`.
 
-`--draft auto` drafts only while measurements in the reply say that it pays. It
-uses the MTP block with `--mtp`, and otherwise text that the prompt and reply
-already hold. It is off by default, applies to greedy replies and does not change
-the text.
+`--draft auto` drafts only while measurements in the reply say that it pays. With `--mtp`, it uses the MTP block. Without `--mtp`, it uses text that the prompt and reply already hold, and it is off by default. It applies to greedy replies and does not change the text. Sampled `serve` replies draft 3 tokens per step with `--mtp`.
+
+`--draft N` fixes the number of drafted tokens. Without it, `--mtp` drafts as with `--draft auto`. Use `--draft 0` to turn drafting off.
 `serve` takes the same options.
 
 ## Serve an agent

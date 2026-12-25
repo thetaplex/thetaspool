@@ -9,13 +9,14 @@ All notable changes are recorded here. The format follows
 ### Added
 
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
-- `--draft auto` for `run` and `serve`, off by default: greedy replies draft only while it is measured to pay, from the MTP block with `--mtp`, else from text the prompt and reply already hold. The text does not change.
+- `--draft auto` for `run` and `serve`, on with `--mtp` and off without it: greedy replies draft only while it is measured to pay, from the MTP block with `--mtp`, else from text the prompt and reply already hold. The text does not change.
 
 ### Changed
 
 - `--cpu` no longer starts a GPU backend first.
 - On Metal (macOS 15 or later), when all experts stay in RAM, they are kept resident on the GPU once loaded, for faster replies (ADR 35, [measurements](docs/reference/benchmarks/2026-12-26-metal-resident-m3-pro.md)).
-- `--mtp --draft auto` drafts from the start of a reply when all experts stay in RAM, for faster replies.
+- `--mtp` drafts from the start of a reply when all experts stay in RAM, for faster replies.
+- `--mtp` alone is now the same as `--mtp --draft auto`. `--draft 3` gives the earlier fixed count.
 - On Metal, gpt-oss-20b shares key and value loads across eight query heads during generation (ADR 32).
 - With `--mtp`, Qwen updates the draft cache after a prompt or verification without loading or running the draft block's experts for those updates (ADR 31).
 - CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23, except gpt-oss on macOS, ADR 29), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).

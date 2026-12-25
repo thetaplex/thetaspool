@@ -105,6 +105,11 @@ fn die(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+/// Whether drafts follow measurements: `--draft auto`, and the default with an MTP block.
+fn auto_draft(a: &Args, mtp: bool) -> bool {
+    a.flags.get("draft").map_or(mtp, |d| d == "auto")
+}
+
 fn main() {
     let a = Args::parse();
     // `thetaspool list | head` must end quietly, not panic on a closed stdout.
@@ -153,7 +158,7 @@ fn main() {
             let engine = thetaspool::server::Engine::new(model, a.get("states", 3), bt, name)
                 .unwrap_or_else(|e| die(e));
             let mut engine = engine;
-            engine.auto = a.flags.get("draft").is_some_and(|d| d == "auto");
+            engine.auto = auto_draft(&a, engine.model.mtp);
             engine.draft = if engine.model.mtp {
                 a.get("draft", 3)
             } else {
@@ -754,8 +759,8 @@ fn run(path: &Path, a: &Args) {
     );
 
     let n: usize = a.get("n", 128);
-    // `--draft auto` drafts while it pays, with or without an MTP block.
-    let auto = a.flags.get("draft").is_some_and(|d| d == "auto");
+    // `--draft auto`, and the default with `--mtp`, draft while it pays.
+    let auto = auto_draft(a, model.mtp);
     let drafts: usize = if model.mtp { a.get("draft", 3) } else { 0 };
     let is_stop = |t: u32| stop.contains(&t);
     // Under --ignore-eos no stop token is ever picked, so none stops the reply.
@@ -1220,6 +1225,36 @@ mod tests {
             parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"],
             "auto"
         );
+    }
+
+    #[test]
+    fn auto_draft_follows_mtp_unless_draft_is_set() {
+        let parse = |v: &[&str]| {
+            Args::from(
+                v.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        assert!(auto_draft(&parse(&["run", "qwen4", "--mtp"]), true));
+        assert!(auto_draft(
+            &parse(&["run", "qwen4", "--mtp", "--draft", "auto"]),
+            true
+        ));
+        assert!(!auto_draft(
+            &parse(&["run", "qwen4", "--mtp", "--draft", "3"]),
+            true
+        ));
+        assert!(!auto_draft(
+            &parse(&["run", "qwen4", "--mtp", "--draft", "0"]),
+            true
+        ));
+        assert!(!auto_draft(&parse(&["run", "qwen4"]), false));
+        assert!(auto_draft(
+            &parse(&["run", "qwen4", "--draft", "auto"]),
+            false
+        ));
     }
 
     #[test]

@@ -337,9 +337,11 @@ type Cell = Arc<OnceLock<Result<Arc<Expert>, String>>>;
 /// Parts that touch in the file are read together up to this much.
 const JOIN: usize = 4 << 20;
 
-/// Experts read at once by the background load: the drive is at full speed
-/// with two, and each one more is a longer wait for a requested read.
+/// Threads of the background load: the drive is at full speed with two reads,
+/// and each one more is a longer wait for a requested read.
 const BACKGROUND: usize = 4;
+/// Neighbouring experts that one of them claims at a time, at most.
+const RUN: usize = 8;
 
 /// Requested reads queued or running. The background load and a prompt's
 /// guesses start nothing while there are any.
@@ -815,45 +817,74 @@ impl ExpertCache {
             stop: AtomicBool::new(false),
         });
         self.loading = Some(loading.clone());
-        let keys: Arc<Vec<Key>> = Arc::new(
+        // Runs of neighbours of one layer, so that the reads stream: up to
+        // `RUN` experts, or as many as have `JOIN` bytes a part.
+        let part = (self.store.expert_bytes / 3).max(1);
+        let run = (JOIN / part).clamp(1, RUN);
+        let runs: Arc<Vec<Vec<Key>>> = Arc::new(
             (0..self.store.layers.len())
                 .filter(|&l| self.store.has_experts(l))
-                .flat_map(|l| (0..n).map(move |e| (l as u16, e as u16)))
+                .flat_map(|l| {
+                    (0..n)
+                        .step_by(run)
+                        .map(move |a| (a..n.min(a + run)).map(move |e| (l as u16, e as u16)))
+                        .map(Iterator::collect)
+                })
                 .collect(),
         );
         let next = Arc::new(AtomicUsize::new(0));
         for _ in 0..self.io_threads.clamp(1, BACKGROUND) {
-            let (keys, next, loading) = (keys.clone(), next.clone(), loading.clone());
+            let (runs, next, loading) = (runs.clone(), next.clone(), loading.clone());
             let (store, shared) = (self.store.clone(), self.inner.clone());
             let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
             std::thread::spawn(move || {
                 while loading.wait_idle() {
-                    let Some(&key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    let cell: Cell = Arc::default();
-                    {
+                    let reading: Vec<Reading> = {
                         let inner = &mut *shared.lock().unwrap();
-                        // Held: its own read locks and counts it.
-                        let Vacant(slot) = inner.map.entry(key) else {
-                            continue;
-                        };
-                        slot.insert(Entry {
-                            cell: cell.clone(),
-                            last_used: inner.tick,
-                            sweep: 0,
-                            uses: 0,
-                            ahead: Ahead::No,
-                        });
-                        let bytes = store.layer_expert_bytes(key.0 as usize);
-                        inner.bytes += bytes;
-                        inner.loaded_bytes += bytes;
-                    }
+                        run.iter()
+                            .filter_map(|&key| {
+                                // Held: its own read locks and counts it.
+                                let Vacant(slot) = inner.map.entry(key) else {
+                                    return None;
+                                };
+                                let cell: Cell = Arc::default();
+                                slot.insert(Entry {
+                                    cell: cell.clone(),
+                                    last_used: inner.tick,
+                                    sweep: 0,
+                                    uses: 0,
+                                    ahead: Ahead::No,
+                                });
+                                let bytes = store.layer_expert_bytes(key.0 as usize);
+                                inner.bytes += bytes;
+                                inner.loaded_bytes += bytes;
+                                Some(Reading {
+                                    key,
+                                    cell,
+                                    parts: Default::default(),
+                                })
+                            })
+                            .collect()
+                    };
                     let read_now = || activity.iter().for_each(|a| a.read_now());
+                    let done = |r: &Reading| loading.read(r.key, &r.cell);
                     read_now();
-                    fill(&store, key, &cell);
-                    read_now();
-                    loading.read(key, &cell);
+                    if store.direct {
+                        for r in &reading {
+                            fill(&store, r.key, &r.cell);
+                            done(r);
+                            read_now();
+                        }
+                    } else {
+                        let keys: Vec<Key> = reading.iter().map(|r| r.key).collect();
+                        for job in store.jobs(&keys, JOIN) {
+                            store.run_job(&job, &reading, done);
+                        }
+                        read_now();
+                    }
                 }
             });
         }
@@ -2250,7 +2281,7 @@ mod tests {
 
     #[test]
     fn background_load_waits_for_requested_reads() {
-        let mut cache = small_cache("yield", 1, 8, 1 << 20, 1);
+        let mut cache = small_cache("yield", 1, 32, 1 << 20, 1);
         let shared = cache.inner.clone();
         // Holds the background thread before its first claim.
         let inner = shared.lock().unwrap();
@@ -2259,10 +2290,10 @@ mod tests {
         cache.requested.add(1);
         drop(inner);
         // It does not wait for the load.
-        get_soon(&cache, 0, &[7]);
+        get_soon(&cache, 0, &[31]);
         std::thread::sleep(Duration::from_millis(50));
-        // At most the claim made before the request, and the request's.
-        assert!(cache.stats().resident <= 2);
+        // At most the run claimed before the request, and the request's.
+        assert!(cache.stats().resident <= RUN + 1);
         assert!(cache.loading(0));
         cache.requested.done();
         loaded(&cache, 0);

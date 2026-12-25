@@ -660,6 +660,8 @@ impl Gpu {
     }
 
     pub fn batch(&self) -> Batch<'_> {
+        // Read before the command buffer is made.
+        let resident = self.resident.get().is_some();
         autoreleasepool(|_| unsafe {
             let cmd: Id = msg_send![&self.queue, commandBuffer];
             // Concurrent: dispatches may overlap unless separated by `barrier`.
@@ -667,6 +669,7 @@ impl Gpu {
             self.open.fetch_add(1, Ordering::SeqCst);
             Batch {
                 gpu: self,
+                resident,
                 cmd,
                 enc,
                 hold: vec![],
@@ -693,6 +696,9 @@ impl Gpu {
 /// GPU work recorded into one command buffer; `run` submits it and waits.
 pub struct Batch<'g> {
     gpu: &'g Gpu,
+    /// The residency set was on the queue when this batch began. An older
+    /// batch still declares all it reads.
+    resident: bool,
     cmd: Id,
     enc: Id,
     /// Memory the recorded work reads, held until it has run.
@@ -1004,7 +1010,7 @@ impl Batch<'_> {
 
     /// Let this batch's kernels read `w` through its GPU address.
     pub fn reads(&mut self, w: &Wrapped) {
-        if w.resident() {
+        if self.resident && w.resident() {
             return;
         }
         // MTLResourceUsageRead

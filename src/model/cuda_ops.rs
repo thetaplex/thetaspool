@@ -167,26 +167,53 @@ impl Ops for CudaOps<'_> {
             base
         });
         let out = self.new_act(q.t, nh * hd);
-        let sinks = a.sinks.map(|s| self.v(s));
-        self.g.launch(
-            "attn",
-            [nh, q.t, 1],
-            hd.next_multiple_of(32),
-            &[
-                (&q.buf).into(),
-                kp.into(),
-                vp.into(),
-                (&out.buf).into(),
-                sinks.unwrap_or(0).into(),
-                hd.into(),
-                nh.into(),
-                nkv.into(),
-                pos.into(),
-                a.window.into(),
-                (sinks.is_some() as u32).into(),
-                a.scale.into(),
-            ],
-        );
+        let sinks = a.sinks.map(|s| self.v(s)).unwrap_or(0);
+        if q.t > 16 && nh / nkv == 8 && hd.is_multiple_of(32) && self.g.tensor() {
+            // A prompt: K and V are read once for a KV head's 8 query heads.
+            self.g.launch(
+                if hd == 64 {
+                    "attention_oss8"
+                } else {
+                    "attention_oss"
+                },
+                [nkv, q.t.div_ceil(16), 1],
+                256,
+                &[
+                    (&q.buf).into(),
+                    kp.into(),
+                    vp.into(),
+                    (&out.buf).into(),
+                    sinks.into(),
+                    hd.into(),
+                    nh.into(),
+                    nkv.into(),
+                    pos.into(),
+                    q.t.into(),
+                    a.window.into(),
+                    a.scale.into(),
+                ],
+            );
+        } else {
+            self.g.launch(
+                "attn",
+                [nh, q.t, 1],
+                hd.next_multiple_of(32),
+                &[
+                    (&q.buf).into(),
+                    kp.into(),
+                    vp.into(),
+                    (&out.buf).into(),
+                    sinks.into(),
+                    hd.into(),
+                    nh.into(),
+                    nkv.into(),
+                    pos.into(),
+                    a.window.into(),
+                    (a.sinks.is_some() as u32).into(),
+                    a.scale.into(),
+                ],
+            );
+        }
         out
     }
 

@@ -927,7 +927,7 @@ fn gpu_matches_cpu() {
 fn gpt_oss_gpu_cache_survives_growth_rewind_and_snapshot() {
     let dir = tmpdir("oss-kv");
     // Compare cache behaviour without Q8 activation rounding in the CPU head.
-    let path = build_oss_head(&dir, "output.weight");
+    let path = build_oss_with(&dir, "output.weight", HEADS, KV);
     let gpu = Model::open(&path, None, 1 << 30, 2).unwrap();
     if gpu.backend() == "cpu" {
         std::fs::remove_dir_all(dir).ok();
@@ -1151,6 +1151,35 @@ fn split_matches_fused() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Prompts over 16 tokens with 8 query heads to a KV head take their own
+/// attention kernel on CUDA.
+#[test]
+fn gpu_matches_cpu_gpt_oss_prompt() {
+    let dir = tmpdir("gpuoss");
+    let path = build_oss_with(&dir, "output.weight#q8", 16, 2);
+    let gpu = Model::open(&path, None, 1 << 30, 2).unwrap();
+    if gpu.backend() == "cpu" {
+        eprintln!("no usable GPU; skipped");
+        return;
+    }
+    let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+    let tokens: Vec<u32> = (0..41).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let logits = |m: &Model| {
+        let mut st = m.new_state();
+        // The second batch starts after earlier keys.
+        let a = m.forward_batch(&mut st, &tokens[..20], None).unwrap();
+        let b = m.forward_batch(&mut st, &tokens[20..], None).unwrap();
+        [a, b]
+    };
+    let (a, b) = (logits(&gpu), logits(&cpu));
+    for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+        // Looser than the other GPU tests: CUDA attends here in half precision,
+        // and Metal is already 1.8e-3 off on this model.
+        assert!((x - y).abs() < 5e-3 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn gpu_matches_cpu_split() {
     let dir = tmpdir("gpu-split");
@@ -1328,10 +1357,10 @@ fn split_head_picks_the_same_tokens_and_logits() {
 /// A tiny gpt-oss: two layers, the first with a sliding window of `WINDOW`,
 /// 16 experts of which 4 are used, and a Q8_0 output head.
 fn build_oss(dir: &Path) -> PathBuf {
-    build_oss_head(dir, "output.weight#q8")
+    build_oss_with(dir, "output.weight#q8", HEADS, KV)
 }
 
-fn build_oss_head(dir: &Path, head: &str) -> PathBuf {
+fn build_oss_with(dir: &Path, head: &str, n_heads: u64, n_kv: u64) -> PathBuf {
     const L: u64 = 2;
     let mut seed = 0x1234_5678_9ABC_DEF1;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
@@ -1345,7 +1374,7 @@ fn build_oss_head(dir: &Path, head: &str) -> PathBuf {
     tensor("output_norm.weight".into(), vec![D]);
     for l in 0..L {
         let p = format!("blk.{l}");
-        let (heads, kv) = (HEADS * HD, KV * HD);
+        let (heads, kv) = (n_heads * HD, n_kv * HD);
         for (name, dims) in [
             ("attn_q", vec![D, heads]),
             ("attn_k", vec![D, kv]),
@@ -1358,7 +1387,7 @@ fn build_oss_head(dir: &Path, head: &str) -> PathBuf {
         }
         tensor(format!("{p}.attn_norm.weight"), vec![D]);
         tensor(format!("{p}.post_attention_norm.weight"), vec![D]);
-        tensor(format!("{p}.attn_sinks.weight"), vec![HEADS]);
+        tensor(format!("{p}.attn_sinks.weight"), vec![n_heads]);
         for (name, cols, rows) in [("gate", D, FF), ("up", D, FF), ("down", FF, D)] {
             tensor(format!("{p}.ffn_{name}_exps.weight"), vec![cols, rows, 16]);
             tensor(format!("{p}.ffn_{name}_exps.bias"), vec![rows, 16]);
@@ -1369,8 +1398,8 @@ fn build_oss_head(dir: &Path, head: &str) -> PathBuf {
         ("general.architecture", Meta::Str("gpt-oss")),
         (k("block_count"), Meta::U32(L as u32)),
         (k("embedding_length"), Meta::U32(D as u32)),
-        (k("attention.head_count"), Meta::U32(HEADS as u32)),
-        (k("attention.head_count_kv"), Meta::U32(KV as u32)),
+        (k("attention.head_count"), Meta::U32(n_heads as u32)),
+        (k("attention.head_count_kv"), Meta::U32(n_kv as u32)),
         (k("attention.key_length"), Meta::U32(HD as u32)),
         (k("attention.layer_norm_rms_epsilon"), Meta::F32(1e-5)),
         (k("attention.sliding_window"), Meta::U32(WINDOW as u32)),

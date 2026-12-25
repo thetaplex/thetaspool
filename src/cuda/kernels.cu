@@ -999,16 +999,19 @@ sel_mask(const u32 *sel, const u32 *off, u32 *mask, u32 words) {
 // come out of q.k in the lanes that p.V wants them in, and the output rows of
 // a lane are its score rows, so neither moves. `mask` (sel_mask) is null for
 // plain causal attention. Grid (nkv, tokens / 16); 256 threads; hd at most
-// 256 and a multiple of 32; nh = 8 nkv.
+// 256 and a multiple of 32; nh = 8 nkv. With OSS (gpt-oss), as `attn`: no
+// gate; `sinks` (nh, or null) are one more logit a head with no value; when
+// window > 0 a token sees only its last `window` keys.
 // In shared memory, word `w` of a row of `ks` or `vs` sits at w ^ this: lanes
 // of 8 rows read the same words, which would otherwise be in the same banks.
 __device__ __forceinline__ u32 bank_swz(u32 row) { return (row >> 1 & 3) << 2; }
 
-template <u32 STEPS>
+template <u32 STEPS, bool OSS = false>
 __device__ __forceinline__ void attention_body(const float *q, const float *K, const float *V, const float *gate, float *out,
             const u32 *mask, u32 words, u32 hd, u32 nh, u32 nkv, u32 pos0, u32 ntok,
             float scale, u32 (*ks)[128], u32 (*vs)[16],
-                                              float *mk, float *mv) {
+                                              float *mk, float *mv,
+            const float *sinks = nullptr, u32 window = 0) {
     u32 kvh = blockIdx.x, tb = blockIdx.y * 16, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     u32 g = lane >> 2, c4 = lane & 3, head = kvh * 8 + w;
     // Known at compile time, the loops over it unroll and `q16` and `acc` stay
@@ -1032,7 +1035,15 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
     float acc[32][4] = {};
     float top[2] = {NEG_INF, NEG_INF}, sum[2] = {0.0f, 0.0f}, unit = 1.0f;
     u32 n = pos0 + min(tb + 16, ntok);
-    for (u32 k0 = 0; k0 < n; k0 += 32) {
+    // The chunk of the first key that the tile's first token sees.
+    u32 from = 0;
+    if (OSS && window > 0 && pos0 + tb + 1 > window) from = (pos0 + tb + 1 - window) & ~31u;
+    if (OSS && sinks) {
+        // A sink is in logit units already: `scale` does not apply.
+        top[0] = top[1] = sinks[head];
+        sum[0] = sum[1] = 1.0f;
+    }
+    for (u32 k0 = from; k0 < n; k0 += 32) {
         // The keys of this chunk that each of the lane's two tokens sees.
         u32 see[2];
 #pragma unroll
@@ -1042,6 +1053,10 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
                 see[h] = mask[(u64)tok[h] * words + k0 / 32];
             else
                 see[h] = last < k0 ? 0u : last - k0 >= 31 ? ~0u : (2u << (last - k0)) - 1;
+            if (OSS && window > 0 && last + 1 > window) {
+                u32 lo = last + 1 - window;
+                if (lo > k0) see[h] &= lo - k0 >= 32 ? 0u : ~0u << (lo - k0);
+            }
         }
         // All warps hold the same 16 tokens, so all skip together.
         u32 any = see[0] | see[1];
@@ -1160,14 +1175,17 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
     for (u32 h = 0; h < 2; h++) {
         u32 t = tb + 8 * h + g;
         if (t >= ntok) continue;
-        const float *gr = gate + (u64)t * nh * 2 * hd + head * 2 * hd + hd + 2 * c4;
+        const float *gr = OSS ? nullptr : gate + (u64)t * nh * 2 * hd + head * 2 * hd + hd + 2 * c4;
         float *to = out + ((u64)t * nh + head) * hd + 2 * c4;
         float k = unit / sum[h];
 #pragma unroll
         for (u32 d = 0; d < steps; d++)
 #pragma unroll
             for (u32 e = 0; e < 2; e++)
-                to[8 * d + e] = acc[d][2 * h + e] * k / (1.0f + expf(-gr[8 * d + e])); // sigm
+                if (OSS)
+                    to[8 * d + e] = acc[d][2 * h + e] * k;
+                else
+                    to[8 * d + e] = acc[d][2 * h + e] * k / (1.0f + expf(-gr[8 * d + e])); // sigm
     }
 }
 
@@ -1184,6 +1202,19 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
     }
 ATTENTION_H(attention_h, 0)
 ATTENTION_H(attention_h32, 32)
+
+// gpt-oss prompts; its head dimension of 64 has its own entry, as above.
+#define ATTENTION_OSS(name, STEPS)                                                                 \
+    extern "C" __global__ void __launch_bounds__(256, 1)                                           \
+    name(const float *q, const float *K, const float *V, float *out, const float *sinks, u32 hd,   \
+         u32 nh, u32 nkv, u32 pos0, u32 ntok, u32 window, float scale) {                           \
+        __shared__ u32 ks[32][128], vs[256][16];                                                   \
+        __shared__ float mk[8], mv[8];                                                             \
+        attention_body<STEPS, true>(q, K, V, nullptr, out, nullptr, 0, hd, nh, nkv, pos0, ntok,    \
+                                    scale, ks, vs, mk, mv, sinks, window);                         \
+    }
+ATTENTION_OSS(attention_oss, 0)
+ATTENTION_OSS(attention_oss8, 8)
 // 128 rows a block: the activations are read half as often, and each one
 // read from shared memory serves twice the rows. Grid (users / 64, rows /
 // 128, matrices).

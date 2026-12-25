@@ -8,6 +8,7 @@ use std::time::Instant;
 use thetaspool::experts::{ExpertCache, ExpertStore};
 use thetaspool::gguf::Gguf;
 use thetaspool::model::{Arch, Model, pick};
+use thetaspool::server::Limit;
 use thetaspool::spec::Auto;
 use thetaspool::tokenizer::Tokenizer;
 
@@ -831,12 +832,18 @@ fn run(path: &Path, a: &Args) {
         let mut out = Vec::new();
         let mut printed = 0;
         let mut decoded = Decoded::default();
+        let mut limit = Limit::new(n, &text);
+        let ignore_eos = a.has("ignore-eos");
+        // Takes each token in turn; true when the reply must stop.
         let mut emit = |out: &[u32]| {
-            if rep > 0 {
-                return;
-            }
             // Print only whole UTF-8: decode all, emit the new tail.
             let text = decoded.of(out, |ids| tok.decode(ids));
+            // --ignore-eos counts every token.
+            let full = limit.push(&text);
+            let full = if ignore_eos { out.len() >= n } else { full };
+            if rep > 0 {
+                return full;
+            }
             let s = run_output(model.cfg.arch, &text, a.has("raw-output"));
             if !s.ends_with('\u{fffd}') {
                 // Past an end token (--ignore-eos) GPT-OSS content may shrink.
@@ -844,14 +851,16 @@ fn run(path: &Path, a: &Args) {
                 std::io::stdout().flush().ok();
                 printed = s.len();
             }
+            full
         };
         let (mut drafted, mut accepted, mut passes) = (0, 0, 0);
         let mut drafter = auto.then(|| Auto::new(&ids));
         let mut next = pick(&logits, banned);
-        while out.len() < n && !is_stop(next) {
+        let mut full = n == 0;
+        while !full && !is_stop(next) {
             out.push(next);
-            emit(&out);
-            if out.len() == n {
+            full = emit(&out);
+            if full {
                 break;
             }
             let got = if let Some(drafter) = &mut drafter {
@@ -877,15 +886,21 @@ fn run(path: &Path, a: &Args) {
                 got
             };
             let (&last, kept) = got.split_last().unwrap();
-            for &t in kept.iter().take(n - out.len()) {
+            for &t in kept {
+                if full {
+                    break;
+                }
                 out.push(t);
-                emit(&out);
+                full = emit(&out);
             }
             next = last;
         }
         // End the reply's line first, so the stats on stderr start on a new line.
         if rep == 0 {
             println!();
+            if let Some(hidden) = limit.no_answer().filter(|_| !ignore_eos) {
+                eprintln!("no answer: reasoning reached {hidden} tokens (raise -n)");
+            }
         }
         if let Some(d) = &drafter {
             (drafted, accepted, passes) = (d.drafted, d.accepted, d.passes);

@@ -36,6 +36,7 @@ All notable changes are recorded here. The format follows
 - Vulkan on Adreno chose a memory type the driver refuses, so all products silently ran on the CPU.
 - Q8_0 products were wrong on Vulkan on Adreno.
 - Metal: a rare panic, `cannot wrap N bytes of weights`, while experts were locked in the background.
+- `run` with gpt-oss could print nothing when the reasoning used all `-n` tokens. `-n` and the `serve` limits `max_tokens` and `max_completion_tokens` now count only answer tokens (ADR 36).
 
 ## [0.1.4] - 2026-12-22
 

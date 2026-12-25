@@ -1297,7 +1297,7 @@ impl Model {
                 .filter(|_| c.is_linear[l])
                 .map(|u| u.lin[l].insert(Default::default()));
             let ls = &mut st.layers[l];
-            self.block(l, &p, ls, &mut hs, pos, lin, early, inputs)?;
+            self.block::<false>(l, &p, ls, &mut hs, pos, lin, early, inputs)?;
             if let Some(f) = probe.as_mut() {
                 hs.iter().for_each(|h| f(l, h));
             }
@@ -1310,8 +1310,9 @@ impl Model {
     }
 
     /// One block: hyper-connection, attention or DeltaNet, hyper-connection, MoE.
+    /// MTP catch-up stops after writing keys, values and indexer keys.
     #[allow(clippy::too_many_arguments)]
-    fn block(
+    fn block<const CACHE_ONLY: bool>(
         &self,
         l: usize,
         p: &str,
@@ -1333,7 +1334,7 @@ impl Model {
                 &format!("{p}.hc_attn_down_inject.weight"),
                 &format!("{p}.hc_attn_up.weight"),
                 hs,
-                true,
+                !CACHE_ONLY,
             )
         });
         let ys = timed(
@@ -1349,9 +1350,12 @@ impl Model {
                     v,
                     idx_raw,
                     idx_blocks,
-                } => self.attention(p, l, &xs, pos, k, v, idx_raw, idx_blocks),
+                } => self.attention::<CACHE_ONLY>(p, l, &xs, pos, k, v, idx_raw, idx_blocks),
             },
         );
+        if CACHE_ONLY {
+            return Ok(());
+        }
         add(hs, &ys, &inj);
         let (xs, inj) = timed("hyper", || {
             self.hyper(
@@ -1371,9 +1375,8 @@ impl Model {
         self.cfg.n_kv * self.cfg.head_dim
     }
 
-    /// The MTP block on (trunk or MTP output, next token) pairs. Returns its
-    /// output streams, which the next draft step reads as its input, and with
-    /// `rows` (see `mtp_rows`) their draft logits.
+    /// With `rows`, return the streams and logits needed for the next draft.
+    /// Without it, only update the MTP cache for the completed pairs.
     fn mtp_block(
         &self,
         kv: &mut LayerState,
@@ -1411,12 +1414,16 @@ impl Model {
         let pos = kv.attn_len(self.kvdim());
         #[cfg(feature = "cuda")]
         if let Some(g) = &self.cuda
-            && let Some(res) = self.mtp_cuda(g, kv, &res, pos)?
+            && let Some(res) = self.mtp_cuda(g, kv, &res, pos, rows.is_none())?
         {
             let logits = rows.map(|rows| self.mtp_head(&res, rows));
             return Ok((res, logits));
         }
-        self.block(l, &p, kv, &mut res, pos, None, false, &mut [])?;
+        if rows.is_none() {
+            self.block::<true>(l, &p, kv, &mut res, pos, None, false, &mut [])?;
+            return Ok((vec![], None));
+        }
+        self.block::<false>(l, &p, kv, &mut res, pos, None, false, &mut [])?;
         let logits = rows.map(|rows| self.mtp_head(&res, rows));
         Ok((res, logits))
     }
@@ -2009,7 +2016,7 @@ impl Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attention(
+    fn attention<const CACHE_ONLY: bool>(
         &self,
         p: &str,
         layer: usize,
@@ -2022,44 +2029,57 @@ impl Model {
     ) -> Vec<Vec<f32>> {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
-        let qgs = self.mm(&format!("{p}.attn_q.weight"), xs);
+        let query = (!CACHE_ONLY).then(|| {
+            let qgs = self.mm(&format!("{p}.attn_q.weight"), xs);
+            let qn = self.vec(&format!("{p}.attn_q_norm.weight"));
+            (qgs, qn)
+        });
         let ks = self.mm(&format!("{p}.attn_k.weight"), xs);
         let vs = self.mm(&format!("{p}.attn_v.weight"), xs);
-        let qn = self.vec(&format!("{p}.attn_q_norm.weight"));
         let kn = self.vec(&format!("{p}.attn_k_norm.weight"));
         let ratio = c.idx_ratio.get(layer).copied().unwrap_or(0);
         let idx_k = (ratio > 0).then(|| self.mm(&format!("{p}.indexer.k_proj.weight"), xs));
-        let idx_q = (ratio > 0 && pos + xs.len() > c.idx_budget)
+        let idx_q = (!CACHE_ONLY && ratio > 0 && pos + xs.len() > c.idx_budget)
             .then(|| self.mm(&format!("{p}.indexer.q_proj.weight"), xs));
-        let mut qs = Vec::with_capacity(xs.len());
-        let mut gates = Vec::with_capacity(xs.len());
+        let queries = if CACHE_ONLY { 0 } else { xs.len() };
+        let mut qs = Vec::with_capacity(queries);
+        let mut gates = Vec::with_capacity(queries);
         let prepared = each_token(xs.len(), |ti| {
-            let (pos, qg, mut k) = (pos + ti, &qgs[ti], ks[ti].clone());
+            let (pos, mut k) = (pos + ti, ks[ti].clone());
+            for kh in k.chunks_mut(hd) {
+                let n = rms_norm(kh, &kn, hd, c.eps);
+                kh.copy_from_slice(&n);
+                rope(kh, c.rope_dim, c.rope_theta, pos as f32);
+            }
+            let Some((qgs, qn)) = &query else {
+                return (vec![], vec![], k);
+            };
+            let qg = &qgs[ti];
             let mut q = vec![0.0; nh * hd];
             let mut gate = vec![0.0; nh * hd];
             for h in 0..nh {
                 // Per head: [q | gate].
                 let src = &qg[h * 2 * hd..(h + 1) * 2 * hd];
                 let qh = &mut q[h * hd..(h + 1) * hd];
-                qh.copy_from_slice(&rms_norm(&src[..hd], &qn, hd, c.eps));
+                qh.copy_from_slice(&rms_norm(&src[..hd], qn, hd, c.eps));
                 rope(qh, c.rope_dim, c.rope_theta, pos as f32);
                 gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
-            }
-            for kh in k.chunks_mut(hd) {
-                let n = rms_norm(kh, &kn, hd, c.eps);
-                kh.copy_from_slice(&n);
-                rope(kh, c.rope_dim, c.rope_theta, pos as f32);
             }
             (q, gate, k)
         });
         for (ti, (q, gate, k)) in prepared.into_iter().enumerate() {
             kc.extend_from_slice(&k);
             vc.extend_from_slice(&vs[ti]);
-            qs.push(q);
-            gates.push(gate);
+            if !CACHE_ONLY {
+                qs.push(q);
+                gates.push(gate);
+            }
             if let Some(ik) = &idx_k {
                 self.index_push(p, ratio, ik[ti].clone(), idx_raw, idx_blocks);
             }
+        }
+        if CACHE_ONLY {
+            return vec![];
         }
         // Each token's keys, from the blocks complete by its position. Past
         // the budget this scores every block, so tokens go in parallel.

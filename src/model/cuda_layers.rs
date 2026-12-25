@@ -339,8 +339,25 @@ impl Model {
         // fit costs expert slots.
         drop((rows, normed, es, ins));
         let pos = st.mtp.attn_len(self.kvdim());
-        self.block_cuda(g, l, &mut st.mtp, &res, n, pos, None, None, None)?;
+        self.mtp_cache_cuda(g, &mut st.mtp, &res, n, pos);
         Ok(true)
+    }
+
+    /// Both long prompts and accepted drafts need just the attention cache.
+    fn mtp_cache_cuda(&self, g: &Arc<Cuda>, ls: &mut LayerState, h: &DevBuf, t: usize, pos: usize) {
+        let LayerState::Attn { k, v, .. } = ls else {
+            unreachable!()
+        };
+        let l = self.cfg.layers;
+        let p = format!("blk.{l}");
+        let (x, _, _) = self.attn_mix_cuda(g, &p, h, t, None);
+        let _same = g.same_x(x.ptr());
+        let ik = (self.cfg.idx_ratio.get(l).copied().unwrap_or(0) > 0)
+            .then(|| self.cuda_mm(g, &format!("{p}.indexer.k_proj.weight"), &x, t));
+        self.append_kv_cuda(g, &p, &x, t, pos, k, v);
+        if let Some((ik, ikn)) = ik {
+            self.record_keys_cuda(g, l, &p, &ik, ikn, t, ls);
+        }
     }
 
     /// One block outside `layers` (the MTP block) on the CUDA GPU; None when it
@@ -351,12 +368,17 @@ impl Model {
         ls: &mut LayerState,
         hs: &[Vec<f32>],
         pos: usize,
+        cache_only: bool,
     ) -> io::Result<Option<Vec<Vec<f32>>>> {
         let (l, t, w) = (self.cfg.layers, hs.len(), self.cfg.hc * self.cfg.hidden);
         if !self.can_run_cuda(g, l, false, pos + t) {
             return Ok(None);
         }
         let h = g.upload_rows(hs);
+        if cache_only {
+            self.mtp_cache_cuda(g, ls, &h, t, pos);
+            return Ok(Some(vec![]));
+        }
         self.block_cuda(g, l, ls, &h, t, pos, None, None, None)?;
         let flat = g.read(h.ptr(), t * w);
         Ok(Some(flat.chunks(w).map(<[f32]>::to_vec).collect()))
@@ -388,6 +410,27 @@ impl Model {
         g.copy_d2d(ssm.cuda_mut(g, 0), u.ssm.at((keep - 1) * n), n * 4);
     }
 
+    fn attn_mix_cuda(
+        &self,
+        g: &Cuda,
+        p: &str,
+        h: &DevBuf,
+        t: usize,
+        pre: Option<DevBuf>,
+    ) -> (DevBuf, DevBuf, usize) {
+        self.hyper_cuda_dev(
+            g,
+            [
+                &format!("{p}.hc_attn_norm.weight"),
+                &format!("{p}.hc_attn_down_inject.weight"),
+                &format!("{p}.hc_attn_up.weight"),
+            ],
+            h,
+            t,
+            pre,
+        )
+    }
+
     /// One block on device streams `h` (`t` rows), in place. `next` is the norm
     /// to fuse into the last step, returned as the following block's `pre`.
     #[allow(clippy::too_many_arguments)]
@@ -406,17 +449,7 @@ impl Model {
         let c = &self.cfg;
         let (d, k) = (c.hidden, c.top_k);
         let p = format!("blk.{l}");
-        let (xa, dna, dns) = self.hyper_cuda_dev(
-            g,
-            [
-                &format!("{p}.hc_attn_norm.weight"),
-                &format!("{p}.hc_attn_down_inject.weight"),
-                &format!("{p}.hc_attn_up.weight"),
-            ],
-            h,
-            t,
-            pre,
-        );
+        let (xa, dna, dns) = self.attn_mix_cuda(g, &p, h, t, pre);
         let mut deferred_ik: Option<(DevBuf, usize)> = None;
         let y = match ls {
             LayerState::Linear { conv, ssm } => {
@@ -972,8 +1005,7 @@ impl Model {
         Ok(Some(PleRows { rows, hist }))
     }
 
-    /// Record layer `l`'s deferred indexer keys (below the QSA budget) once the
-    /// stream has synced at the router.
+    /// Download the deferred indexer keys and finish newly complete blocks.
     #[allow(clippy::too_many_arguments)]
     fn record_keys_cuda(
         &self,
@@ -1092,6 +1124,81 @@ impl Model {
         (sel, g.upload(&off))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn append_kv_cuda(
+        &self,
+        g: &Arc<Cuda>,
+        p: &str,
+        x: &DevBuf,
+        t: usize,
+        pos: usize,
+        kc: &mut Store,
+        vc: &mut Store,
+    ) -> (u64, u64) {
+        let kvdim = self.kvdim();
+        let (ks, _) = self.cuda_mm(g, &format!("{p}.attn_k.weight"), x, t);
+        let kp = kc.cuda_append(g, pos * kvdim, t * kvdim);
+        let vp = vc.cuda_append(g, pos * kvdim, t * kvdim);
+        let vm = self.m(&format!("{p}.attn_v.weight"));
+        let vw = g.weight(&vm).expect("checked in can_run_cuda");
+        g.mm(
+            &vm,
+            vw,
+            x.ptr(),
+            None,
+            t,
+            vp + 4 * (pos * kvdim) as u64,
+            None,
+        );
+        let kn = self.cuda_v(g, &format!("{p}.attn_k_norm.weight"));
+        self.norm_rope_cuda(
+            g,
+            ks.ptr(),
+            kp + 4 * (pos * kvdim) as u64,
+            kn,
+            self.cfg.n_kv,
+            self.cfg.head_dim,
+            t,
+            pos,
+        );
+        (kp, vp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn norm_rope_cuda(
+        &self,
+        g: &Cuda,
+        src: u64,
+        dst: u64,
+        w: u64,
+        heads: usize,
+        stride: usize,
+        t: usize,
+        pos: usize,
+    ) {
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        g.launch(
+            "norm_rope",
+            [heads, t, 1],
+            hd.next_power_of_two().clamp(32, 1024),
+            &[
+                src.into(),
+                dst.into(),
+                w.into(),
+                hd.into(),
+                (heads * stride).into(),
+                stride.into(),
+                (heads * hd).into(),
+                hd.into(),
+                c.rope_dim.into(),
+                c.rope_theta.into(),
+                pos.into(),
+                c.eps.into(),
+            ],
+        );
+    }
+
     /// Gated attention with QK norms, partial RoPE and QSA key selection past
     /// the budget. Appends K and V in VRAM without round-tripping through RAM.
     #[allow(clippy::too_many_arguments)]
@@ -1111,7 +1218,6 @@ impl Model {
     ) -> DevBuf {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
-        let kvdim = nkv * hd;
         let ratio = c.idx_ratio.get(layer).copied().unwrap_or(0);
         let mut sel: Option<(DevBuf, DevBuf)> = None;
         // The indexer and q, k, v all take `x`.
@@ -1138,55 +1244,10 @@ impl Model {
         }
 
         let (qg, _) = self.cuda_mm(g, &format!("{p}.attn_q.weight"), x, t);
-        let (ks, _) = self.cuda_mm(g, &format!("{p}.attn_k.weight"), x, t);
-        let kp = kc.cuda_append(g, pos * kvdim, t * kvdim);
-        let vp = vc.cuda_append(g, pos * kvdim, t * kvdim);
-        let vm = self.m(&format!("{p}.attn_v.weight"));
-        let vw = g.weight(&vm).expect("checked in can_run_cuda");
-        g.mm(
-            &vm,
-            vw,
-            x.ptr(),
-            None,
-            t,
-            vp + 4 * (pos * kvdim) as u64,
-            None,
-        );
+        let (kp, vp) = self.append_kv_cuda(g, p, x, t, pos, kc, vc);
         let q = g.scratch(t * nh * hd * 4);
         let qn = self.cuda_v(g, &format!("{p}.attn_q_norm.weight"));
-        let kn = self.cuda_v(g, &format!("{p}.attn_k_norm.weight"));
-        let rope_block = hd.next_power_of_two().clamp(32, 1024);
-        let rope = |src: u64, dst: u64, w: u64, heads: usize, xs: usize, xh: usize, ys: usize| {
-            g.launch(
-                "norm_rope",
-                [heads, t, 1],
-                rope_block,
-                &[
-                    src.into(),
-                    dst.into(),
-                    w.into(),
-                    hd.into(),
-                    xs.into(),
-                    xh.into(),
-                    ys.into(),
-                    hd.into(),
-                    c.rope_dim.into(),
-                    c.rope_theta.into(),
-                    pos.into(),
-                    c.eps.into(),
-                ],
-            );
-        };
-        rope(qg.ptr(), q.ptr(), qn, nh, nh * 2 * hd, 2 * hd, nh * hd);
-        rope(
-            ks.ptr(),
-            kp + 4 * (pos * kvdim) as u64,
-            kn,
-            nkv,
-            kvdim,
-            hd,
-            kvdim,
-        );
+        self.norm_rope_cuda(g, qg.ptr(), q.ptr(), qn, nh, 2 * hd, t, pos);
         let out = g.scratch(t * nh * hd * 4);
         let scale = 1.0 / (hd as f32).sqrt();
         let (sp, op, use_sel) = match &sel {

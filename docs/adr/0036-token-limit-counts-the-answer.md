@@ -18,8 +18,8 @@ only the tokens after the reasoning. gpt-oss message headers do not count.
 Tool call bodies count. Reasoning and headers stop the reply at 4096 tokens,
 or at the limit if it is higher, with the finish reason `length`.
 `run --ignore-eos` still counts every token.
-The default limit is 1024 tokens in both commands. It was 128 in `run` and
-4096 in `serve`.
+The default limit is 1024 tokens in `run` (it was 128). It stays 4096 in
+`serve`, because agents write long files in one reply.
 
 ## Consequences
 

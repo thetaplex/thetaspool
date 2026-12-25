@@ -195,9 +195,6 @@ pub fn parse_reply(text: &str, tools: &Value, thinking: bool) -> Reply {
     }
 }
 
-/// Answer tokens of a reply when neither `-n` nor `max_tokens` is given.
-pub const MAX_TOKENS: usize = 1024;
-
 /// Hidden tokens stop a reply at this many, or at the limit when it is higher.
 const HIDDEN_CAP: usize = 4096;
 
@@ -656,7 +653,7 @@ impl Engine {
             .get("max_completion_tokens")
             .or_else(|| req.get("max_tokens"))
             .and_then(Value::as_u64)
-            .map_or(MAX_TOKENS, |n| n as usize);
+            .unwrap_or(4096) as usize;
         let f = |k: &str, d: f64| req.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
         let seed = req.get("seed").and_then(Value::as_u64).unwrap_or_else(|| {
             SystemTime::now()

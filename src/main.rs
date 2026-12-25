@@ -754,7 +754,7 @@ fn run(path: &Path, a: &Args) {
         model.experts.budget() as f64 / 1e9
     );
 
-    let n: usize = a.get("n", thetaspool::server::MAX_TOKENS);
+    let n: usize = a.get("n", 1024);
     // `--draft auto` drafts while it pays, with or without an MTP block.
     let auto = a.flags.get("draft").is_some_and(|d| d == "auto");
     let drafts: usize = if model.mtp { a.get("draft", 3) } else { 0 };

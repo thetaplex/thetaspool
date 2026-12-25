@@ -780,6 +780,29 @@ mod gpu_ops {
             let out = self.new_act(t, nh * hd);
             let sinks = a.sinks.map(|s| self.m.gv(self.g, s));
             self.dep(&[q.buf.at(0), kw.at(0), vw.at(0)], &[out.buf.at(0)]);
+            if t < 8
+                && nh == 8 * nkv
+                && [64, 128, 256].contains(&hd)
+                && let Some(s) = &sinks
+            {
+                use super::super::gpu::{Few, attn_few};
+                attn_few(
+                    self.g,
+                    &mut self.b,
+                    [q.buf.at(0), kw.at(0), vw.at(0), out.buf.at(0)],
+                    Few::Sinks {
+                        sinks: s.at(0),
+                        window: a.window,
+                    },
+                    hd,
+                    nh,
+                    nkv,
+                    pos,
+                    t,
+                    a.scale,
+                );
+                return out;
+            }
             if t >= 8 && [64, 128, 256].contains(&hd) {
                 let s = sinks.as_ref().map_or(q.buf.at(0), |s| s.at(0));
                 let bufs = [

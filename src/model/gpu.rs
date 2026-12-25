@@ -395,7 +395,8 @@ impl Model {
     ) -> io::Result<Option<(Buf, Buf, Buf)>> {
         let c = &self.cfg;
         let (e_n, k) = (c.n_experts, c.top_k);
-        if k > 16 || e_n > 512 || !self.experts.holds_all() {
+        // While `layer` loads, the routed path waits only for the experts chosen.
+        if k > 16 || e_n > 512 || !self.experts.holds_all() || self.experts.loading(layer) {
             return Ok(None);
         }
         let all: Vec<usize> = (0..e_n).collect();
@@ -717,11 +718,15 @@ impl Model {
                 .collect();
             for l in 0..c.layers {
                 let p = format!("blk.{l}");
+                // Not a layer still loading: it would queue experts not chosen
+                // before those that are.
                 if prefetch {
-                    if l == 0 {
+                    if l == 0 && !self.experts.loading(l) {
                         self.experts.prefetch(l, &all);
                     }
-                    self.experts.prefetch(l + 1, &all);
+                    if !self.experts.loading(l + 1) {
+                        self.experts.prefetch(l + 1, &all);
+                    }
                 }
                 if let Some(ple) = st.ple[l].as_mut() {
                     pre = None;

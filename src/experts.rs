@@ -10,10 +10,11 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::io::{DirectFile, KeepAwake, Region, drain_pool, read_parts};
 use crate::quant::QMatrix;
 use rayon::prelude::*;
+use std::collections::hash_map::Entry::Vacant;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PROJ: [&str; 3] = ["gate", "up", "down"];
@@ -216,6 +217,63 @@ fn fill(store: &ExpertStore, key: Key, cell: &Cell) {
 
 type Cell = Arc<OnceLock<Result<Arc<Expert>, String>>>;
 
+/// Experts read at once by the background load: the drive is at full speed
+/// with two, and each one more is a longer wait for a requested read.
+const BACKGROUND: usize = 4;
+
+/// The background load of `prefetch_all`, which gives way to requested reads.
+struct Loading {
+    /// Requested reads queued or running.
+    wanted: Mutex<usize>,
+    /// Signalled when there are none, and on `stop`.
+    idle: Condvar,
+    /// Experts of each layer not read yet.
+    left: Vec<AtomicUsize>,
+    /// Set once not every expert is to stay: nothing more is loaded or locked.
+    stop: AtomicBool,
+}
+
+impl Loading {
+    /// Lock the expert of `key` in RAM and count it, if its read succeeded.
+    fn read(&self, key: Key, cell: &Cell) {
+        if let Some(Ok(e)) = cell.get()
+            && !self.stop.load(Ordering::Relaxed)
+        {
+            e.parts.iter().for_each(|p| {
+                p.lock();
+            });
+            // Read again after `forget`, it is counted again: hence checked.
+            let _ =
+                self.left[key.0 as usize]
+                    .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+    }
+
+    /// A requested read has ended.
+    fn done(&self) {
+        let mut wanted = self.wanted.lock().unwrap();
+        *wanted -= 1;
+        if *wanted == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Wait until no requested read is under way; false once stopped.
+    fn wait_idle(&self) -> bool {
+        let wanted = self.wanted.lock().unwrap();
+        let stopped = || self.stop.load(Ordering::Relaxed);
+        drop(self.idle.wait_while(wanted, |&mut n| n > 0 && !stopped()));
+        !stopped()
+    }
+
+    fn stop(&self) {
+        // Under the lock, or a thread about to wait would miss the signal.
+        let _wanted = self.wanted.lock().unwrap();
+        self.stop.store(true, Ordering::Relaxed);
+        self.idle.notify_all();
+    }
+}
+
 /// How an entry read before the router asked for it (`read_ahead`) stands.
 ///
 /// An expert not held is "absent". The states, and who moves an entry:
@@ -416,6 +474,16 @@ pub struct ExpertCache {
     unsettled: AtomicUsize,
     /// Windows only, and only used for direct reads.
     keep_awake: Option<KeepAwake>,
+    /// Set by `prefetch_all`.
+    loading: Option<Arc<Loading>>,
+}
+
+impl Drop for ExpertCache {
+    fn drop(&mut self) {
+        if let Some(l) = &self.loading {
+            l.stop();
+        }
+    }
 }
 
 /// Free memory in bytes, where the OS says.
@@ -459,6 +527,7 @@ impl ExpertCache {
             io_threads,
             unsettled: AtomicUsize::new(0),
             keep_awake,
+            loading: None,
         }
     }
 
@@ -520,6 +589,11 @@ impl ExpertCache {
     /// fits. Reads in flight and experts in use stay until a later request.
     fn apply(&self, a: &Adaptive) {
         let limit = budget::limit(a.base, a.need, a.pressure.cap, a.floor);
+        if let Some(l) = &self.loading
+            && limit < self.store.total_bytes() as u64
+        {
+            l.stop();
+        }
         if limit < self.budget.swap(limit, Ordering::Relaxed) {
             let mut inner = self.inner.lock().unwrap();
             let (tick, held) = (inner.tick, inner.bytes);
@@ -583,29 +657,76 @@ impl ExpertCache {
     }
 
     /// Size the cache for every expert and start reading them all, without
-    /// waiting: a token waits only for experts not read yet. Each expert is
-    /// locked in RAM once read (ADR 5); a failed read is retried on first use.
+    /// waiting: a token waits only for experts not read yet, and its reads go
+    /// before the rest. Each expert is locked in RAM once read (ADR 5); a
+    /// failed read is retried on first use.
     pub fn prefetch_all(&mut self) {
-        let layers: Vec<usize> = (0..self.store.layers.len())
-            .filter(|&l| self.store.has_experts(l))
-            .collect();
         let total = self.store.total_bytes() as u64;
         let budget = self.budget.get_mut();
         *budget = total.max(*budget);
-        let all: Vec<usize> = (0..self.store.num_experts).collect();
-        let cells: Vec<Cell> = layers
-            .iter()
-            .flat_map(|&l| self.request(l, &all, false).0)
-            .collect();
-        std::thread::spawn(move || {
-            for c in cells {
-                if let Ok(e) = c.wait() {
-                    e.parts.iter().for_each(|p| {
-                        p.lock();
-                    });
-                }
-            }
+        let n = self.store.num_experts;
+        let loading = Arc::new(Loading {
+            wanted: Mutex::new(0),
+            idle: Condvar::new(),
+            left: (0..self.store.layers.len())
+                .map(|l| AtomicUsize::new(if self.store.has_experts(l) { n } else { 0 }))
+                .collect(),
+            stop: AtomicBool::new(false),
         });
+        self.loading = Some(loading.clone());
+        let keys: Arc<Vec<Key>> = Arc::new(
+            (0..self.store.layers.len())
+                .filter(|&l| self.store.has_experts(l))
+                .flat_map(|l| (0..n).map(move |e| (l as u16, e as u16)))
+                .collect(),
+        );
+        let next = Arc::new(AtomicUsize::new(0));
+        for _ in 0..self.io_threads.clamp(1, BACKGROUND) {
+            let (keys, next, loading) = (keys.clone(), next.clone(), loading.clone());
+            let (store, shared) = (self.store.clone(), self.inner.clone());
+            let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+            std::thread::spawn(move || {
+                while loading.wait_idle() {
+                    let Some(&key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let cell: Cell = Arc::default();
+                    {
+                        let inner = &mut *shared.lock().unwrap();
+                        // Held: its own read locks and counts it.
+                        let Vacant(slot) = inner.map.entry(key) else {
+                            continue;
+                        };
+                        slot.insert(Entry {
+                            cell: cell.clone(),
+                            last_used: inner.tick,
+                            sweep: 0,
+                            uses: 0,
+                            waiting: false,
+                            ahead: Ahead::No,
+                        });
+                        let bytes = store.layer_expert_bytes(key.0 as usize);
+                        inner.bytes += bytes;
+                        inner.loaded_bytes += bytes;
+                    }
+                    let read_now = || activity.iter().for_each(|a| a.read_now());
+                    read_now();
+                    fill(&store, key, &cell);
+                    read_now();
+                    loading.read(key, &cell);
+                }
+            });
+        }
+    }
+
+    /// Whether the background load has yet to read some of `layer`'s experts.
+    pub fn loading(&self, layer: usize) -> bool {
+        self.loading.as_ref().is_some_and(|l| {
+            !l.stop.load(Ordering::Relaxed)
+                && l.left
+                    .get(layer)
+                    .is_some_and(|n| n.load(Ordering::Acquire) > 0)
+        })
     }
 
     /// Hold every expert in memory, read now, so decoding never waits on the SSD.
@@ -743,11 +864,19 @@ impl ExpertCache {
     fn spawn_read(&self, key: Key, cell: Cell) {
         let store = self.store.clone();
         let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+        let loading = self.loading.clone();
+        if let Some(l) = &loading {
+            *l.wanted.lock().unwrap() += 1;
+        }
         self.pool.spawn(move || {
             let read_now = || activity.iter().for_each(|a| a.read_now());
             read_now();
             fill(&store, key, &cell);
             read_now();
+            if let Some(l) = loading {
+                l.read(key, &cell);
+                l.done();
+            }
         });
     }
 
@@ -769,9 +898,11 @@ impl ExpertCache {
     /// `layer` will choose; `get_routed` ends the guess. At most `cap` such reads
     /// are queued or running. It takes only free room, or that of unneeded
     /// guesses and of experts not used in this pass or the one before; else it
-    /// reads nothing. An expert already held is left as it is.
+    /// reads nothing. An expert already held is left as it is. Nothing for a
+    /// layer still loading: the background load reads it.
     pub fn read_ahead(&self, layer: usize, ids: &[usize], cap: usize) {
-        if !self.store.has_experts(layer) {
+        // A guess dropped here would be skipped by the background load for good.
+        if !self.store.has_experts(layer) || self.loading(layer) {
             return;
         }
         let keys: Vec<Key> = ids.iter().map(|&e| (layer as u16, e as u16)).collect();
@@ -1829,6 +1960,68 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10, "waited for the experts");
         assert_eq!(got, [7]);
         drop(held);
+    }
+
+    fn loaded(cache: &ExpertCache, layer: usize) {
+        let start = Instant::now();
+        while cache.loading(layer) {
+            assert!(start.elapsed().as_secs() < 20, "never loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Requests from two threads during `prefetch_all`: every expert is read
+    /// once, and a layer whose reads fail stays loading.
+    #[test]
+    fn background_load_reads_every_expert_once() {
+        // Room for nothing at first: `prefetch_all` sizes the cache.
+        let mut cache = small_cache("background", 2, 32, 1, 2);
+        cache.prefetch_all();
+        std::thread::scope(|s| {
+            for t in 0..2 {
+                let cache = &cache;
+                s.spawn(move || {
+                    for e in (t..32).step_by(3) {
+                        get_soon(cache, 1, &[e, 31 - e]);
+                        get_soon(cache, 0, &[e]);
+                    }
+                });
+            }
+        });
+        loaded(&cache, 0);
+        loaded(&cache, 1);
+        assert!(cache.get(2, &[0]).is_err());
+        assert!(cache.loading(2));
+        // Layer 2's failed reads: one each, and one retry.
+        let start = Instant::now();
+        while cache.stats().resident < 96 {
+            assert!(start.elapsed().as_secs() < 20, "not all claimed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let s = cache.stats();
+        assert!((96 * 96..=97 * 96).contains(&s.loaded_bytes), "{s:?}");
+        assert_eq!(cache.inner.lock().unwrap().bytes, 96 * 96);
+    }
+
+    #[test]
+    fn background_load_waits_for_requested_reads() {
+        let mut cache = small_cache("yield", 1, 8, 1 << 20, 1);
+        let shared = cache.inner.clone();
+        // Holds the background thread before its first claim.
+        let inner = shared.lock().unwrap();
+        cache.prefetch_all();
+        let loading = cache.loading.clone().unwrap();
+        // A requested read under way.
+        *loading.wanted.lock().unwrap() += 1;
+        drop(inner);
+        // It does not wait for the load.
+        get_soon(&cache, 0, &[7]);
+        std::thread::sleep(Duration::from_millis(50));
+        // At most the claim made before the request, and the request's.
+        assert!(cache.stats().resident <= 2);
+        assert!(cache.loading(0));
+        loading.done();
+        loaded(&cache, 0);
     }
 
     #[test]

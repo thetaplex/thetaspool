@@ -54,9 +54,12 @@ Each was measured with Qwen3.8 and rejected.
 
 ## Consequences
 
-- Qwen4, 155 tokens: first token after 19.0 s, not 26.1 s.
-- Qwen3.8, 974 tokens: first token after 82.1 s, not 110.1 s. Replies ran at
-  2.07 tokens/s, not 1.68, before the cache cap.
+- Cold starts and streamed replies are faster
+  ([measurements](../reference/benchmarks/2026-12-26-usb-ssd-m3-pro.md)). With
+  about 930 prompt tokens, Qwen3.8 gives its first token after 81 s, not 110 s,
+  and replies at 2.6 tokens/s, not 1.7.
+- While a model loads, a layer can run on the routed kernels, which round
+  differently, so greedy text can differ from that of a loaded model.
 - Locked memory is not available to other programs. `--no-lock` does not turn
   off the lock of cached experts.
 - The first reply tokens of a model that still loads are slower.

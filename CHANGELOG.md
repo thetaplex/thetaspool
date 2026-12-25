@@ -21,6 +21,7 @@ All notable changes are recorded here. The format follows
 - With `THETASPOOL_PROFILE`, each step shows its calls, and `run` prints the prompt and the reply apart. With drafting, `run` also prints the number of reply passes.
 - Metal: with `--mtp`, Qwen4 replies are 1.7 to 1.9 times faster than in 0.1.4 on an M3 Pro, and 2 to 22% faster without MTP ([measurements](docs/reference/benchmarks/2026-12-24-metal-m3-pro.md)). The MTP block now runs on the GPU in one submission, drafting stops when a draft is unlikely to be accepted, and long contexts share attention work between tokens.
 - CUDA: Qwen4 runs much faster on a T4 than in 0.1.4: prompts of 900 to 4,900 tokens 8 to 13 times, replies 1.5 to 1.8 times, and 7 to 9 times with `--mtp` ([measurements](docs/reference/benchmarks/2026-12-24-cuda-t4.md), ADR 22).
+- CUDA: Qwen4 replies on a T4 are a further 7% faster on average, and 9% with `--mtp`. A layer waits only for copies of experts that it uses, and the CPU computes missed experts in about half the time (AVX-512 VNNI, on the thread team of ADR 23; ADR 30).
 - CUDA: greedy text can differ from 0.1.4, because the new kernels round differently. The same prompt still gives the same text, with MTP on or off.
 - The expert cache counts its budget in bytes, not in experts, so the larger MTP experts no longer take it over the budget.
 - Vulkan on Qualcomm Adreno uses the CPU by default, as Intel does (ADR 28); `THETASPOOL_VULKAN=1` forces the GPU.

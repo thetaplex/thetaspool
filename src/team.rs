@@ -2,9 +2,10 @@
 //!
 //! A reply token is hundreds of tiny fork-joins. Rayon workers fall asleep
 //! between them, and waking them costs more than the work. CPU passes of one
-//! token run on this team instead; everything else stays on rayon. A thread
-//! uses the team only while it holds the guard from [`enter`], so GPU backends,
-//! which never take it, never start these threads.
+//! token run on this team instead, and so do the experts that a reply on CUDA
+//! computes on the CPU; everything else stays on rayon. A thread uses the team
+//! only while it holds the guard from [`enter`], so Metal and Vulkan, which
+//! never take it, never start these threads.
 //!
 //! A guard may ask for fewer threads ([`enter_sized`]). The workers past that
 //! size are benched: parked, not spinning, and given no work until a job of a

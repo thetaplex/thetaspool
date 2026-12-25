@@ -15,7 +15,8 @@ fn check(model: &str, expected: &str) {
     );
     for backend in [&["--cpu"][..], &[]] {
         let out = Command::new(env!("CARGO_BIN_EXE_thetaspool"))
-            .args(["run", &path, "-p", PROMPT, "-n", "16"])
+            // The gpt-oss reference includes channel markers hidden by default.
+            .args(["run", &path, "-p", PROMPT, "-n", "16", "--raw-output"])
             .args(backend)
             .output()
             .unwrap();

@@ -5,7 +5,7 @@
 //! blocks. Sequence state (`Store`) is shared memory, so the GPU updates it in place.
 
 use super::*;
-use crate::metal::{Batch, Buf, Epilogue, Glu, Gpu, Wrapped};
+use crate::metal::{Batch, Buf, Epilogue, Glu, Gpu, Ref, Wrapped};
 
 /// State rows per simdgroup of `dn_rec` (`DN_R` in kernels.metal).
 const DN_R: usize = 4;
@@ -74,6 +74,90 @@ pub(super) fn fattn(
         ],
         [nh, t.div_ceil(8), 1],
         hd / 2,
+    );
+}
+
+pub(super) enum Few<'a> {
+    Gated {
+        gate: Ref<'a>,
+        selection: Option<[Ref<'a>; 2]>,
+    },
+    Sinks {
+        sinks: Ref<'a>,
+        window: usize,
+    },
+}
+
+/// Short batches with eight query heads per KV head. Split the visible keys
+/// across threadgroups, then combine their unnormalised results.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attn_few(
+    g: &Gpu,
+    b: &mut Batch,
+    [q, k, v, out]: [Ref; 4],
+    mode: Few,
+    hd: usize,
+    nh: usize,
+    nkv: usize,
+    pos: usize,
+    t: usize,
+    scale: f32,
+) {
+    let (aux, sel, window, use_sink) = match mode {
+        Few::Gated { gate, selection } => (gate, selection, 0, false),
+        Few::Sinks { sinks, window } => (sinks, None, window, true),
+    };
+    let [sb, ob] = sel.unwrap_or([q, q]);
+    let keys = if window == 0 {
+        pos + t
+    } else {
+        (pos + t).min(window)
+    };
+    // Chunks of the keys, for enough threadgroups to fill the GPU.
+    let chunks = keys.div_ceil(64).min(16);
+    let name = match hd {
+        64 => "attn_few_64",
+        128 => "attn_few_128",
+        _ => "attn_few_256",
+    };
+    let part = g.buf_dirty(t * nh * chunks * hd * 4);
+    let ml = g.buf_dirty(t * nh * chunks * 8);
+    b.call(
+        name,
+        &[
+            q.into(),
+            k.into(),
+            v.into(),
+            part.at(0).into(),
+            ml.at(0).into(),
+            sb.into(),
+            ob.into(),
+            nh.into(),
+            nkv.into(),
+            scale.into(),
+            pos.into(),
+            (sel.is_some() as u32).into(),
+            chunks.into(),
+            window.into(),
+        ],
+        [nkv, t, chunks],
+        hd / 2,
+    );
+    b.barrier();
+    b.call(
+        "attn_join",
+        &[
+            part.at(0).into(),
+            ml.at(0).into(),
+            aux.into(),
+            out.into(),
+            hd.into(),
+            nh.into(),
+            chunks.into(),
+            (use_sink as u32).into(),
+        ],
+        [nh, t, 1],
+        hd,
     );
 }
 
@@ -1570,49 +1654,20 @@ impl Model {
             return self.gmm(g, b, &format!("{p}.attn_output.weight"), &out, t);
         }
         if t < 8 && nh == 8 * nkv && [64, 128, 256].contains(&hd) {
-            // Chunks of the keys, for enough threadgroups to fill the GPU.
-            let chunks = (pos + t).div_ceil(64).min(16);
-            let name = match hd {
-                64 => "attn_few_64",
-                128 => "attn_few_128",
-                _ => "attn_few_256",
-            };
-            let part = g.buf_dirty(t * nh * chunks * hd * 4);
-            let ml = g.buf_dirty(t * nh * chunks * 8);
-            b.call(
-                name,
-                &[
-                    q.at(0).into(),
-                    kw.at(0).into(),
-                    vw.at(0).into(),
-                    part.at(0).into(),
-                    ml.at(0).into(),
-                    sb.at(0).into(),
-                    ob.at(0).into(),
-                    nh.into(),
-                    nkv.into(),
-                    scale.into(),
-                    pos.into(),
-                    (sel.is_some() as u32).into(),
-                    chunks.into(),
-                ],
-                [nkv, t, chunks],
-                hd / 2,
-            );
-            b.barrier();
-            b.call(
-                "attn_join",
-                &[
-                    part.at(0).into(),
-                    ml.at(0).into(),
-                    qg.at(0).into(),
-                    out.at(0).into(),
-                    hd.into(),
-                    nh.into(),
-                    chunks.into(),
-                ],
-                [nh, t, 1],
+            attn_few(
+                g,
+                b,
+                [q.at(0), kw.at(0), vw.at(0), out.at(0)],
+                Few::Gated {
+                    gate: qg.at(0),
+                    selection: sel.as_ref().map(|(s, o)| [s.at(0), o.at(0)]),
+                },
                 hd,
+                nh,
+                nkv,
+                pos,
+                t,
+                scale,
             );
             b.barrier();
             return self.gmm(g, b, &format!("{p}.attn_output.weight"), &out, t);

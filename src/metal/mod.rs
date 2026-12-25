@@ -1231,22 +1231,41 @@ mod tests {
     #[test]
     fn attn_few_matches_cpu() {
         let Some(gpu) = Gpu::new() else { return };
-        let (nh, nkv, hd, t) = (16, 2, 64, 3);
+        let (nh, nkv) = (16, 2);
         let gen_f =
             |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
-        for (pos, use_sel, chunks) in [
-            (0, false, 1),
-            (20, false, 4),
-            (300, false, 16),
-            (300, true, 16),
+        for (hd, t, pos, use_sel, chunks, sink_window) in [
+            (64, 3, 0, false, 1, None),
+            (64, 3, 20, false, 4, None),
+            (64, 3, 300, false, 16, None),
+            (64, 3, 300, true, 16, None),
+            (64, 1, 0, false, 1, Some(0)),
+            (64, 3, 126, false, 2, Some(128)),
+            (64, 1, 300, false, 16, Some(128)),
+            (64, 7, 300, false, 16, Some(0)),
+            (128, 1, 128, false, 2, Some(128)),
+            (256, 3, 126, false, 3, Some(0)),
         ] {
+            let name = match hd {
+                64 => "attn_few_64",
+                128 => "attn_few_128",
+                _ => "attn_few_256",
+            };
+            let window: usize = sink_window.unwrap_or(0);
             let keys = pos + t;
             let q = gen_f(t * nh * hd, 0.37);
             let (k, v) = (gen_f(keys * nkv * hd, 0.11), gen_f(keys * nkv * hd, 0.23));
             let gate = gen_f(t * nh * 2 * hd, 0.05);
+            let sinks: Vec<f32> = (0..nh).map(|h| h as f32 - 5.0).collect();
             let lists: Vec<Vec<u32>> = (0..t)
                 .map(|ti| {
-                    (0..(pos + ti + 1) as u32)
+                    let end: usize = pos + ti + 1;
+                    let start = if window == 0 {
+                        0
+                    } else {
+                        end.saturating_sub(window)
+                    };
+                    (start as u32..end as u32)
                         .filter(|k| !use_sel || k % 3 != 1)
                         .collect()
                 })
@@ -1260,14 +1279,15 @@ mod tests {
                 o += l.len();
             }
             off.u32s_mut()[t] = o as u32;
-            let [qb, kb, vb, gb] = [&q, &k, &v, &gate].map(|x| gpu.upload(&[x]));
+            let aux = if sink_window.is_some() { &sinks } else { &gate };
+            let [qb, kb, vb, gb] = [&q, &k, &v, aux].map(|x| gpu.upload(&[x]));
             let part = gpu.buf(t * nh * chunks * hd * 4);
             let ml = gpu.buf(t * nh * chunks * 8);
             let out = gpu.buf(t * nh * hd * 4);
             let scale = 1.0 / (hd as f32).sqrt();
             let mut b = gpu.batch();
             b.call(
-                "attn_few_64",
+                name,
                 &[
                     qb.at(0).into(),
                     kb.at(0).into(),
@@ -1282,6 +1302,7 @@ mod tests {
                     pos.into(),
                     (use_sel as u32).into(),
                     chunks.into(),
+                    window.into(),
                 ],
                 [nkv, t, chunks],
                 hd / 2,
@@ -1297,6 +1318,7 @@ mod tests {
                     hd.into(),
                     nh.into(),
                     chunks.into(),
+                    (sink_window.is_some() as u32).into(),
                 ],
                 [nh, t, 1],
                 hd,
@@ -1314,9 +1336,11 @@ mod tests {
                             at(&k, key).iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale
                         })
                         .collect();
-                    let m = s.iter().fold(f32::MIN, |a, &b| a.max(b));
+                    let m = s
+                        .iter()
+                        .fold(sink_window.map_or(f32::MIN, |_| sinks[h]), |a, &b| a.max(b));
                     let mut want = vec![0.0f32; hd];
-                    let mut sum = 0.0;
+                    let mut sum = sink_window.map_or(0.0, |_| (sinks[h] - m).exp());
                     for (&key, s) in list.iter().zip(&s) {
                         let p = (s - m).exp();
                         sum += p;
@@ -1327,10 +1351,14 @@ mod tests {
                     let gt = &gate[(ti * nh * 2 + h * 2 + 1) * hd..][..hd];
                     let got = &out.f32s()[(ti * nh + h) * hd..][..hd];
                     for ((a, w), g) in got.iter().zip(&want).zip(gt) {
-                        let b = w / sum / (1.0 + (-g).exp());
+                        let b = if sink_window.is_some() {
+                            w / sum
+                        } else {
+                            w / sum / (1.0 + (-g).exp())
+                        };
                         assert!(
                             (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
-                            "pos {pos} sel {use_sel} t {ti} head {h}: {a} vs {b}"
+                            "{name} pos {pos} sel {use_sel} window {sink_window:?} t {ti} head {h}: {a} vs {b}"
                         );
                     }
                 }

@@ -1030,7 +1030,8 @@ kernel void attn_few(device const float *q [[buffer(0)]], device const float *K 
                      device const uint *off [[buffer(6)]], constant uint &nh [[buffer(7)]],
                      constant uint &nkv [[buffer(8)]], constant float &scale [[buffer(9)]],
                      constant uint &pos0 [[buffer(10)]], constant uint &use_sel [[buffer(11)]],
-                     constant uint &C [[buffer(12)]], uint3 gp [[threadgroup_position_in_grid]],
+                     constant uint &C [[buffer(12)]], constant uint &window [[buffer(13)]],
+                     uint3 gp [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint ln [[thread_index_in_simdgroup]]) {
     constexpr uint NS = HD / 64, NT = 32 * NS;
@@ -1045,13 +1046,15 @@ kernel void attn_few(device const float *q [[buffer(0)]], device const float *K 
         simdgroup_load(qm[d], qt + 8 * d, HD);
         o[d] = make_filled_simdgroup_matrix<float, 8, 8>(0);
     }
-    uint n = use_sel ? off[t + 1] - off[t] : pos0 + t + 1;
+    uint past = pos0 + t + 1;
+    uint lo = window && past > window ? past - window : 0;
+    uint n = use_sel ? off[t + 1] - off[t] : past - lo;
     device const uint *ks = sel + (use_sel ? off[t] : 0);
     uint per = ((n + C - 1) / C + 7) & ~7u, end = min(n, (c + 1) * per);
     float m = -INFINITY, l = 0.0f; // simdgroup 0, lanes 0..7: head ln's max and sum
     for (uint j0 = c * per; j0 < end; j0 += 8) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 8) kj[tid] = j0 + tid < end ? (use_sel ? ks[j0 + tid] : j0 + tid) : 0xffffffffu;
+        if (tid < 8) kj[tid] = j0 + tid < end ? (use_sel ? ks[j0 + tid] : lo + j0 + tid) : 0xffffffffu;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint e = tid; e < 8 * HD; e += NT) {
             uint key = kj[e / HD];
@@ -1106,23 +1109,25 @@ kernel void attn_few(device const float *q [[buffer(0)]], device const float *K 
     template [[host_name("attn_few_" #d)]] kernel void attn_few<d>(device const float *,        \
         device const float *, device const float *, device float *, device float2 *,           \
         device const uint *, device const uint *, constant uint &, constant uint &,              \
-        constant float &, constant uint &, constant uint &, constant uint &, uint3, uint, uint, uint);
+        constant float &, constant uint &, constant uint &, constant uint &, constant uint &, uint3, uint, uint, uint);
 ATTN_FEW(64)
 ATTN_FEW(128)
 ATTN_FEW(256)
 
-// The C chunks of `attn_few` merged, times the output gate as in `attention`.
+// Merge the C chunks. Qwen applies an output gate. For gpt-oss add the
+// learned sink once per head to the denominator, with no value vector.
 // Grid (nh, T); threads over hd.
 kernel void attn_join(device const float *part [[buffer(0)]], device const float2 *ml [[buffer(1)]],
-                      device const float *gate [[buffer(2)]], device float *out [[buffer(3)]],
+                      device const float *aux [[buffer(2)]], device float *out [[buffer(3)]],
                       constant uint &hd [[buffer(4)]], constant uint &nh [[buffer(5)]],
-                      constant uint &C [[buffer(6)]], uint2 gp [[threadgroup_position_in_grid]],
+                      constant uint &C [[buffer(6)]], constant uint &use_sink [[buffer(7)]],
+                      uint2 gp [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]], uint2 ntg2 [[threads_per_threadgroup]]) {
     ulong row = (ulong)gp.y * nh + gp.x;
-    float m = -INFINITY;
+    float m = use_sink ? aux[gp.x] : -INFINITY;
     for (uint c = 0; c < C; c++) m = max(m, ml[row * C + c].x);
     for (uint i = tid; i < hd; i += ntg2.x) {
-        float acc = 0, sum = 0;
+        float acc = 0, sum = use_sink ? exp(aux[gp.x] - m) : 0;
         for (uint c = 0; c < C; c++) {
             float2 v = ml[row * C + c];
             if (v.y == 0) continue;
@@ -1130,7 +1135,9 @@ kernel void attn_join(device const float *part [[buffer(0)]], device const float
             acc += part[(row * C + c) * hd + i] * w;
             sum += v.y * w;
         }
-        out[row * hd + i] = acc / sum * sigm(gate[(ulong)gp.y * nh * 2 * hd + gp.x * 2 * hd + hd + i]);
+        float y = acc / sum;
+        if (!use_sink) y *= sigm(aux[(ulong)gp.y * nh * 2 * hd + gp.x * 2 * hd + hd + i]);
+        out[row * hd + i] = y;
     }
 }
 

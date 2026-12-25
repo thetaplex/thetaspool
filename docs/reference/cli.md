@@ -46,7 +46,7 @@ time. The server keeps model states at the start and end of recent replies and
 reuses the longest one that prefixes the next prompt; `usage.prompt_tokens_details.cached_tokens`
 reports how many tokens were reused.
 
-`max_tokens` and `max_completion_tokens` (default 1024) limit the answer tokens
+`max_tokens` and `max_completion_tokens` (default 4096) limit the answer tokens
 only. Reasoning is not counted. This differs from the OpenAI and Anthropic APIs,
 where the limit includes reasoning. `usage` still counts all generated tokens.
 As a safety stop, reasoning alone stops at 4096 tokens, or at the limit if it is

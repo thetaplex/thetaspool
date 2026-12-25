@@ -383,8 +383,7 @@ pub fn run(passes: usize) -> io::Result<()> {
 }
 
 fn measure(path: &Path, passes: usize) -> io::Result<()> {
-    let mut m = Model::open(path, None, 0, 16)?;
-    m.force_cpu();
+    let mut m = Model::open_cpu(path, None, 0, 16)?;
     // Every expert is in RAM: nothing to read ahead.
     m.early.on = false;
     m.split_head().expect("a Q8_0 head on x86-64");

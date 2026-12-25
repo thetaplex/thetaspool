@@ -522,8 +522,7 @@ fn unmapped_models_give_the_same_logits() {
         for split in [false, true] {
             // A cache of one expert reads each from its file at every use.
             let open = || {
-                let mut m = Model::open(path, mtp, 1, 2).unwrap();
-                m.force_cpu();
+                let mut m = Model::open_cpu(path, mtp, 1, 2).unwrap();
                 if split {
                     m.split_head();
                 }
@@ -553,8 +552,7 @@ fn unmapped_models_give_the_same_logits() {
 fn an_unaccounted_tensor_keeps_the_files_mapped() {
     let dir = tmpdir("keepmaps");
     let path = build_oss(&dir);
-    let mut model = Model::open(&path, None, 1, 2).unwrap();
-    model.force_cpu();
+    let mut model = Model::open_cpu(&path, None, 1, 2).unwrap();
     let tokens = [3, 1, 4, 1, 5];
     let want = run(&model, &tokens);
     // Expert weights of a layer the model has none of: not in the copy of the
@@ -585,8 +583,7 @@ fn an_unaccounted_tensor_keeps_the_files_mapped() {
 fn prompt_state_snapshot_resumes_exactly() {
     let dir = tmpdir("snap");
     let path = build_model(&dir, false);
-    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
-    model.force_cpu();
+    let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let prefix: Vec<u32> = (0..13).map(|i| (i * 5 + 2) % VOCAB as u32).collect();
     let turn = [4u32, 9, 1, 30, 22];
 
@@ -614,12 +611,10 @@ fn a_moving_budget_keeps_the_logits() {
     let dir = tmpdir("moving-budget");
     let path = build_model(&dir, false);
     let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
-    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
-    model.force_cpu();
+    let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let want = run(&model, &tokens);
     let all = model.experts.total_bytes();
-    let mut model = Model::open(&path, None, all, 2).unwrap();
-    model.force_cpu();
+    let mut model = Model::open_cpu(&path, None, all, 2).unwrap();
     model.experts.adapt(None);
     model.experts.set_floor(0);
     let mut st = model.new_state();
@@ -637,8 +632,7 @@ fn a_moving_budget_keeps_the_logits() {
 fn batched_prompt_matches_token_by_token() {
     let dir = tmpdir("batch");
     let path = build_model(&dir, false);
-    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
-    model.force_cpu();
+    let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
     let one = run(&model, &tokens);
     let mut st = model.new_state();
@@ -661,8 +655,7 @@ fn batched_prompt_matches_token_by_token() {
 fn large_batch_matches_512_chunks() {
     let dir = tmpdir("bigbatch");
     let path = build_model(&dir, false);
-    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
-    model.force_cpu();
+    let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let tokens: Vec<u32> = (0..600).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
     let mut big = model.new_state();
     let want = model.forward_batch(&mut big, &tokens, None).unwrap();
@@ -835,8 +828,7 @@ fn gpu_matches_cpu() {
         eprintln!("no usable GPU; skipped");
         return;
     }
-    let mut cpu = Model::open(&path, None, 1 << 30, 2).unwrap();
-    cpu.force_cpu();
+    let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
     let (a, b) = (run(&gpu, &tokens), run(&cpu, &tokens));
     for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
@@ -882,8 +874,7 @@ fn lock_trunk_locks_the_trunk() {
 fn copy_trunk_keeps_output() {
     let dir = tmpdir("copy");
     let path = build_model(&dir, false);
-    let mut m = Model::open(&path, None, 1, 2).unwrap();
-    m.force_cpu();
+    let mut m = Model::open_cpu(&path, None, 1, 2).unwrap();
     let tokens = [3u32, 5, 7];
     let before = run(&m, &tokens);
     let saved: Vec<(String, Vec<u8>)> =
@@ -946,8 +937,7 @@ fn sweep_keeps_cached_experts() {
 fn a_gpt_oss_prompt_keeps_cached_experts() {
     let dir = tmpdir("osssweep");
     let path = build_oss(&dir);
-    let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
-    m.force_cpu();
+    let mut m = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     // The prompt loads 11 more experts, over both layers: not all of them fit,
     // but a layer's own and the 2 used before do.
     let expert = m.experts.total_bytes() / 32;
@@ -1045,8 +1035,7 @@ fn gpu_matches_cpu_split() {
         eprintln!("no usable GPU; skipped");
         return;
     }
-    let mut cpu = Model::open(&path, None, 1 << 30, 2).unwrap();
-    cpu.force_cpu();
+    let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
     let (a, b) = (run(&gpu, &tokens), run(&cpu, &tokens));
     for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
@@ -1070,8 +1059,7 @@ fn early_reads_change_no_logits() {
             for threads in [None, Some(1), Some(2), Some(8), Some(usize::MAX)] {
                 // With the usual thresholds, and always guessing.
                 for always in [false, true] {
-                    let mut m = Model::open(path, None, budget, 2).unwrap();
-                    m.force_cpu();
+                    let mut m = Model::open_cpu(path, None, budget, 2).unwrap();
                     m.early.on = threads.is_some();
                     m.early.threads = threads;
                     if always {
@@ -1111,8 +1099,7 @@ fn drift_guess_forgets_on_rewind_and_new_conversation() {
     let one = (3 * D * FF * 4) as usize;
     // (logits, the guesses each one-token pass queued).
     let run = |on: bool| {
-        let mut m = Model::open(&path, mtp.as_deref(), 10 * one, 2).unwrap();
-        m.force_cpu();
+        let mut m = Model::open_cpu(&path, mtp.as_deref(), 10 * one, 2).unwrap();
         m.early.on = on;
         (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
         let (mut logits, mut queued) = (vec![], vec![]);
@@ -1153,11 +1140,7 @@ fn drift_guess_forgets_on_rewind_and_new_conversation() {
 fn split_head_picks_the_same_tokens_and_logits() {
     let dir = tmpdir("splithead");
     let path = build_head(&dir, false, false, "output.weight#q8").0;
-    let open = || {
-        let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
-        m.force_cpu();
-        m
-    };
+    let open = || Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
     let (whole, mut split) = (open(), open());
     assert_eq!(split.split_head().is_some(), cfg!(target_arch = "x86_64"));
     let (mut a, mut b, mut c) = (whole.new_state(), split.new_state(), split.new_state());
@@ -1239,8 +1222,7 @@ fn drafting_models(dir: &Path) -> Vec<(&'static str, Model)> {
     let oss = build_oss(dir);
     let (qwen, mtp) = build_head(dir, false, true, "output.weight#q8");
     let open = |path: &Path, mtp: Option<&Path>, split: bool| {
-        let mut m = Model::open(path, mtp, 1 << 30, 2).unwrap();
-        m.force_cpu();
+        let mut m = Model::open_cpu(path, mtp, 1 << 30, 2).unwrap();
         if split {
             m.split_head();
         }

@@ -571,10 +571,12 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
         ),
         Some(f) => Some(PathBuf::from(f)),
     };
-    let mut m = Model::open(path, mtp.as_deref(), 0, a.get("io-threads", 16))?;
-    if a.has("cpu") {
-        m.force_cpu();
-    }
+    let (mtp, io) = (mtp.as_deref(), a.get("io-threads", 16));
+    let mut m = if a.has("cpu") {
+        Model::open_cpu(path, mtp, 0, io)?
+    } else {
+        Model::open(path, mtp, 0, io)?
+    };
     let mut trunk_note = String::new();
     // The split head is private memory, like the trunk's copy, in place of its
     // part of that copy.

@@ -780,6 +780,31 @@ impl Model {
         expert_budget: usize,
         io_threads: usize,
     ) -> io::Result<Self> {
+        Self::open_with(path, mtp, expert_budget, io_threads, true)
+    }
+
+    /// [`Self::open`] for the CPU: starts no GPU backend. CUDA keeps its pinned
+    /// host memory until the process ends, so opening one only to drop it costs
+    /// RAM.
+    pub fn open_cpu(
+        path: &Path,
+        mtp: Option<&Path>,
+        expert_budget: usize,
+        io_threads: usize,
+    ) -> io::Result<Self> {
+        Self::open_with(path, mtp, expert_budget, io_threads, false)
+    }
+
+    fn open_with(
+        path: &Path,
+        mtp: Option<&Path>,
+        expert_budget: usize,
+        io_threads: usize,
+        use_gpu: bool,
+    ) -> io::Result<Self> {
+        // No GPU backend is compiled in on this target.
+        #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "vulkan")))]
+        let _ = use_gpu;
         let mut g = Gguf::open(path)?;
         let mut cfg = Config::from_gguf(&g)?;
         if let Some(m) = mtp {
@@ -824,22 +849,34 @@ impl Model {
         let experts = ExpertCache::new(store, expert_budget, io_threads);
         Ok(Self {
             #[cfg(target_os = "macos")]
-            gpu: crate::metal::Gpu::new().filter(|gpu| {
-                // Other architectures run on shared ops, which fall back to the
-                // CPU per op; Qwen4's own GPU path needs a kernel for every matrix.
-                cfg.arch != Arch::Qwen4
-                    || g.tensors.iter().all(|(n, t)| {
-                        t.dims.len() < 2
-                            || ["conv1d", "ple_", "token_embd"]
-                                .iter()
-                                .any(|s| n.contains(s))
-                            || gpu.fits(t.ty, t.dims[0] as usize)
-                    })
-            }),
+            gpu: if use_gpu {
+                crate::metal::Gpu::new().filter(|gpu| {
+                    // Other architectures run on shared ops, which fall back to the
+                    // CPU per op; Qwen4's own GPU path needs a kernel for every matrix.
+                    cfg.arch != Arch::Qwen4
+                        || g.tensors.iter().all(|(n, t)| {
+                            t.dims.len() < 2
+                                || ["conv1d", "ple_", "token_embd"]
+                                    .iter()
+                                    .any(|s| n.contains(s))
+                                || gpu.fits(t.ty, t.dims[0] as usize)
+                        })
+                })
+            } else {
+                None
+            },
             #[cfg(feature = "cuda")]
-            cuda: crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new),
+            cuda: if use_gpu {
+                crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new)
+            } else {
+                None
+            },
             #[cfg(feature = "vulkan")]
-            vulkan: crate::vulkan::Vulkan::new(),
+            vulkan: if use_gpu {
+                crate::vulkan::Vulkan::new()
+            } else {
+                None
+            },
             cfg,
             g,
             experts,
@@ -926,6 +963,14 @@ impl Model {
             return "vulkan";
         }
         "cpu"
+    }
+
+    /// Whether a CPU pass runs on the thread team. The team lost 11% of gpt-oss
+    /// reply speed on an M3 Pro (29.5 to 26.1 tok/s) while it gained 19 to 26%
+    /// on a Graviton3 (ADR 29); the cause is not known. Waiting time and thread
+    /// priority made no difference.
+    fn takes_team(&self) -> bool {
+        self.backend() == "cpu" && !(cfg!(target_os = "macos") && self.cfg.arch == Arch::GptOss)
     }
 
     /// Maximum Vulkan weight-cache allocation backed by shared host RAM.
@@ -1483,7 +1528,7 @@ impl Model {
             return Ok(vec![]);
         };
         // Steps of one token, as small as a pass of one.
-        let _team = (self.backend() == "cpu").then(team::enter);
+        let _team = self.takes_team().then(team::enter);
         // Step 0 of this draft replaces one left by an earlier draft.
         if st.paired.take().is_some() {
             self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
@@ -1703,14 +1748,14 @@ impl Model {
     /// them on the spinning team. GPU backends never take the guard. The
     /// threads change only here, between passes.
     fn team_for(&self, tokens: usize) -> Option<team::Guard> {
-        (tokens <= SMALL_PASS && self.backend() == "cpu").then(team::enter)
+        (tokens <= SMALL_PASS && self.takes_team()).then(team::enter)
     }
 
     /// [`Self::team_for`] a `forward_batch`: a pass of one token reads ahead,
     /// and then computes on fewer threads.
     fn pass_team(&self, tokens: usize) -> Option<team::Guard> {
         match tokens {
-            1 if self.backend() == "cpu" => Some(team::enter_sized(self.early.begin_pass())),
+            1 if self.takes_team() => Some(team::enter_sized(self.early.begin_pass())),
             _ => self.team_for(tokens),
         }
     }

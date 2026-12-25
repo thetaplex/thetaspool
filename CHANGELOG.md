@@ -13,7 +13,8 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
-- CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).
+- `--cpu` no longer starts a GPU backend first.
+- CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23, except gpt-oss on macOS, ADR 29), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).
 - CPU on x86-64: `run` and `serve` hold a Q8_0 output head in private memory, split in two, so that a greedy pick reads about half of it (ADR 24). The backend line says `head split (N GB)`; `--no-lock` turns it off.
 - Windows, CPU: once the trunk is copied, the model files are no longer mapped, so experts are read many at once (ADR 25). While experts are streamed, a small read now and then keeps the drive out of its low-power state.
 - CPU: the default expert cache makes room for a long request. On Windows it also leaves 1.5 GB free at start instead of 0.5 GB, shrinks while less than 1 GB is free and grows back later (ADR 27). A `--budget-gb` that does not fit gets a warning.

@@ -426,6 +426,12 @@ impl Gpu {
             .clone()
     }
 
+    /// The memory the GPU can keep resident without slowing down
+    /// (`recommendedMaxWorkingSetSize`), in bytes.
+    pub fn recommended_working_set(&self) -> u64 {
+        unsafe { msg_send![&self.device, recommendedMaxWorkingSetSize] }
+    }
+
     /// Whether the GPU has a kernel for this matrix.
     pub fn supports(&self, m: &QMatrix) -> bool {
         self.fits(m.ty, m.cols)

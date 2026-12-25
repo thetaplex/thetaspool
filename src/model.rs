@@ -973,6 +973,15 @@ impl Model {
         self.backend() == "cpu" && !(cfg!(target_os = "macos") && self.cfg.arch == Arch::GptOss)
     }
 
+    /// What Metal recommends the GPU keeps resident, in bytes.
+    pub fn gpu_working_set(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return Some(g.recommended_working_set());
+        }
+        None
+    }
+
     /// Maximum Vulkan weight-cache allocation backed by shared host RAM.
     pub fn shared_gpu_memory_budget(&self) -> usize {
         #[cfg(feature = "vulkan")]

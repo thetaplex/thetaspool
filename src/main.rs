@@ -333,6 +333,26 @@ fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Ar
     logits
 }
 
+/// The share of Metal's `recommendedMaxWorkingSetSize` that the default cache
+/// and the trunk may take while experts stream. Nearer to it the driver maps
+/// experts again and again: with Qwen3.8-Flash-Next on a 36 GB M3 Pro (30.15
+/// GB recommended, 3.5 GB trunk), replies ran at 2.26, 2.46, 2.63, 2.78 and
+/// 2.75 tok/s with `--budget-gb` 26, 24.5, 23, 21.5 and 20.
+const METAL_SHARE: f64 = 0.83;
+
+/// The default budget on Metal, in bytes: `budget`, capped by `METAL_SHARE` of
+/// `recommended` less the whole `trunk` (at least 1 GB) when it cannot hold all
+/// `total` bytes of experts.
+fn metal_budget(budget: usize, total: usize, recommended: u64, trunk: u64) -> usize {
+    if budget >= total {
+        return budget;
+    }
+    let cap = ((recommended as f64 * METAL_SHARE) as u64)
+        .saturating_sub(trunk)
+        .max(1_000_000_000);
+    budget.min(cap as usize)
+}
+
 /// The expert cache budget in bytes: `--budget-gb`, or the default for a
 /// model whose trunk (see `trunk_bytes`) takes `trunk` bytes.
 fn gb(a: &Args, trunk: u64, trunk_copied: bool, shared_gpu_budget: usize, cpu: bool) -> usize {
@@ -637,6 +657,13 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
         shared_gpu_budget,
         m.backend() == "cpu",
     );
+    let budget = match m.gpu_working_set() {
+        Some(recommended) if !a.has("budget-gb") => {
+            let total = m.experts.total_bytes();
+            metal_budget(budget, total, recommended, trunk_bytes(&m.g))
+        }
+        _ => budget,
+    };
     m.experts.set_budget(budget);
     // A budget given by hand stays; the default makes room as requests and
     // the rest of the machine need it.
@@ -1230,6 +1257,21 @@ mod tests {
             parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"],
             "auto"
         );
+    }
+
+    #[test]
+    fn metal_budget_leaves_the_gpu_room_only_when_experts_stream() {
+        const G: u64 = 1_000_000_000;
+        let budget = |budget: u64, total: u64, recommended, trunk| {
+            metal_budget(budget as usize, total as usize, recommended, trunk) as u64
+        };
+        // Streaming: 0.83 of 30 GB, less the trunk.
+        assert_eq!(budget(26 * G, 80 * G, 30 * G, 4 * G), 20_900_000_000);
+        // Already under the cap, and all experts fit: untouched.
+        assert_eq!(budget(12 * G, 80 * G, 30 * G, 4 * G), 12 * G);
+        assert_eq!(budget(26 * G, 18 * G, 30 * G, 4 * G), 26 * G);
+        // A trunk that takes it all leaves 1 GB.
+        assert_eq!(budget(5 * G, 80 * G, 4 * G, 8 * G), G);
     }
 
     #[test]

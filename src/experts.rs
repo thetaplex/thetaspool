@@ -408,6 +408,9 @@ pub struct ExpertCache {
     /// Threads of their own for reads ahead of the router, so that a requested
     /// read never queues behind one; made at the first such read.
     ahead_pool: OnceLock<rayon::ThreadPool>,
+    /// Threads of `read_rows`, so that a row never queues behind experts; made
+    /// at the first call.
+    rows_pool: OnceLock<rayon::ThreadPool>,
     io_threads: usize,
     /// `Inner::ahead.len()`, so that `get_routed` costs nothing extra with none.
     unsettled: AtomicUsize,
@@ -452,6 +455,7 @@ impl ExpertCache {
             inner: Arc::default(),
             pool,
             ahead_pool: OnceLock::new(),
+            rows_pool: OnceLock::new(),
             io_threads,
             unsettled: AtomicUsize::new(0),
             keep_awake,
@@ -1033,8 +1037,8 @@ impl ExpertCache {
     }
 
     /// `f` of each of `rows` (`row_bytes` each, from `base` in file `shard`),
-    /// read uncached in parallel on the I/O pool. For big tables outside the
-    /// experts, which through mmap would fill the page cache.
+    /// read uncached in parallel on I/O threads of their own. For big tables
+    /// outside the experts, which through mmap would fill the page cache.
     pub fn read_rows<T: Send>(
         &self,
         shard: usize,
@@ -1044,7 +1048,10 @@ impl ExpertCache {
         f: impl Fn(&[u8]) -> T + Sync,
     ) -> io::Result<Vec<T>> {
         let file = &self.store.files[shard];
-        self.pool.install(|| {
+        let pool = self
+            .rows_pool
+            .get_or_init(|| io_pool(self.io_threads, "ts-rows"));
+        pool.install(|| {
             rows.par_iter()
                 .map(|&r| Ok(f(&file.read(base + (r * row_bytes) as u64, row_bytes)?)))
                 .collect()
@@ -1808,6 +1815,20 @@ mod tests {
         // Shrunk to what was held less a step: here, the floor.
         assert_eq!(cache.budget(), 1);
         assert!(cache.stats().resident <= 1);
+    }
+
+    #[test]
+    fn rows_do_not_queue_behind_experts() {
+        let cache = small_cache("rows", 1, 4, 1 << 20, 1);
+        let (held, rx) = std::sync::mpsc::channel::<()>();
+        cache.pool.spawn(move || {
+            rx.recv_timeout(Duration::from_secs(20)).ok();
+        });
+        let start = Instant::now();
+        let got = cache.read_rows(0, 0, 32, &[1], |b| b[0]).unwrap();
+        assert!(start.elapsed().as_secs() < 10, "waited for the experts");
+        assert_eq!(got, [7]);
+        drop(held);
     }
 
     #[test]

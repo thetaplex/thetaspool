@@ -1594,35 +1594,31 @@ extern "C" __global__ void index_score(const float *q, const float *B, const u32
 // The indexer's choice for token t: keep the k best of the complete blocks of
 // r keys (index_score) and list their positions,
 // then those past the last block. plan[3t] = (where the list begins, blocks,
-// k). Grid (T).
+// k). Grid (ceil(most / 32), T), 32 threads.
 extern "C" __global__ void index_select(const u32 *plan, const float *score, u32 *sel, u32 r,
                                         u32 pos0, u32 most) {
-    __shared__ __align__(16) float near[4096];
-    u32 t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    u32 t = blockIdx.y, lane = threadIdx.x, j = 32 * blockIdx.x + lane;
     u32 off = plan[3 * t], n = plan[3 * t + 1], k = plan[3 * t + 2];
     const float *s = score + (u64)t * most;
-    // The scores are read many times each: from shared memory when they fit.
-    bool fits = n <= 4096;
-    for (u32 j = tid; j < n && fits; j += nt) near[j] = s[j];
-    __syncthreads();
-    const float *sr = fits ? near : s;
     u32 fours = n & ~3u;
-    // ponytail: rank by comparing all pairs, blocks^2 work; a sort if contexts
-    // get long enough for that to show.
-    for (u32 j = tid; j < n; j += nt) {
-        float v = sr[j];
+    // ponytail: rank by comparing all pairs, blocks^2 work spread over the SMs
+    // (a warp for 32 blocks; its lanes load the same scores); a sort if
+    // contexts get long enough for that to show.
+    if (j < n) {
+        float v = s[j];
         u32 rank = 0;
         for (u32 i = 0; i < fours; i += 4) {
-            float4 x = *(const float4 *)(sr + i);
+            float4 x = *(const float4 *)(s + i);
             rank += (x.x > v || (x.x == v && i < j)) + (x.y > v || (x.y == v && i + 1 < j)) +
                     (x.z > v || (x.z == v && i + 2 < j)) + (x.w > v || (x.w == v && i + 3 < j));
         }
-        for (u32 i = fours; i < n; i++) rank += sr[i] > v || (sr[i] == v && i < j);
+        for (u32 i = fours; i < n; i++) rank += s[i] > v || (s[i] == v && i < j);
         // The kept blocks are listed best first: a block's rank is its place.
         if (rank < k)
             for (u32 e = 0; e < r; e++) sel[off + rank * r + e] = j * r + e;
     }
-    for (u32 e = tid; n * r + e < pos0 + t + 1; e += nt) sel[off + k * r + e] = n * r + e;
+    if (blockIdx.x == 0)
+        for (u32 e = lane; n * r + e < pos0 + t + 1; e += 32) sel[off + k * r + e] = n * r + e;
 }
 
 // Causal attention for one (head h, token t), keys lo ..= pos0 + t with

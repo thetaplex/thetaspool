@@ -11,6 +11,8 @@ cold, 3.99 tok/s restart), an M3 Pro (Metal, 4.0 tok/s reply) and a T4 (CUDA,
 
 See [2026-12-18-trunk-copy.md](2026-12-18-trunk-copy.md) for agent turns with the trunk copy, including 120B-class models on 8 and 16 GB.
 
+See [2026-12-25-windows-laptop-cpu.md](2026-12-25-windows-laptop-cpu.md) for all three models against llama.cpp on a 16 GB Windows laptop.
+
 ## Setup
 
 | | |

@@ -7,6 +7,7 @@
 //! likely to diverge: at the start of the reply, and after the reply ends.
 
 use crate::model::{Model, State};
+use crate::spec::Auto;
 use crate::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -390,6 +391,8 @@ pub struct Engine {
     pub name: String,
     /// MTP draft tokens per step (0: no drafting).
     pub draft: usize,
+    /// `--draft auto`: greedy replies draft while it pays, instead.
+    pub auto: bool,
     stop: Vec<u32>,
     im_end: Option<u32>,
 }
@@ -423,6 +426,7 @@ impl Engine {
             batch,
             name,
             draft: 0,
+            auto: false,
             stop,
             im_end,
         })
@@ -458,6 +462,13 @@ impl Engine {
             None => (self.model.new_state(), 0),
         };
         s.cached_tokens = done;
+        // The states kept for later requests, and the snapshot this one adds.
+        // A longer reply grows its state as it goes.
+        let positions = ids.len() + max_tokens.min(1024);
+        let shape = self.model.memory_shape();
+        let kept = self.cache.bytes() as u64 + ids.len() as u64 * shape.per_position + shape.fixed;
+        self.model
+            .admit(&mut st, ids.len() - done, positions, self.batch, kept);
         // Snapshot at the start of the last message: the next request repeats
         // everything before it even if it re-renders this reply differently.
         let im_start = self
@@ -468,7 +479,7 @@ impl Engine {
             .iter()
             .rposition(|&t| Some(t) == im_start)
             .filter(|&b| b > done);
-        let mut logits = match turn {
+        let logits = match turn {
             Some(b) => {
                 self.prefill(&mut st, &ids[done..b])?;
                 self.cache.insert(ids[..b].to_vec(), st.clone());
@@ -487,6 +498,7 @@ impl Engine {
         // Picked tokens not yet emitted; all but the last are already run.
         let mut queue = vec![sampler.sample(&logits)];
         let mut q = 0;
+        let mut drafter = (self.auto && sampler.temperature <= 0.0).then(|| Auto::new(&ids));
         while out.len() < max_tokens {
             let next = queue[q];
             q += 1;
@@ -520,18 +532,34 @@ impl Engine {
                 continue;
             }
             q = 0;
+            if let Some(drafter) = &mut drafter {
+                let stop = |t: u32| self.stop.contains(&t);
+                queue = drafter.step(&self.model, &mut st, next, &[], &stop)?;
+                continue;
+            }
             if self.draft == 0 {
-                logits = self.model.forward(&mut st, next, None)?;
-                queue = vec![sampler.sample(&logits)];
+                let token = if sampler.temperature <= 0.0 {
+                    // The greedy pick needs no logits.
+                    self.model.forward_top(&mut st, next, &[])?
+                } else {
+                    sampler.sample(&self.model.forward(&mut st, next, None)?)
+                };
+                queue = vec![token];
                 continue;
             }
             let d = self.model.draft(&mut st, next, self.draft)?;
             let stop = |t: u32| self.stop.contains(&t);
-            queue = self
-                .model
-                .verify(&mut st, next, &d, &mut |lg| sampler.sample(lg), &stop)?;
+            queue = if sampler.temperature <= 0.0 {
+                self.model.verify_top(&mut st, next, &d, &[], &stop)?
+            } else {
+                self.model
+                    .verify(&mut st, next, &d, &mut |lg| sampler.sample(lg), &stop)?
+            };
             s.drafted += d.len();
             s.accepted += queue.len() - 1;
+        }
+        if let Some(d) = drafter {
+            (s.drafted, s.accepted) = (d.drafted, d.accepted);
         }
         s.completion_tokens = out.len();
         s.decode_s = t1.elapsed().as_secs_f64();
@@ -637,8 +665,8 @@ impl Engine {
             stats.expert_reply_bytes as f64 / 1e9
         );
         if std::env::var_os("THETASPOOL_PROFILE").is_some() {
-            for (label, secs) in crate::model::profile_report() {
-                eprintln!("  {label:<20} {secs:>8.3} s");
+            for (label, secs, calls) in crate::model::profile_take() {
+                eprintln!("  {label:<20} {secs:>8.3} s {calls:>10} calls");
             }
         }
         if let Some(sse) = sse.as_mut() {

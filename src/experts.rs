@@ -341,12 +341,46 @@ const JOIN: usize = 4 << 20;
 /// with two, and each one more is a longer wait for a requested read.
 const BACKGROUND: usize = 4;
 
+/// Requested reads queued or running. The background load and a prompt's
+/// guesses start nothing while there are any.
+#[derive(Default)]
+struct Requested {
+    reads: Mutex<usize>,
+    /// Signalled when there are none, and by `wake`.
+    idle: Condvar,
+}
+
+impl Requested {
+    fn add(&self, n: usize) {
+        *self.reads.lock().unwrap() += n;
+    }
+
+    fn done(&self) {
+        let mut reads = self.reads.lock().unwrap();
+        *reads -= 1;
+        if *reads == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Wait until none is under way, or `stop`.
+    fn wait(&self, stop: impl Fn() -> bool) {
+        let reads = self.reads.lock().unwrap();
+        drop(self.idle.wait_while(reads, |&mut n| n > 0 && !stop()));
+    }
+
+    /// Make waiters look at their `stop` again, after `set`.
+    fn wake(&self, set: impl FnOnce()) {
+        // Under the lock, or a thread about to wait would miss the signal.
+        let _reads = self.reads.lock().unwrap();
+        set();
+        self.idle.notify_all();
+    }
+}
+
 /// The background load of `prefetch_all`, which gives way to requested reads.
 struct Loading {
-    /// Requested reads queued or running.
-    wanted: Mutex<usize>,
-    /// Signalled when there are none, and on `stop`.
-    idle: Condvar,
+    requested: Arc<Requested>,
     /// Experts of each layer not read yet.
     left: Vec<AtomicUsize>,
     /// Set once not every expert is to stay: nothing more is loaded or locked.
@@ -367,28 +401,16 @@ impl Loading {
         }
     }
 
-    /// A requested read has ended.
-    fn done(&self) {
-        let mut wanted = self.wanted.lock().unwrap();
-        *wanted -= 1;
-        if *wanted == 0 {
-            self.idle.notify_all();
-        }
-    }
-
     /// Wait until no requested read is under way; false once stopped.
     fn wait_idle(&self) -> bool {
-        let wanted = self.wanted.lock().unwrap();
         let stopped = || self.stop.load(Ordering::Relaxed);
-        drop(self.idle.wait_while(wanted, |&mut n| n > 0 && !stopped()));
+        self.requested.wait(stopped);
         !stopped()
     }
 
     fn stop(&self) {
-        // Under the lock, or a thread about to wait would miss the signal.
-        let _wanted = self.wanted.lock().unwrap();
-        self.stop.store(true, Ordering::Relaxed);
-        self.idle.notify_all();
+        self.requested
+            .wake(|| self.stop.store(true, Ordering::Relaxed));
     }
 }
 
@@ -509,8 +531,6 @@ struct Entry {
     sweep: u64,
     /// Tokens of sweeps that chose it.
     uses: u32,
-    /// Loaded ahead by a prefetch during a sweep and not used yet.
-    waiting: bool,
     ahead: Ahead,
 }
 
@@ -562,17 +582,12 @@ pub struct Sweep<'a>(&'a ExpertCache);
 
 impl Drop for Sweep<'_> {
     fn drop(&mut self) {
-        let mut inner = self.0.inner.lock().unwrap();
-        inner.sweep = 0;
-        // A sweep that ends early (error path) must not leave entries protected forever.
-        for e in inner.map.values_mut() {
-            e.waiting = false;
-        }
+        self.0.inner.lock().unwrap().sweep = 0;
     }
 }
 
 /// LRU cache of experts with a byte budget. Loads run on a dedicated I/O pool so
-/// `prefetch` overlaps disk reads with compute.
+/// disk reads overlap compute.
 pub struct ExpertCache {
     store: Arc<ExpertStore>,
     /// Bytes the cache may hold now.
@@ -593,6 +608,7 @@ pub struct ExpertCache {
     unsettled: AtomicUsize,
     /// Windows only, and only used for direct reads.
     keep_awake: Option<KeepAwake>,
+    requested: Arc<Requested>,
     /// Set by `prefetch_all`.
     loading: Option<Arc<Loading>>,
     /// Where removed entries are dropped, made at the first: unlocking an
@@ -650,6 +666,7 @@ impl ExpertCache {
             io_threads,
             unsettled: AtomicUsize::new(0),
             keep_awake,
+            requested: Arc::default(),
             loading: None,
             #[cfg(target_os = "macos")]
             dropper: OnceLock::new(),
@@ -791,8 +808,7 @@ impl ExpertCache {
         *budget = total.max(*budget);
         let n = self.store.num_experts;
         let loading = Arc::new(Loading {
-            wanted: Mutex::new(0),
-            idle: Condvar::new(),
+            requested: self.requested.clone(),
             left: (0..self.store.layers.len())
                 .map(|l| AtomicUsize::new(if self.store.has_experts(l) { n } else { 0 }))
                 .collect(),
@@ -827,7 +843,6 @@ impl ExpertCache {
                             last_used: inner.tick,
                             sweep: 0,
                             uses: 0,
-                            waiting: false,
                             ahead: Ahead::No,
                         });
                         let bytes = store.layer_expert_bytes(key.0 as usize);
@@ -934,9 +949,6 @@ impl ExpertCache {
                     && !ent.failed()
                 {
                     ent.last_used = tick;
-                    if count {
-                        ent.waiting = false;
-                    }
                     if ent.sweep != 0 && ent.sweep != cur {
                         ent.sweep = 0;
                     }
@@ -973,7 +985,6 @@ impl ExpertCache {
                         last_used: tick,
                         sweep: cur,
                         uses: 0,
-                        waiting: cur != 0 && !count,
                         ahead: Ahead::No,
                     },
                 );
@@ -995,15 +1006,13 @@ impl ExpertCache {
         if reads.is_empty() {
             return;
         }
-        if let Some(l) = &self.loading {
-            *l.wanted.lock().unwrap() += reads.len();
-        }
-        let loading = self.loading.clone();
+        self.requested.add(reads.len());
+        let (loading, requested) = (self.loading.clone(), self.requested.clone());
         let done = move |key: Key, cell: &Cell| {
             if let Some(l) = &loading {
                 l.read(key, cell);
-                l.done();
             }
+            requested.done();
         };
         if self.store.direct {
             for (key, cell) in reads {
@@ -1058,6 +1067,17 @@ impl ExpertCache {
     /// reads nothing. An expert already held is left as it is. Nothing for a
     /// layer still loading: the background load reads it.
     pub fn read_ahead(&self, layer: usize, ids: &[usize], cap: usize) {
+        self.guess(layer, ids, cap, usize::MAX, false);
+    }
+
+    /// `read_ahead` in a prompt pass: up to `most` of `ids`, in their order,
+    /// each read once no requested read is under way.
+    pub fn read_ahead_prompt(&self, layer: usize, ids: &[usize], most: usize) {
+        // Those of the layer before may still be read.
+        self.guess(layer, ids, 2 * most, most, true);
+    }
+
+    fn guess(&self, layer: usize, ids: &[usize], cap: usize, most: usize, behind: bool) {
         // A guess dropped here would be skipped by the background load for good.
         if !self.store.has_experts(layer) || self.loading(layer) {
             return;
@@ -1069,7 +1089,7 @@ impl ExpertCache {
         let free = cap.saturating_sub(inner.ahead_out);
         let held = |k: &Key| inner.map.get(k).is_some_and(|e| !e.failed());
         let mut wanted: Vec<Key> = keys.iter().filter(|k| !held(k)).copied().collect();
-        wanted.truncate(free);
+        wanted.truncate(free.min(most));
         if wanted.is_empty() {
             return;
         }
@@ -1077,20 +1097,21 @@ impl ExpertCache {
         for &key in &wanted {
             self.remove(&mut inner, key);
         }
-        let fit = self.make_room(&mut inner, bytes, wanted.len(), &keys);
+        let fit = self.make_room(&mut inner, layer, bytes, wanted.len(), &keys);
         for &key in &wanted[..fit] {
             inner.tick += 1;
             let tick = inner.tick;
             let cell: Cell = Arc::default();
+            let sweep = inner.sweep;
             self.insert(
                 &mut inner,
                 key,
                 Entry {
                     cell: cell.clone(),
                     last_used: tick,
-                    sweep: 0,
+                    // A sweep's guess is a load of the sweep.
+                    sweep,
                     uses: 0,
-                    waiting: false,
                     ahead: Ahead::Queued,
                 },
             );
@@ -1100,7 +1121,12 @@ impl ExpertCache {
             miss = self.store.layers[layer].map(|s| s[0].shard);
             let (store, shared) = (self.store.clone(), self.inner.clone());
             let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+            let after = behind.then(|| self.requested.clone());
             self.ahead_pool().spawn(move || {
+                // Before the claim: a request takes the entry over meanwhile.
+                if let Some(r) = after {
+                    r.wait(|| false);
+                }
                 {
                     let mut inner = shared.lock().unwrap();
                     let inner = &mut *inner;
@@ -1180,8 +1206,17 @@ impl ExpertCache {
 
     /// Room for up to `want` experts of `bytes` each without going over the
     /// budget, as `read_ahead` may take it: how many fit, after evicting just
-    /// enough for them, the same victims as one at a time.
-    fn make_room(&self, inner: &mut Inner, bytes: u64, want: usize, spare: &[Key]) -> usize {
+    /// enough for them, the same victims as one at a time. In a sweep only its
+    /// loads of other layers than the one before `layer` may go, never what was
+    /// in use before it.
+    fn make_room(
+        &self,
+        inner: &mut Inner,
+        layer: usize,
+        bytes: u64,
+        want: usize,
+        spare: &[Key],
+    ) -> usize {
         let used = inner.bytes;
         let budget = self.limit();
         let over = |n: usize| (used + n as u64 * bytes).saturating_sub(budget);
@@ -1189,7 +1224,7 @@ impl ExpertCache {
         if need == 0 {
             return want;
         }
-        let old = inner.pass[0];
+        let (old, sweeping) = (inner.pass[0], inner.sweep != 0);
         // One scan for the first victims in eviction order that cover `need`:
         // a max-heap gives up its last while the others still cover it.
         let mut victims = BinaryHeap::new();
@@ -1204,9 +1239,13 @@ impl ExpertCache {
         };
         for (&key, e) in &inner.map {
             let evictable = e.cell.get().is_some()
-                && !e.waiting
                 && !spare.contains(&key)
-                && (e.ahead == Ahead::Unneeded || (e.ahead == Ahead::No && e.last_used < old));
+                && match e.ahead {
+                    Ahead::Unneeded => true,
+                    Ahead::No if sweeping => e.sweep != 0 && key.0 as usize + 1 != layer,
+                    Ahead::No => e.last_used < old,
+                    _ => false,
+                };
             if evictable {
                 let size = self.store.layer_expert_bytes(key.0 as usize);
                 victims.push((e.rank(), key, size));
@@ -1257,13 +1296,12 @@ impl ExpertCache {
 
     /// Evict finished entries not used at `tick`, unneeded reads ahead first.
     /// Its loads go next, in the order of [`Entry::rank`], so the older working
-    /// set survives a sweep; entries prefetched but not yet used are kept so a
-    /// prefetched layer is not evicted before use. With no sweep and no unneeded
-    /// guess this is plain LRU.
+    /// set survives a sweep. With no sweep and no unneeded guess this is plain
+    /// LRU.
     // ponytail: O(n) scan per eviction over ~2k entries; a linked LRU if profiles show it.
     fn evict(&self, inner: &mut Inner, tick: u64) {
         while inner.bytes > self.limit() {
-            let ok = |e: &Entry| e.last_used < tick && e.cell.get().is_some() && !e.waiting;
+            let ok = |e: &Entry| e.last_used < tick && e.cell.get().is_some();
             let victim = inner
                 .map
                 .iter()
@@ -1323,18 +1361,10 @@ impl ExpertCache {
                 last_used: tick,
                 sweep: 0,
                 uses: 0,
-                waiting: false,
                 ahead: Ahead::No,
             },
         );
         self.evict(&mut inner, tick);
-    }
-
-    /// Warm the cache without waiting (e.g. the next layer's predicted experts).
-    pub fn prefetch(&self, layer: usize, ids: &[usize]) {
-        if self.store.has_experts(layer) {
-            self.request(layer, ids, false);
-        }
     }
 
     /// `f` of each of `rows` (`row_bytes` each, from `base` in file `shard`),
@@ -2225,9 +2255,8 @@ mod tests {
         // Holds the background thread before its first claim.
         let inner = shared.lock().unwrap();
         cache.prefetch_all();
-        let loading = cache.loading.clone().unwrap();
         // A requested read under way.
-        *loading.wanted.lock().unwrap() += 1;
+        cache.requested.add(1);
         drop(inner);
         // It does not wait for the load.
         get_soon(&cache, 0, &[7]);
@@ -2235,7 +2264,7 @@ mod tests {
         // At most the claim made before the request, and the request's.
         assert!(cache.stats().resident <= 2);
         assert!(cache.loading(0));
-        loading.done();
+        cache.requested.done();
         loaded(&cache, 0);
     }
 
@@ -2254,6 +2283,38 @@ mod tests {
             assert!(start.elapsed().as_secs() < 20, "never dropped");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// A sweep's guesses make room from its loads of earlier layers only, and
+    /// wait for requested reads.
+    #[test]
+    fn a_sweeps_guesses_spare_the_working_set() {
+        // Room for three; expert 0 of layer 0 was in use before the sweep.
+        let cache = small_cache("guessroom", 3, 8, 288, 1);
+        cache.mark_pass();
+        get_soon(&cache, 0, &[0]);
+        cache.mark_pass();
+        cache.mark_pass();
+        let _sweep = cache.sweep();
+        get_soon(&cache, 0, &[1]);
+        get_soon(&cache, 1, &[0]);
+        cache.requested.add(1);
+        // Room only from layer 0's sweep load: not the current layer's (1).
+        cache.read_ahead_prompt(2, &[0, 1], 8);
+        assert_eq!(state(&cache, 0, 0), Some(Ahead::No));
+        assert_eq!(state(&cache, 0, 1), None);
+        assert_eq!(state(&cache, 1, 0), Some(Ahead::No));
+        assert_eq!(state(&cache, 2, 0), Some(Ahead::Queued));
+        assert_eq!(state(&cache, 2, 1), None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cache.stats().early.started, 0, "did not wait");
+        cache.requested.done();
+        idle(&cache);
+        assert_eq!(cache.stats().early.started, 1);
+        assert_ne!(cache.inner.lock().unwrap().map[&(2, 0)].sweep, 0);
+        // No more than asked for.
+        cache.read_ahead_prompt(2, &[2, 3], 0);
+        assert_eq!(cache.stats().early.issued, 1);
     }
 
     #[test]

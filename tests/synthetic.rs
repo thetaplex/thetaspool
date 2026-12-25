@@ -906,9 +906,7 @@ fn copy_trunk_keeps_output() {
 /// One prompt pass over `ids` of every layer, as `forward_batch` does it.
 fn run_sweep(m: &Model, ids: &[usize]) {
     let _s = m.experts.sweep();
-    m.experts.prefetch(0, ids);
     for l in 0..4 {
-        m.experts.prefetch(l + 1, ids);
         m.experts.get(l, ids).unwrap();
     }
 }
@@ -1102,12 +1100,18 @@ fn early_reads_change_no_logits_on_the_gpu() {
         m.early.on = on;
         (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
         let mut st = m.new_state();
-        m.forward_batch(&mut st, &tokens[..4], None).unwrap();
-        let logits: Vec<Vec<f32>> = tokens[4..]
+        // A prompt pass, then one token at a time.
+        let first = m.forward_batch(&mut st, &tokens[..12], None).unwrap();
+        let prompt = m.experts.stats().early.issued;
+        if m.backend() == "metal" {
+            assert_eq!(prompt > 0, on, "{prompt} guesses in the prompt");
+        }
+        let mut logits: Vec<Vec<f32>> = tokens[12..]
             .iter()
             .map(|&t| m.forward(&mut st, t, None).unwrap())
             .collect();
-        let guessed = m.experts.stats().early.issued;
+        logits.push(first);
+        let guessed = m.experts.stats().early.issued - prompt;
         if m.backend() != "cuda" {
             assert_eq!(guessed > 0, on, "{guessed} guesses");
         }

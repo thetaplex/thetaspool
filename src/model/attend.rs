@@ -1,0 +1,635 @@
+//! CPU attention over the cached keys and values, for both architectures.
+//!
+//! The query heads that share a KV head are taken eight at a time, one head
+//! per lane, so a key is read once for all of them and every lane adds its
+//! products in the order a single dot product would. Softmax and the value sum
+//! keep each head's key order too: the result is bit for bit that of one dot
+//! product and one softmax per head.
+
+use crate::team;
+use rayon::prelude::*;
+
+/// Lanes of a vector: the query heads taken together.
+const L: usize = 8;
+type Lanes = [f32; L];
+/// Keys whose dot products run at once, to hide the latency of the adds.
+const TILE: usize = 4;
+/// Value floats a pair of heads sums at once.
+const SLICE: usize = 4 * L;
+/// Keys taken at a time: one unit of the score pass of a lone token, and the
+/// block a run of tokens shares.
+const KEYS: usize = 256;
+/// The most neighbouring tokens that take the keys together, once a KV head's
+/// keys and values pass `NEAR` floats: below it they stay in a core's cache
+/// while one token at a time reads them.
+const RUN: usize = 4;
+const NEAR: usize = 1 << 19;
+/// Below this many key and head pairs a fork costs more than it saves.
+const INLINE: usize = 1 << 11;
+/// `exp` is exactly zero below this.
+const ZERO: f32 = -104.0;
+/// How many keys ahead the loops ask for.
+const AHEAD: usize = 16;
+
+/// The keys one token attends to.
+pub(crate) enum Keys<'a> {
+    /// Positions `lo..hi`.
+    Span(usize, usize),
+    /// These positions, in this order.
+    List(&'a [usize]),
+}
+
+impl Keys<'_> {
+    fn len(&self) -> usize {
+        match *self {
+            Self::Span(lo, hi) => hi - lo,
+            Self::List(l) => l.len(),
+        }
+    }
+
+    fn at(&self, i: usize) -> usize {
+        match *self {
+            Self::Span(lo, _) => lo + i,
+            Self::List(l) => l[i],
+        }
+    }
+}
+
+/// The heads of one layer: `group` query heads share each of the `nkv` heads
+/// of the caches, all `hd` wide.
+#[derive(Clone, Copy)]
+pub(crate) struct Heads {
+    pub nkv: usize,
+    pub group: usize,
+    pub hd: usize,
+    pub scale: f32,
+}
+
+/// One KV head's rows of a cache: position `p` starts at `p * step + offset`.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    data: &'a [f32],
+    step: usize,
+    offset: usize,
+    /// The position of the first row in `data`.
+    base: usize,
+}
+
+impl<'a> Rows<'a> {
+    /// The rows of KV head `g` where they lie in a cache.
+    fn cached(h: Heads, cache: &'a [f32], g: usize) -> Self {
+        Self {
+            data: cache,
+            step: h.nkv * h.hd,
+            offset: g * h.hd,
+            base: 0,
+        }
+    }
+
+    fn at(&self, p: usize, hd: usize) -> &'a [f32] {
+        &self.data[(p - self.base) * self.step + self.offset..][..hd]
+    }
+}
+
+/// Positions `base..base + len` of each KV head of a cache, side by side: a
+/// head read in its own stride crowds into a few sets of the CPU's caches.
+fn pack(h: Heads, cache: &[f32], base: usize, len: usize, small: bool) -> Vec<f32> {
+    let mut packed = vec![0.0; h.nkv * len * h.hd];
+    let mut heads: Vec<(usize, &mut [f32])> = packed.chunks_mut(len * h.hd).enumerate().collect();
+    each(&mut heads, small, |(g, out)| {
+        for (p, out) in out.chunks_mut(h.hd).enumerate() {
+            out.copy_from_slice(Rows::cached(h, cache, *g).at(base + p, h.hd));
+        }
+    });
+    packed
+}
+
+/// Up to `L` query heads of one token that share KV head `g`.
+struct Set {
+    token: usize,
+    g: usize,
+    /// The first of them among the group's heads, and how many.
+    first: usize,
+    n: usize,
+    /// Their queries, transposed: `q[d][lane]`.
+    q: Vec<Lanes>,
+}
+
+/// Run `f` on every part, on the team or rayon.
+fn each<T: Send>(parts: &mut [T], small: bool, f: impl Fn(&mut T) + Send + Sync) {
+    if small || parts.len() < 2 {
+        parts.iter_mut().for_each(f);
+    } else if team::engaged() {
+        team::for_each_chunk_mut(parts, 1, |_, p| f(&mut p[0]));
+    } else {
+        parts.par_iter_mut().for_each(f);
+    }
+}
+
+/// For each token `t`, the output of each query head of `q[t]` over the keys
+/// `keys[t]` of the caches. A head's sink, when `sinks` is given, is one more
+/// logit with no value behind it.
+pub(crate) fn attend(
+    h: Heads,
+    q: &[&[f32]],
+    kc: &[f32],
+    vc: &[f32],
+    keys: &[Keys],
+    sinks: Option<&[f32]>,
+) -> Vec<Vec<f32>> {
+    let Heads { nkv, group, hd, .. } = h;
+    let nh = nkv * group;
+    let mut out: Vec<Vec<f32>> = q.iter().map(|_| vec![0.0f32; nh * hd]).collect();
+    let per_group = group.div_ceil(L);
+    let set = |i: usize| {
+        let (token, rest) = (i / (nkv * per_group), i % (nkv * per_group));
+        let (g, first) = (rest / per_group, rest % per_group * L);
+        let n = L.min(group - first);
+        let mut t = vec![[0.0; L]; hd];
+        for (d, t) in t.iter_mut().enumerate() {
+            for (lane, t) in t[..n].iter_mut().enumerate() {
+                *t = q[token][(g * group + first + lane) * hd + d];
+            }
+        }
+        Set {
+            token,
+            g,
+            first,
+            n,
+            q: t,
+        }
+    };
+    let total: usize = keys.iter().map(Keys::len).sum();
+    let small = total * nh < INLINE;
+    let sets = q.len() * nkv * per_group;
+    // Enough tokens to keep every thread busy: each unit is some neighbouring
+    // tokens and one KV head, and does all of its work. Otherwise the keys of
+    // a set, and then its heads in pairs, are shared out.
+    let threads = rayon::current_num_threads();
+    if q.len() * nkv >= 4 * threads {
+        // The positions any token reads: `base..end`.
+        let span = |k: &Keys| match *k {
+            Keys::Span(lo, hi) => (lo, hi),
+            Keys::List(l) => (
+                l.iter().copied().min().unwrap_or(0),
+                l.iter().max().map_or(0, |p| p + 1),
+            ),
+        };
+        let base = keys.iter().map(|k| span(k).0).min().unwrap_or(0);
+        let end = keys.iter().map(|k| span(k).1).max().unwrap_or(0);
+        let len = (end - base).max(1);
+        let run = if len * hd * 2 > NEAR {
+            (q.len() * nkv / (4 * threads)).clamp(1, RUN)
+        } else {
+            1
+        };
+        let mut units: Vec<(usize, usize, Vec<&mut [f32]>)> = vec![];
+        let mut rows: Vec<_> = out.iter_mut().map(|o| o.chunks_mut(group * hd)).collect();
+        for (r, rows) in rows.chunks_mut(run).enumerate() {
+            for g in 0..nkv {
+                let os = rows.iter_mut().map(|o| o.next().expect("one per KV head"));
+                units.push((r * run, g, os.collect()));
+            }
+        }
+        let ks = pack(h, kc, base, len, small);
+        let vs = pack(h, vc, base, len, small);
+        let packed = |data, g| Rows {
+            data,
+            step: hd,
+            offset: g * len * hd,
+            base,
+        };
+        each(&mut units, small, |(first, g, os)| {
+            let sets: Vec<Set> = (0..os.len())
+                .flat_map(|t| (0..per_group).map(move |p| (t, p)))
+                .map(|(t, p)| set(((*first + t) * nkv + *g) * per_group + p))
+                .collect();
+            let (k, v) = (packed(&ks, *g), packed(&vs, *g));
+            together(h, &sets, k, v, keys, sinks, os);
+        });
+        return out;
+    }
+    let sets: Vec<Set> = (0..sets).map(set).collect();
+    let mut sc: Vec<Vec<Lanes>> = sets
+        .iter()
+        .map(|s| vec![[0.0; L]; keys[s.token].len()])
+        .collect();
+    let mut chunks: Vec<(usize, usize, &mut [Lanes])> = sc
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(i, sc)| {
+            sc.chunks_mut(KEYS)
+                .enumerate()
+                .map(move |(c, sc)| (i, c * KEYS, sc))
+        })
+        .collect();
+    each(&mut chunks, small, |(i, from, sc)| {
+        let s = &sets[*i];
+        scores(h, s, Rows::cached(h, kc, s.g), &keys[s.token], *from, sc);
+    });
+    let mut pairs: Vec<(usize, usize, &mut [f32])> = out
+        .iter_mut()
+        .flat_map(|o| o.chunks_mut(group * hd))
+        .flat_map(|o| o.chunks_mut(L * hd))
+        .enumerate()
+        .flat_map(|(i, o)| {
+            o.chunks_mut(2 * hd)
+                .enumerate()
+                .map(move |(p, o)| (i, 2 * p, o))
+        })
+        .collect();
+    each(&mut pairs, small, |(i, lane, o)| {
+        let s = &sets[*i];
+        let w = softmax(h, s, *lane, &sc[*i], sinks);
+        let v = Rows::cached(h, vc, s.g);
+        values(h, &w, 0, v, &keys[s.token], 2.min(s.n - *lane), o);
+    });
+    out
+}
+
+/// `sets` of neighbouring tokens that share a KV head, `KEYS` keys at a time,
+/// so that a key or value in cache serves all of them. `os[t]` is the output
+/// of the KV head's query heads for the `t`th token.
+fn together(
+    h: Heads,
+    sets: &[Set],
+    kc: Rows,
+    vc: Rows,
+    keys: &[Keys],
+    sinks: Option<&[f32]>,
+    os: &mut [&mut [f32]],
+) {
+    let mut sc: Vec<Vec<Lanes>> = sets
+        .iter()
+        .map(|s| vec![[0.0; L]; keys[s.token].len()])
+        .collect();
+    let most = sc.iter().map(Vec::len).max().unwrap_or(0);
+    for from in (0..most).step_by(KEYS) {
+        for (s, sc) in sets.iter().zip(&mut sc) {
+            if from < sc.len() {
+                let to = sc.len().min(from + KEYS);
+                scores(h, s, kc, &keys[s.token], from, &mut sc[from..to]);
+            }
+        }
+    }
+    // A token's outputs, one pair of heads at a time.
+    let mut pairs = vec![];
+    let first = sets[0].token;
+    for (t, o) in os.iter_mut().enumerate() {
+        let of_token = sets.iter().zip(&sc).filter(|(s, _)| s.token == first + t);
+        for ((s, sc), o) in of_token.zip(o.chunks_mut(L * h.hd)) {
+            for (p, o) in o.chunks_mut(2 * h.hd).enumerate() {
+                pairs.push((s, 2 * p, softmax(h, s, 2 * p, sc, sinks), o));
+            }
+        }
+    }
+    for from in (0..most).step_by(KEYS) {
+        for (s, lane, w, o) in &mut pairs {
+            if from < w.len() {
+                let to = w.len().min(from + KEYS);
+                let k = &keys[s.token];
+                values(h, &w[from..to], from, vc, k, 2.min(s.n - *lane), o);
+            }
+        }
+    }
+}
+
+/// The scaled dot products of `set`'s heads with the keys from `from` on.
+fn scores(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { scores_avx2(h, set, kc, keys, from, sc) };
+    }
+    scores_body(h, set, kc, keys, from, sc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn scores_avx2(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+    scores_body(h, set, kc, keys, from, sc)
+}
+
+#[inline(always)]
+fn scores_body(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+    let Heads { hd, scale, .. } = h;
+    let key = |i: usize| kc.at(keys.at(from + i), hd);
+    let tiles = sc.len() / TILE * TILE;
+    for (t, sc) in sc[..tiles].chunks_exact_mut(TILE).enumerate() {
+        let k: [&[f32]; TILE] = std::array::from_fn(|i| key(t * TILE + i));
+        for i in 0..TILE {
+            let ahead = t * TILE + i + AHEAD;
+            if from + ahead < keys.len() {
+                prefetch(key(ahead));
+            }
+        }
+        sc.copy_from_slice(&dots(&set.q, k));
+    }
+    for (i, sc) in sc.iter_mut().enumerate().skip(tiles) {
+        *sc = dots(&set.q, [key(i)])[0];
+    }
+    for s in sc.iter_mut().flatten() {
+        *s *= scale;
+    }
+}
+
+/// Ask for `x`'s cache lines: a head's keys and values lie a stride apart,
+/// which the hardware prefetcher follows badly.
+#[inline(always)]
+fn prefetch(x: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    for line in x.chunks(16) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a hint about memory that `x` borrows.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = x;
+}
+
+/// Each lane of `q` times each of `keys`, summed in order.
+#[inline(always)]
+fn dots<const N: usize>(q: &[Lanes], keys: [&[f32]; N]) -> [Lanes; N] {
+    let keys = keys.map(|k| &k[..q.len()]);
+    // -0.0: what `Iterator::sum` starts from.
+    let mut a = [[-0.0f32; L]; N];
+    for (d, q) in q.iter().enumerate() {
+        for (a, k) in a.iter_mut().zip(&keys) {
+            let x = k[d];
+            for (a, q) in a.iter_mut().zip(q) {
+                *a += q * x;
+            }
+        }
+    }
+    a
+}
+
+/// Each key's weight for the one or two heads of `set` from `lane` on.
+fn softmax(h: Heads, set: &Set, lane: usize, sc: &[Lanes], sinks: Option<&[f32]>) -> Vec<[f32; 2]> {
+    let mut w = vec![[0.0f32; 2]; sc.len()];
+    for j in 0..2.min(set.n - lane) {
+        let head = set.g * h.group + set.first + lane + j;
+        let sink = sinks.map_or(f32::NEG_INFINITY, |s| s[head]);
+        let m = sc.iter().map(|s| s[lane + j]).fold(sink, f32::max);
+        let exp = |x: f32| if x < ZERO { 0.0 } else { x.exp() };
+        let mut sum = if sinks.is_some() { exp(sink - m) } else { 0.0 };
+        for (w, s) in w.iter_mut().zip(sc) {
+            w[j] = exp(s[lane + j] - m);
+            sum += w[j];
+        }
+        for w in &mut w {
+            w[j] /= sum;
+        }
+    }
+    w
+}
+
+/// Adds to the `n` heads of `o` the values of the keys from `from` on, each
+/// times its weight in `w`.
+fn values(h: Heads, w: &[[f32; 2]], from: usize, vc: Rows, keys: &Keys, n: usize, o: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { values_avx2(h, w, from, vc, keys, n, o) };
+    }
+    values_body(h, w, from, vc, keys, n, o)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn values_avx2(
+    h: Heads,
+    w: &[[f32; 2]],
+    from: usize,
+    vc: Rows,
+    keys: &Keys,
+    n: usize,
+    o: &mut [f32],
+) {
+    values_body(h, w, from, vc, keys, n, o)
+}
+
+/// `o[head] += w[key][head] * value[key]`, key by key, for the `n` heads of
+/// `o` (one or two).
+#[inline(always)]
+fn values_body(
+    h: Heads,
+    w: &[[f32; 2]],
+    first: usize,
+    vc: Rows,
+    keys: &Keys,
+    n: usize,
+    o: &mut [f32],
+) {
+    let Heads { hd, .. } = h;
+    let value = |i: usize| vc.at(keys.at(first + i), hd);
+    let whole = hd / SLICE * SLICE;
+    if n == 2 {
+        let (a, b) = o.split_at_mut(hd);
+        for at in (0..whole).step_by(SLICE) {
+            let a: &mut [f32; SLICE] = (&mut a[at..at + SLICE]).try_into().unwrap();
+            let b: &mut [f32; SLICE] = (&mut b[at..at + SLICE]).try_into().unwrap();
+            let (mut x, mut y) = (*a, *b);
+            for (i, &[wx, wy]) in w.iter().enumerate() {
+                // Adding zero times a value changes no sum: each starts at +0.
+                if wx == 0.0 && wy == 0.0 {
+                    continue;
+                }
+                if i + AHEAD < w.len() {
+                    prefetch(&value(i + AHEAD)[at..at + SLICE]);
+                }
+                let v: &[f32; SLICE] = value(i)[at..at + SLICE].try_into().unwrap();
+                for d in 0..SLICE {
+                    x[d] += wx * v[d];
+                    y[d] += wy * v[d];
+                }
+            }
+            (*a, *b) = (x, y);
+        }
+    }
+    // What is left: a lone head, or the floats past the last whole slice.
+    let from = if n == 2 { whole } else { 0 };
+    for (j, o) in o.chunks_mut(hd).enumerate() {
+        for (i, w) in w.iter().enumerate() {
+            if w[j] == 0.0 {
+                continue;
+            }
+            let v = &value(i)[from..];
+            o[from..]
+                .iter_mut()
+                .zip(v)
+                .for_each(|(o, v)| *o += w[j] * v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference: one head at a time.
+    fn one_by_one(
+        h: Heads,
+        q: &[&[f32]],
+        kc: &[f32],
+        vc: &[f32],
+        keys: &[Keys],
+        sinks: Option<&[f32]>,
+    ) -> Vec<Vec<f32>> {
+        let Heads {
+            nkv,
+            group,
+            hd,
+            scale,
+        } = h;
+        q.iter()
+            .zip(keys)
+            .map(|(q, keys)| {
+                let mut out = vec![0.0f32; nkv * group * hd];
+                for (head, o) in out.chunks_mut(hd).enumerate() {
+                    let g = head / group;
+                    let qh = &q[head * hd..(head + 1) * hd];
+                    let at = |c: &[f32], j: usize| c[(j * nkv + g) * hd..][..hd].to_vec();
+                    let idx: Vec<usize> = (0..keys.len()).map(|i| keys.at(i)).collect();
+                    let mut sc: Vec<f32> = idx
+                        .iter()
+                        .map(|&j| {
+                            let k = at(kc, j);
+                            qh.iter().zip(&k).map(|(x, y)| x * y).sum::<f32>() * scale
+                        })
+                        .collect();
+                    let sink = sinks.map_or(f32::NEG_INFINITY, |s| s[head]);
+                    let m = sc.iter().cloned().fold(sink, f32::max);
+                    let mut sum = if sinks.is_some() {
+                        (sink - m).exp()
+                    } else {
+                        0.0
+                    };
+                    sc.iter_mut().for_each(|s| {
+                        *s = (*s - m).exp();
+                        sum += *s;
+                    });
+                    for (&j, s) in idx.iter().zip(&sc) {
+                        let w = s / sum;
+                        o.iter_mut().zip(at(vc, j)).for_each(|(o, v)| *o += w * v);
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn values(n: usize, seed: u64, spread: f32) -> Vec<f32> {
+        let mut s = seed * 2 + 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * spread
+            })
+            .collect()
+    }
+
+    fn check(h: Heads, tokens: usize, pos: usize, window: usize, sinks: bool, list: bool) {
+        let nh = h.nkv * h.group;
+        let end = pos + tokens;
+        // A spread wide enough that some weights underflow to zero.
+        let kc = values(end * h.nkv * h.hd, 1, 8.0);
+        let vc = values(end * h.nkv * h.hd, 2, 1.0);
+        let q: Vec<Vec<f32>> = (0..tokens)
+            .map(|t| values(nh * h.hd, 3 + t as u64, 8.0))
+            .collect();
+        let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
+        let sink = values(nh, 99, 20.0);
+        let lists: Vec<Vec<usize>> = (0..tokens)
+            .map(|t| {
+                (0..=pos + t)
+                    .filter(|j| j % 3 != 1 || *j == pos + t)
+                    .collect()
+            })
+            .collect();
+        let keys: Vec<Keys> = (0..tokens)
+            .map(|t| {
+                let p = pos + t;
+                if list {
+                    Keys::List(&lists[t])
+                } else if window > 0 {
+                    Keys::Span((p + 1).saturating_sub(window), p + 1)
+                } else {
+                    Keys::Span(0, p + 1)
+                }
+            })
+            .collect();
+        let sinks = sinks.then_some(sink.as_slice());
+        let want = one_by_one(h, &q, &kc, &vc, &keys, sinks);
+        for team in [false, true] {
+            let _team = team.then(crate::team::enter);
+            let got = attend(h, &q, &kc, &vc, &keys, sinks);
+            let bits =
+                |v: &[Vec<f32>]| -> Vec<u32> { v.iter().flatten().map(|x| x.to_bits()).collect() };
+            assert!(
+                bits(&got) == bits(&want),
+                "nkv {} group {} hd {} tokens {tokens} pos {pos} window {window} sinks {} list {list} team {team}",
+                h.nkv,
+                h.group,
+                h.hd,
+                sinks.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn long_runs_match_one_head_at_a_time() {
+        // Keys enough that neighbouring tokens share them.
+        let h = Heads {
+            nkv: 2,
+            group: 12,
+            hd: 256,
+            scale: 1.0 / 16.0,
+        };
+        for (window, list) in [(0, false), (0, true), (1200, false)] {
+            check(h, 64, 1100, window, false, list);
+        }
+    }
+
+    #[test]
+    fn matches_one_head_at_a_time() {
+        // gpt-oss, Qwen4 and Qwen3.8 head shapes, and odd small ones.
+        let shapes = [
+            (8, 8, 64),
+            (2, 8, 256),
+            (2, 12, 256),
+            (2, 1, 8),
+            (1, 3, 40),
+            (3, 9, 12),
+        ];
+        for (nkv, group, hd) in shapes {
+            let h = Heads {
+                nkv,
+                group,
+                hd,
+                scale: 1.0 / (hd as f32).sqrt(),
+            };
+            for tokens in (1..=9).chain([64]) {
+                // Every batch size with and without window, sinks and lists;
+                // the positions take turns.
+                let positions = [0, 1, 3, 7, 130, 600];
+                for (i, pos) in positions.into_iter().enumerate() {
+                    if (tokens + i) % 3 != 0 && !(tokens == 1) {
+                        continue;
+                    }
+                    for (window, sinks, list) in [
+                        (0, false, false),
+                        (0, true, false),
+                        (128, true, false),
+                        (5, false, false),
+                        (0, false, true),
+                    ] {
+                        check(h, tokens, pos, window, sinks, list);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -4,7 +4,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use thetaspool::model::Model;
+use thetaspool::model::{Model, pick};
+use thetaspool::spec::Auto;
 
 // Tiny dimensions; layer 3 is full attention, the rest DeltaNet.
 const D: u64 = 64; // hidden
@@ -79,25 +80,51 @@ fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, 
         }
     }
     let mut off = 0u64;
-    for (name, dims, data) in tensors {
+    // A tensor named `..#q8` is stored as Q8_0, the others as F32.
+    let tensors: Vec<(&str, &Vec<u64>, u32, Vec<u8>)> = tensors
+        .iter()
+        .map(|(name, dims, data)| match name.strip_suffix("#q8") {
+            Some(name) => (name, dims, 8, q8(data)),
+            None => {
+                let bytes = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+                (name.as_str(), dims, 0, bytes)
+            }
+        })
+        .collect();
+    for (name, dims, ty, data) in &tensors {
         s(&mut b, name);
         b.extend((dims.len() as u32).to_le_bytes());
         dims.iter().for_each(|d| b.extend(d.to_le_bytes()));
-        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(ty.to_le_bytes());
         b.extend(off.to_le_bytes());
-        off += (data.len() as u64 * 4).div_ceil(32) * 32;
+        off += (data.len() as u64).div_ceil(32) * 32;
     }
     while !b.len().is_multiple_of(32) {
         b.push(0);
     }
-    for (_, _, data) in tensors {
+    for (_, _, _, data) in &tensors {
         let start = b.len();
-        data.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        b.extend(data);
         while !(b.len() - start).is_multiple_of(32) {
             b.push(0);
         }
     }
     std::fs::File::create(path).unwrap().write_all(&b).unwrap();
+}
+
+/// `data` as Q8_0 blocks: an f16 scale and 32 weights each.
+fn q8(data: &[f32]) -> Vec<u8> {
+    data.chunks(32)
+        .flat_map(|c| {
+            // A power of two, so that it is exact as f16.
+            let max = c.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let exp = (max / 127.0).log2().ceil().max(-14.0) as i32;
+            let scale = 2f32.powi(exp);
+            let head = (((exp + 15) as u16) << 10).to_le_bytes();
+            head.into_iter()
+                .chain(c.iter().map(move |v| (v / scale).round() as i8 as u8))
+        })
+        .collect()
 }
 
 /// Deterministic pseudo-random weights, scaled by fan-in.
@@ -118,6 +145,11 @@ fn build_model(dir: &Path, split: bool) -> PathBuf {
 
 /// The model, and with `mtp` its MTP block in a second file (as published).
 fn build(dir: &Path, split: bool, mtp: bool) -> (PathBuf, Option<PathBuf>) {
+    build_head(dir, split, mtp, "output.weight")
+}
+
+/// [`build`], with `head` as the name of the output head (`#q8`: as Q8_0).
+fn build_head(dir: &Path, split: bool, mtp: bool, head: &str) -> (PathBuf, Option<PathBuf>) {
     let mut seed = 0x9E37_79B9_7F4A_7C15;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let mat = |t: &mut Vec<_>, name: String, cols: u64, rows: u64, seed: &mut u64| {
@@ -145,7 +177,7 @@ fn build(dir: &Path, split: bool, mtp: bool) -> (PathBuf, Option<PathBuf>) {
     let hcd = HC * D;
     let conv = 2 * NK * DK + NV * DK;
     mat(&mut t, "token_embd.weight".into(), D, VOCAB, &mut seed);
-    mat(&mut t, "output.weight".into(), D, VOCAB, &mut seed);
+    mat(&mut t, head.into(), D, VOCAB, &mut seed);
     t.push(("output_hc_norm.weight".into(), vec![hcd], ones(hcd)));
     mat(
         &mut t,
@@ -474,6 +506,81 @@ fn runs_and_is_deterministic_across_cache_budgets() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// With the trunk copied and the files unmapped (Windows), nothing is read
+/// from them but experts and embedding rows: same logits, tokens and drafts
+/// for gpt-oss (with expert biases), Qwen4 and Qwen4 with its MTP file.
+#[test]
+fn unmapped_models_give_the_same_logits() {
+    let dir = tmpdir("unmap");
+    let oss = build_oss(&dir);
+    let (qwen, mtp) = build_head(&dir, false, true, "output.weight#q8");
+    for (name, path, mtp) in [
+        ("gpt-oss", &oss, None),
+        ("qwen4", &qwen, None),
+        ("qwen4 mtp", &qwen, mtp.as_deref()),
+    ] {
+        for split in [false, true] {
+            // A cache of one expert reads each from its file at every use.
+            let open = || {
+                let mut m = Model::open(path, mtp, 1, 2).unwrap();
+                m.force_cpu();
+                if split {
+                    m.split_head();
+                }
+                m
+            };
+            let mapped = open();
+            let mut unmapped = open();
+            unmapped.g.copy_trunk().unwrap();
+            assert_eq!(unmapped.unmap_files().unwrap(), cfg!(windows), "{name}");
+            let out = |model: &Model| {
+                let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+                let drafts = model.mtp.then(|| {
+                    let mut st = model.new_state();
+                    model.forward_batch(&mut st, &tokens[..9], None).unwrap();
+                    model.draft(&mut st, tokens[9], 3).unwrap()
+                });
+                (run(model, &tokens), greedy(model, &[], 12), drafts)
+            };
+            assert_eq!(out(&mapped), out(&unmapped), "{name}, split {split}");
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A tensor that is neither copied nor streamed keeps the files mapped.
+#[test]
+fn an_unaccounted_tensor_keeps_the_files_mapped() {
+    let dir = tmpdir("keepmaps");
+    let path = build_oss(&dir);
+    let mut model = Model::open(&path, None, 1, 2).unwrap();
+    model.force_cpu();
+    let tokens = [3, 1, 4, 1, 5];
+    let want = run(&model, &tokens);
+    // Expert weights of a layer the model has none of: not in the copy of the
+    // trunk, and not streamed.
+    let name = "blk.7.ffn_gate_exps.weight";
+    assert!(!model.experts.streams(name));
+    assert!(model.experts.streams("blk.1.ffn_down_exps.weight"));
+    assert!(!model.experts.streams("blk.1.ffn_down_exps.bias"));
+    let t = model
+        .g
+        .tensors
+        .remove("blk.0.ffn_gate_exps.weight")
+        .unwrap();
+    model.g.tensors.insert(name.into(), t);
+    model.g.copy_trunk().unwrap();
+    let kept = model.unmap_files();
+    if cfg!(windows) {
+        assert!(kept.unwrap_err().to_string().contains(name));
+    } else {
+        assert!(!kept.unwrap());
+    }
+    assert!(model.g.bytes(name).is_ok());
+    assert_eq!(run(&model, &tokens), want);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn prompt_state_snapshot_resumes_exactly() {
     let dir = tmpdir("snap");
@@ -498,6 +605,31 @@ fn prompt_state_snapshot_resumes_exactly() {
         .map(|&t| model.forward(&mut resumed, t, None).unwrap())
         .collect();
     assert_eq!(first, second);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_moving_budget_keeps_the_logits() {
+    use thetaspool::budget::ALLOWANCE;
+    let dir = tmpdir("moving-budget");
+    let path = build_model(&dir, false);
+    let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    model.force_cpu();
+    let want = run(&model, &tokens);
+    let all = model.experts.total_bytes();
+    let mut model = Model::open(&path, None, all, 2).unwrap();
+    model.force_cpu();
+    model.experts.adapt(None);
+    model.experts.set_floor(0);
+    let mut st = model.new_state();
+    for (i, &t) in tokens.iter().enumerate() {
+        // All, about half and none of the experts may stay.
+        let gone = [0, all / 2, all][i % 3] as u64;
+        model.experts.reserve(ALLOWANCE + gone);
+        assert_eq!(model.experts.budget() as u64, all as u64 - gone);
+        assert_eq!(model.forward(&mut st, t, None).unwrap(), want[i], "{i}");
+    }
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -809,6 +941,26 @@ fn sweep_keeps_cached_experts() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A gpt-oss prompt is a sweep too: what replies used stays cached.
+#[test]
+fn a_gpt_oss_prompt_keeps_cached_experts() {
+    let dir = tmpdir("osssweep");
+    let path = build_oss(&dir);
+    let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
+    m.force_cpu();
+    // The prompt loads 11 more experts, over both layers: not all of them fit,
+    // but a layer's own and the 2 used before do.
+    let expert = m.experts.total_bytes() / 32;
+    m.experts.set_budget(10 * expert);
+    m.experts.get(0, &[3, 7]).unwrap();
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    m.forward_batch(&mut m.new_state(), &prompt, None).unwrap();
+    let before = m.experts.stats().misses;
+    m.experts.get(0, &[3, 7]).unwrap();
+    assert_eq!(m.experts.stats().misses, before);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn second_sweep_reads_less() {
     let dir = tmpdir("sweeptwice");
@@ -899,6 +1051,342 @@ fn gpu_matches_cpu_split() {
     let (a, b) = (run(&gpu, &tokens), run(&cpu, &tokens));
     for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
         assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn early_reads_change_no_logits() {
+    let dir = tmpdir("early");
+    let path = build_model(&dir, false);
+    let split = build_model(&dir, true);
+    let tokens: Vec<u32> = (0..60).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    // One expert, about ten of the 32, and all of them.
+    let one = (3 * D * FF * 4) as usize;
+    for path in [&path, &split] {
+        let mut want = None;
+        for budget in [1, 10 * one, 1 << 30] {
+            // Off, then on with these threads while guessing.
+            for threads in [None, Some(1), Some(2), Some(8), Some(usize::MAX)] {
+                // With the usual thresholds, and always guessing.
+                for always in [false, true] {
+                    let mut m = Model::open(path, None, budget, 2).unwrap();
+                    m.force_cpu();
+                    m.early.on = threads.is_some();
+                    m.early.threads = threads;
+                    if always {
+                        (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
+                    }
+                    let mut st = m.new_state();
+                    m.forward_batch(&mut st, &tokens[..4], None).unwrap();
+                    let logits: Vec<Vec<f32>> = tokens[4..]
+                        .iter()
+                        .map(|&t| m.forward(&mut st, t, None).unwrap())
+                        .collect();
+                    assert_eq!(
+                        want.get_or_insert_with(|| logits.clone()),
+                        &logits,
+                        "budget {budget} threads {threads:?} always {always}"
+                    );
+                    let guessed = m.experts.stats().early.issued;
+                    if threads.is_none() {
+                        assert_eq!(guessed, 0);
+                    } else if always && budget == 10 * one {
+                        assert!(guessed > 0, "nothing read ahead");
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The drift guess needs the previous token's router inputs: none after a
+/// rewind or in a new conversation. Reads ahead change no logits meanwhile.
+#[test]
+fn drift_guess_forgets_on_rewind_and_new_conversation() {
+    let dir = tmpdir("drift");
+    let (path, mtp) = build(&dir, false, true);
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    let one = (3 * D * FF * 4) as usize;
+    // (logits, the guesses each one-token pass queued).
+    let run = |on: bool| {
+        let mut m = Model::open(&path, mtp.as_deref(), 10 * one, 2).unwrap();
+        m.force_cpu();
+        m.early.on = on;
+        (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
+        let (mut logits, mut queued) = (vec![], vec![]);
+        let mut step = |st: &mut thetaspool::model::State, t: u32| {
+            let before = m.experts.stats().early.issued;
+            logits.push(m.forward(st, t, None).unwrap());
+            queued.push(m.experts.stats().early.issued - before);
+        };
+        let mut st = m.new_state();
+        m.forward_batch(&mut st, &tokens[..4], None).unwrap();
+        tokens[4..20].iter().for_each(|&t| step(&mut st, t));
+        // Two drafts of which the first is rejected: a rewind.
+        let drafts = [tokens[21], tokens[22]];
+        let wrong = (tokens[21] + 1) % VOCAB as u32;
+        let got = m
+            .verify(&mut st, tokens[20], &drafts, &mut |_| wrong, &|_| false)
+            .unwrap();
+        assert_eq!((got.len(), st.pos), (1, 21));
+        tokens[21..30].iter().for_each(|&t| step(&mut st, t));
+        let mut new = m.new_state();
+        tokens[30..].iter().for_each(|&t| step(&mut new, t));
+        (logits, queued)
+    };
+    let (want, none) = run(false);
+    assert!(none.iter().all(|&q| q == 0));
+    // The first pass after the rewind and the first of the new conversation.
+    let (after_rewind, fresh) = (16, 25);
+    let (logits, queued) = run(true);
+    assert_eq!(logits, want);
+    assert_eq!((queued[after_rewind], queued[fresh]), (0, 0), "{queued:?}");
+    assert!(queued.iter().sum::<u64>() > 0, "{queued:?}");
+    // Three layers are guessed, never layer 0: one expert each, half the top 2.
+    assert!(queued.iter().all(|&q| q <= 3), "{queued:?}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn split_head_picks_the_same_tokens_and_logits() {
+    let dir = tmpdir("splithead");
+    let path = build_head(&dir, false, false, "output.weight#q8").0;
+    let open = || {
+        let mut m = Model::open(&path, None, 1 << 30, 2).unwrap();
+        m.force_cpu();
+        m
+    };
+    let (whole, mut split) = (open(), open());
+    assert_eq!(split.split_head().is_some(), cfg!(target_arch = "x86_64"));
+    let (mut a, mut b, mut c) = (whole.new_state(), split.new_state(), split.new_state());
+    let mut token = 3;
+    let mut banned = vec![];
+    for i in 0..40 {
+        let want = whole.forward(&mut a, token, None).unwrap();
+        assert_eq!(split.forward(&mut b, token, None).unwrap(), want);
+        let got = split.forward_top(&mut c, token, &banned).unwrap();
+        assert_eq!(got, pick(&want, &banned), "token {i}");
+        // Ban some winners, so that others have to win.
+        if i % 8 == 0 {
+            banned.push(got);
+        }
+        token = (i * 7 + 3) % VOCAB as u32;
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A tiny gpt-oss: two layers, the first with a sliding window of `WINDOW`,
+/// 16 experts of which 4 are used, and a Q8_0 output head.
+fn build_oss(dir: &Path) -> PathBuf {
+    const L: u64 = 2;
+    let mut seed = 0x1234_5678_9ABC_DEF1;
+    let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    let mut tensor = |name: String, dims: Vec<u64>| {
+        let n = dims.iter().product();
+        let data = rand(n, 1.5 / (dims[0] as f32).sqrt(), &mut seed);
+        t.push((name, dims, data));
+    };
+    tensor("token_embd.weight".into(), vec![D, VOCAB]);
+    tensor("output.weight#q8".into(), vec![D, VOCAB]);
+    tensor("output_norm.weight".into(), vec![D]);
+    for l in 0..L {
+        let p = format!("blk.{l}");
+        let (heads, kv) = (HEADS * HD, KV * HD);
+        for (name, dims) in [
+            ("attn_q", vec![D, heads]),
+            ("attn_k", vec![D, kv]),
+            ("attn_v", vec![D, kv]),
+            ("attn_output", vec![heads, D]),
+            ("ffn_gate_inp", vec![D, 16]),
+        ] {
+            tensor(format!("{p}.{name}.weight"), dims.clone());
+            tensor(format!("{p}.{name}.bias"), vec![dims[1]]);
+        }
+        tensor(format!("{p}.attn_norm.weight"), vec![D]);
+        tensor(format!("{p}.post_attention_norm.weight"), vec![D]);
+        tensor(format!("{p}.attn_sinks.weight"), vec![HEADS]);
+        for (name, cols, rows) in [("gate", D, FF), ("up", D, FF), ("down", FF, D)] {
+            tensor(format!("{p}.ffn_{name}_exps.weight"), vec![cols, rows, 16]);
+            tensor(format!("{p}.ffn_{name}_exps.bias"), vec![rows, 16]);
+        }
+    }
+    let k = |name: &str| -> &'static str { format!("gpt-oss.{name}").leak() };
+    let meta = vec![
+        ("general.architecture", Meta::Str("gpt-oss")),
+        (k("block_count"), Meta::U32(L as u32)),
+        (k("embedding_length"), Meta::U32(D as u32)),
+        (k("attention.head_count"), Meta::U32(HEADS as u32)),
+        (k("attention.head_count_kv"), Meta::U32(KV as u32)),
+        (k("attention.key_length"), Meta::U32(HD as u32)),
+        (k("attention.layer_norm_rms_epsilon"), Meta::F32(1e-5)),
+        (k("attention.sliding_window"), Meta::U32(WINDOW as u32)),
+        (k("rope.freq_base"), Meta::F32(10000.0)),
+        (k("expert_count"), Meta::U32(16)),
+        (k("expert_used_count"), Meta::U32(4)),
+    ];
+    let path = dir.join("oss.gguf");
+    write_gguf(&path, &meta, &t);
+    path
+}
+
+const WINDOW: u64 = 7;
+
+/// Both architectures' models on the CPU, the second with an MTP block, each
+/// also with its head split where it can be.
+fn drafting_models(dir: &Path) -> Vec<(&'static str, Model)> {
+    let oss = build_oss(dir);
+    let (qwen, mtp) = build_head(dir, false, true, "output.weight#q8");
+    let open = |path: &Path, mtp: Option<&Path>, split: bool| {
+        let mut m = Model::open(path, mtp, 1 << 30, 2).unwrap();
+        m.force_cpu();
+        if split {
+            m.split_head();
+        }
+        m
+    };
+    let mut models = vec![];
+    for split in [false, true] {
+        models.push(("gpt-oss", open(&oss, None, split)));
+        models.push(("qwen4", open(&qwen, None, split)));
+        models.push(("qwen4 mtp", open(&qwen, mtp.as_deref(), split)));
+    }
+    models
+}
+
+const PROMPT: [u32; 9] = [3, 14, 15, 9, 2, 6, 5, 3, 5];
+
+/// The greedy reply of `n` tokens, one pass each.
+fn greedy(model: &Model, banned: &[u32], n: usize) -> Vec<u32> {
+    let mut st = model.new_state();
+    let logits = model.forward_batch(&mut st, &PROMPT, None).unwrap();
+    let mut out = vec![pick(&logits, banned)];
+    while out.len() < n {
+        let next = *out.last().unwrap();
+        out.push(model.forward_top(&mut st, next, banned).unwrap());
+    }
+    out
+}
+
+/// The same reply, `step` giving the tokens that follow the last picked one.
+fn drafted(
+    model: &Model,
+    banned: &[u32],
+    n: usize,
+    stop: &[u32],
+    mut step: impl FnMut(&mut thetaspool::model::State, u32, &[u32]) -> Vec<u32>,
+) -> Vec<u32> {
+    let mut st = model.new_state();
+    let logits = model.forward_batch(&mut st, &PROMPT, None).unwrap();
+    let mut out = vec![pick(&logits, banned)];
+    while out.len() < n && !stop.contains(out.last().unwrap()) {
+        let next = *out.last().unwrap();
+        let got = step(&mut st, next, &out);
+        let cut = got.iter().position(|t| stop.contains(t));
+        assert!(
+            cut.is_none_or(|i| i == got.len() - 1),
+            "a token after a stop"
+        );
+        out.extend(got);
+    }
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn every_draft_setting_writes_the_same_text() {
+    let dir = tmpdir("drafting");
+    for (name, model) in &drafting_models(&dir) {
+        // Past the window, so that a rewind crosses it.
+        let n = 40;
+        let want = greedy(model, &[], n);
+        // One that the reply holds past its start, to ban and to stop at.
+        let one = *want.iter().find(|&&t| t != want[0]).unwrap();
+        let without = greedy(model, &[one], n);
+        assert!(!without.contains(&one));
+        let cut = want.iter().position(|&t| t == one).unwrap();
+        for (stop, banned, want) in [
+            (vec![], vec![], want.clone()),
+            (vec![one], vec![], want[..=cut].to_vec()),
+            (vec![], vec![one], without),
+        ] {
+            let is_stop = |t: u32| stop.contains(&t);
+            // Drafts that are right, wrong from some position on, or stop tokens.
+            for right in 0..=4 {
+                for len in 1..=6 {
+                    let got = drafted(model, &banned, n, &stop, |st, next, out| {
+                        let drafts: Vec<u32> = (0..len)
+                            .map(|i| {
+                                let t = want.get(out.len() + i).copied().unwrap_or(one);
+                                if i < right { t } else { (t + 1) % VOCAB as u32 }
+                            })
+                            .collect();
+                        model
+                            .verify_top(st, next, &drafts, &banned, &is_stop)
+                            .unwrap()
+                    });
+                    assert_eq!(got, want, "{name}: {right} right of {len}");
+                }
+            }
+            // As `--draft auto` chooses, and drafting whenever it can.
+            for always in [false, true] {
+                let mut auto = Auto::new(&PROMPT);
+                let got = drafted(model, &banned, n, &stop, |st, next, _| {
+                    if always {
+                        auto.always_draft();
+                    }
+                    auto.step(model, st, next, &banned, &is_stop).unwrap()
+                });
+                assert_eq!(got, want, "{name}: auto, always {always}");
+                assert!(auto.accepted <= auto.drafted);
+                if always && model.mtp {
+                    assert!(auto.drafted > 0, "{name}: nothing drafted");
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn passes_of_a_few_tokens_give_the_same_logits_and_rewind() {
+    let dir = tmpdir("fewtokens");
+    for (name, model) in &drafting_models(&dir) {
+        let tokens: Vec<u32> = (0..30).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+        let mut st = model.new_state();
+        let want: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| model.forward(&mut st, t, None).unwrap())
+            .collect();
+        for size in 1..=5 {
+            let mut st = model.new_state();
+            let mut at = 0;
+            while at + size <= tokens.len() {
+                // All drafts right: the logits of every row come to `pick`.
+                let drafts = &tokens[at + 1..at + size];
+                let mut rows = vec![];
+                let mut pick = |lg: &[f32]| {
+                    rows.push(lg.to_vec());
+                    // Accept up to `keep` drafts, then differ.
+                    let keep = (at / size) % size;
+                    drafts
+                        .get(rows.len() - 1)
+                        .filter(|_| rows.len() <= keep)
+                        .map_or(VOCAB as u32, |&t| t)
+                };
+                let kept = model
+                    .verify(&mut st, tokens[at], drafts, &mut pick, &|_| false)
+                    .unwrap()
+                    .len();
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row, &want[at + i], "{name}: size {size}, token {}", at + i);
+                }
+                // What was rewound is run again by the next pass.
+                at += kept;
+                assert_eq!(st.pos, at, "{name}: size {size}");
+            }
+        }
     }
     std::fs::remove_dir_all(dir).ok();
 }

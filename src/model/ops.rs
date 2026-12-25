@@ -5,8 +5,12 @@
 //!
 //! Activations are token-major: `t` rows of `n` values.
 
-use super::{Model, Route, Yarn, dot, rms_norm, route};
+use super::attend::{Heads, Keys, attend};
+use super::{Model, Route, Yarn, rms_norm, route, timed};
+use crate::experts::{Expert, Pending};
+use crate::quant::QMatrix;
 use crate::store::Store;
+use crate::team;
 use rayon::prelude::*;
 use std::io;
 
@@ -61,6 +65,10 @@ pub(super) trait Ops {
     fn norm(&mut self, x: &Self::A, w: &str) -> Self::A;
     /// `x` times matrix `w`, plus tensor `bias` if any.
     fn linear(&mut self, w: &str, bias: Option<&str>, x: &Self::A) -> Self::A;
+    /// `linear` of the same `x` by each `(w, bias)`.
+    fn linears(&mut self, ws: &[(&str, &str)], x: &Self::A) -> Vec<Self::A> {
+        ws.iter().map(|(w, b)| self.linear(w, Some(b), x)).collect()
+    }
     /// `h += y`.
     fn add(&mut self, h: &mut Self::A, y: &Self::A);
     /// RoPE (NEOX order, YaRN if `yarn`) on each `hd`-wide head of each row;
@@ -89,6 +97,170 @@ fn routes<O: Ops>(o: &mut O, logits: &O::A, k: usize) -> Vec<Route> {
     o.read(logits).iter().map(|l| route(l, k)).collect()
 }
 
+/// Routed expert `ex` on its tokens `xe`; `bias` holds the layer's gate, up
+/// and down biases and the expert's id.
+fn expert_on(
+    ex: &Expert,
+    xe: &[&[f32]],
+    act: Act,
+    bias: Option<([&[f32]; 3], usize)>,
+) -> Vec<Vec<f32>> {
+    let ff = ex.proj(0).rows;
+    let mut g = ex.proj(0).matmul(xe);
+    let mut u = ex.proj(1).matmul(xe);
+    if let Some(([bg, bu, _], e)) = bias {
+        add_bias(&mut g, &bg[e * ff..(e + 1) * ff]);
+        add_bias(&mut u, &bu[e * ff..(e + 1) * ff]);
+    }
+    for (g, u) in g.iter_mut().zip(&u) {
+        act.apply(g, u);
+    }
+    let mut y = ex.proj(2).matmul(&g);
+    if let Some(([_, _, bd], e)) = bias {
+        let d = ex.proj(2).rows;
+        add_bias(&mut y, &bd[e * d..(e + 1) * d]);
+    }
+    y
+}
+
+/// The routed experts of one token `x` on the CPU team, each like
+/// [`expert_on`]. Those already read are computed together, so their matrix
+/// rows are split over all cores while the others load; this thread does the
+/// waiting. `biases` holds the layer's gate, up and down biases and the id of
+/// each of `experts`. Outputs are in the order of `experts`.
+pub(super) fn one_token_experts(
+    experts: &[Pending],
+    x: &[f32],
+    act: Act,
+    biases: Option<([&[f32]; 3], &[usize])>,
+) -> io::Result<Vec<Vec<f32>>> {
+    let users = vec![vec![0]; experts.len()];
+    let (outs, _) = batch_experts(experts, &[x], &users, act, biases, None)?;
+    Ok(outs.into_iter().map(|mut o| o.remove(0)).collect())
+}
+
+/// [`one_token_experts`] for a few tokens: `users[i]` lists the tokens of
+/// `xs` routed to `experts[i]`, whose weights are read once for all of them.
+/// Outputs are per expert, per user.
+///
+/// `shared` (gate, up, down) is one more SwiGLU, without biases, on every token
+/// of `xs`, computed in the same fork-joins and returned second. It does not
+/// wait for any expert, so it runs while they load.
+#[allow(clippy::type_complexity)]
+pub(super) fn batch_experts(
+    experts: &[Pending],
+    xs: &[&[f32]],
+    users: &[Vec<usize>],
+    act: Act,
+    biases: Option<([&[f32]; 3], &[usize])>,
+    mut shared: Option<[QMatrix; 3]>,
+) -> io::Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<f32>>)> {
+    let mut outs = vec![vec![]; experts.len()];
+    let mut shared_out = vec![];
+    let mut left: Vec<usize> = (0..experts.len()).collect();
+    while !left.is_empty() || shared.is_some() {
+        let (ids, exs) = timed(". expert wait", || {
+            if shared.is_none() && !left.iter().any(|&i| experts[i].ready()) {
+                experts[left[0]].wait()?;
+            }
+            let (ready, rest): (Vec<usize>, _) = left.iter().partition(|&&i| experts[i].ready());
+            left = rest;
+            let exs = ready
+                .iter()
+                .map(|&i| experts[i].wait())
+                .collect::<io::Result<Vec<_>>>()?;
+            io::Result::Ok((ready, exs))
+        })?;
+        timed(". expert math", || {
+            let shared = shared.take();
+            // The shared expert, when it is here, comes after the routed ones.
+            let theirs: Vec<Vec<&[f32]>> = ids
+                .iter()
+                .map(|&i| users[i].iter().map(|&t| xs[t]).collect())
+                .chain(shared.is_some().then(|| xs.to_vec()))
+                .collect();
+            let (shared_in, shared_down) = match shared {
+                Some([g, u, d]) => (Some([g, u]), Some(d)),
+                None => (None, None),
+            };
+            let jobs: Vec<(QMatrix, &[&[f32]])> = exs
+                .iter()
+                .map(|ex| [0, 1].map(|i| ex.proj(i)))
+                .chain(shared_in)
+                .zip(&theirs)
+                .flat_map(|(m, x)| m.map(|m| (m, x.as_slice())))
+                .collect();
+            // Per expert and token: its gate and up side by side.
+            let mut gu: Vec<Vec<f32>> = vec![];
+            let mut of: Vec<usize> = vec![];
+            let mut pairs = QMatrix::matmuls(&jobs).into_iter();
+            for (k, x) in theirs.iter().enumerate() {
+                let (g, u) = (pairs.next().unwrap(), pairs.next().unwrap());
+                gu.extend(g.into_iter().zip(u).flat_map(|(g, u)| [g, u]));
+                of.extend(std::iter::repeat_n(k, x.len()));
+            }
+            // The gate becomes the activation.
+            team::for_each_chunk_mut(&mut gu, 2, |p, gu| {
+                let (g, u) = gu.split_at_mut(1);
+                if of[p] == ids.len() {
+                    return Act::SwiGlu.apply(&mut g[0], &u[0]);
+                }
+                if let Some(([bg, bu, _], es)) = biases {
+                    let (e, ff) = (es[ids[of[p]]], g[0].len());
+                    add_bias(g, &bg[e * ff..(e + 1) * ff]);
+                    add_bias(u, &bu[e * ff..(e + 1) * ff]);
+                }
+                act.apply(&mut g[0], &u[0]);
+            });
+            let mut gates = gu.chunks(2).map(|c| c[0].as_slice());
+            let gates: Vec<Vec<&[f32]>> = theirs
+                .iter()
+                .map(|x| gates.by_ref().take(x.len()).collect())
+                .collect();
+            let jobs: Vec<(QMatrix, &[&[f32]])> = exs
+                .iter()
+                .map(|ex| ex.proj(2))
+                .chain(shared_down)
+                .zip(&gates)
+                .map(|(m, g)| (m, g.as_slice()))
+                .collect();
+            let mut down = QMatrix::matmuls(&jobs);
+            if down.len() > ids.len() {
+                shared_out = down.pop().expect("the shared expert's");
+            }
+            for (mut ys, &i) in down.into_iter().zip(&ids) {
+                if let Some(([_, _, bd], es)) = biases {
+                    for y in &mut ys {
+                        let (e, d) = (es[i], y.len());
+                        add_bias(std::slice::from_mut(y), &bd[e * d..(e + 1) * d]);
+                    }
+                }
+                outs[i] = ys;
+            }
+        });
+    }
+    Ok((outs, shared_out))
+}
+
+/// One token's expert outputs, expert `i` in slot `users[i]`, summed by the
+/// routing weights in slot order.
+pub(super) fn weighted_sum(
+    ys: impl IntoIterator<Item = Vec<f32>>,
+    users: &[Vec<(usize, usize)>],
+    (_, ws, wsum): &Route,
+    d: usize,
+) -> Vec<f32> {
+    let mut outs = vec![vec![]; ws.len()];
+    for (y, us) in ys.into_iter().zip(users) {
+        outs[us[0].1] = y;
+    }
+    let mut y = vec![0.0f32; d];
+    for (o, w) in outs.iter().zip(ws) {
+        y.iter_mut().zip(o).for_each(|(y, o)| *y += o * w / wsum);
+    }
+    y
+}
+
 pub(super) struct CpuOps<'m>(pub &'m Model);
 
 fn add_bias(ys: &mut [Vec<f32>], b: &[f32]) {
@@ -96,8 +268,9 @@ fn add_bias(ys: &mut [Vec<f32>], b: &[f32]) {
         .for_each(|y| y.iter_mut().zip(b).for_each(|(y, b)| *y += b));
 }
 
-/// NEOX RoPE with YaRN, as ggml's `rope_yarn` with `ext_factor` 1.
-pub(super) fn rope_yarn(x: &mut [f32], dims: usize, base: f32, pos: f32, y: &Yarn) {
+/// Scaled `(sin, cos)` per pair for NEOX RoPE with YaRN at `pos`, as ggml's
+/// `rope_yarn` with `ext_factor` 1. Every head of a row shares them.
+fn yarn_angles(dims: usize, base: f32, pos: f32, y: &Yarn) -> Vec<(f32, f32)> {
     let half = dims / 2;
     let fs = 1.0 / y.factor;
     let corr = |beta: f32| {
@@ -106,12 +279,21 @@ pub(super) fn rope_yarn(x: &mut [f32], dims: usize, base: f32, pos: f32, y: &Yar
     let lo = corr(y.beta_fast).floor().max(0.0);
     let hi = corr(y.beta_slow).ceil().min(dims as f32 - 1.0);
     let mscale = 1.0 + 0.1 * (1.0 / fs).ln();
-    for i in 0..half {
-        let ext = pos * base.powf(-(2.0 * i as f32) / dims as f32);
-        let ramp = 1.0 - ((i as f32 - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0);
-        let theta = fs * ext * (1.0 - ramp) + ext * ramp;
-        let (s, c) = theta.sin_cos();
-        let (s, c) = (s * mscale, c * mscale);
+    (0..half)
+        .map(|i| {
+            let ext = pos * base.powf(-(2.0 * i as f32) / dims as f32);
+            let ramp = 1.0 - ((i as f32 - lo) / (hi - lo).max(0.001)).clamp(0.0, 1.0);
+            let theta = fs * ext * (1.0 - ramp) + ext * ramp;
+            let (s, c) = theta.sin_cos();
+            (s * mscale, c * mscale)
+        })
+        .collect()
+}
+
+/// Rotate one head by its row's angles.
+fn rotate(x: &mut [f32], angles: &[(f32, f32)]) {
+    let half = angles.len();
+    for (i, &(s, c)) in angles.iter().enumerate() {
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * c - b * s;
         x[i + half] = a * s + b * c;
@@ -135,11 +317,32 @@ impl Ops for CpuOps<'_> {
     }
 
     fn linear(&mut self, w: &str, bias: Option<&str>, x: &Self::A) -> Self::A {
-        let mut ys = self.0.m(w).matmul(x);
+        let split = (w == "output.weight").then(|| self.0.split_output(x));
+        let mut ys = split.flatten().unwrap_or_else(|| self.0.m(w).matmul(x));
         if let Some(b) = bias {
             add_bias(&mut ys, &self.0.vec(b));
         }
         ys
+    }
+
+    fn linears(&mut self, ws: &[(&str, &str)], x: &Self::A) -> Vec<Self::A> {
+        if x.len() > 1 && !team::engaged() {
+            return ws.iter().map(|(w, b)| self.linear(w, Some(b), x)).collect();
+        }
+        // All matrices in one pass, each read once for every row.
+        let x: Vec<&[f32]> = x.iter().map(Vec::as_slice).collect();
+        let jobs: Vec<(QMatrix, &[&[f32]])> = ws
+            .iter()
+            .map(|(w, _)| (self.0.m(w), x.as_slice()))
+            .collect();
+        QMatrix::matmuls(&jobs)
+            .into_iter()
+            .zip(ws)
+            .map(|(mut ys, (_, b))| {
+                add_bias(&mut ys, &self.0.vec(b));
+                ys
+            })
+            .collect()
     }
 
     fn add(&mut self, h: &mut Self::A, y: &Self::A) {
@@ -152,10 +355,15 @@ impl Ops for CpuOps<'_> {
         let c = &self.0.cfg;
         for (t, row) in x.iter_mut().enumerate() {
             let p = (pos + t) as f32;
-            row.chunks_mut(hd).for_each(|h| match yarn {
-                Some(y) => rope_yarn(h, c.rope_dim, c.rope_theta, p, y),
-                None => super::rope(h, c.rope_dim, c.rope_theta, p),
-            });
+            match yarn {
+                Some(y) => {
+                    let angles = yarn_angles(c.rope_dim, c.rope_theta, p, y);
+                    row.chunks_mut(hd).for_each(|h| rotate(h, &angles));
+                }
+                None => row
+                    .chunks_mut(hd)
+                    .for_each(|h| super::rope(h, c.rope_dim, c.rope_theta, p)),
+            }
         }
     }
 
@@ -172,45 +380,29 @@ impl Ops for CpuOps<'_> {
         let c = &self.0.cfg;
         let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
         let sinks = a.sinks.map(|s| self.0.vec(s));
-        let group = nh / nkv;
-        let mut outs = Vec::with_capacity(q.len());
-        for (ti, q) in q.iter().enumerate() {
-            let pos = pos + ti;
-            kc.extend_from_slice(&k[ti]);
-            vc.extend_from_slice(&v[ti]);
-            // ponytail: sliding-window layers keep their whole cache; trim it if memory matters.
-            let lo = if a.window > 0 {
-                (pos + 1).saturating_sub(a.window)
-            } else {
-                0
-            };
-            let mut out = vec![0.0f32; nh * hd];
-            out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
-                let g = h / group;
-                let qh = &q[h * hd..(h + 1) * hd];
-                let key = |j: usize| &kc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
-                let val = |j: usize| &vc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
-                let mut sc: Vec<f32> = (lo..=pos).map(|j| dot(qh, key(j)) * a.scale).collect();
-                // A sink is one more logit with no value behind it.
-                let sink = sinks.as_ref().map_or(f32::NEG_INFINITY, |s| s[h]);
-                let m = sc.iter().cloned().fold(sink, f32::max);
-                let mut sum = if sinks.is_some() {
-                    (sink - m).exp()
-                } else {
-                    0.0
-                };
-                sc.iter_mut().for_each(|s| {
-                    *s = (*s - m).exp();
-                    sum += *s;
-                });
-                for (j, s) in (lo..=pos).zip(&sc) {
-                    let w = s / sum;
-                    o.iter_mut().zip(val(j)).for_each(|(o, v)| *o += w * v);
-                }
-            });
-            outs.push(out);
+        for (k, v) in k.iter().zip(v) {
+            kc.extend_from_slice(k);
+            vc.extend_from_slice(v);
         }
-        outs
+        // ponytail: sliding-window layers keep their whole cache; trim it if memory matters.
+        let keys: Vec<Keys> = (pos..pos + q.len())
+            .map(|p| {
+                let lo = if a.window > 0 {
+                    (p + 1).saturating_sub(a.window)
+                } else {
+                    0
+                };
+                Keys::Span(lo, p + 1)
+            })
+            .collect();
+        let heads = Heads {
+            nkv,
+            group: nh / nkv,
+            hd,
+            scale: a.scale,
+        };
+        let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
+        attend(heads, &q, kc, vc, &keys, sinks.as_deref())
     }
 
     fn moe(
@@ -227,30 +419,82 @@ impl Ops for CpuOps<'_> {
         let ids = expert_ids(routes);
         let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));
         let biases = f.bias.then(|| (bias("gate"), bias("up"), bias("down")));
-        let per_expert: Vec<Vec<(usize, usize, Vec<f32>)>> = experts
-            .par_iter()
-            .zip(&users)
-            .zip(&ids)
-            .map(|((p, us), &e)| {
-                let ex = p.wait()?;
-                let xe: Vec<&[f32]> = us.iter().map(|&(ti, _)| xs[ti].as_slice()).collect();
-                let ff = ex.proj(0).rows;
-                let mut g = ex.proj(0).matmul(&xe);
-                let mut u = ex.proj(1).matmul(&xe);
-                if let Some((bg, bu, _)) = &biases {
-                    add_bias(&mut g, &bg[e * ff..(e + 1) * ff]);
-                    add_bias(&mut u, &bu[e * ff..(e + 1) * ff]);
+        let slices = biases
+            .as_ref()
+            .map(|(g, u, d)| [g, u, d].map(|b| b.as_ref()));
+        if let [x] = xs.as_slice()
+            && team::engaged()
+        {
+            let biases = slices.map(|b| (b, ids.as_slice()));
+            let ys = one_token_experts(&experts, x, f.act, biases)?;
+            return Ok(vec![weighted_sum(ys, &users, &routes[0], d)]);
+        }
+        // One token with every expert in RAM: all gate and up products in one
+        // parallel pass, all down products in a second. Otherwise compute each
+        // expert as soon as its own read finishes.
+        if let [x] = xs.as_slice()
+            && experts.iter().all(|p| p.ready())
+        {
+            let exs = experts
+                .iter()
+                .map(|p| p.wait())
+                .collect::<io::Result<Vec<_>>>()?;
+            let jobs: Vec<_> = exs
+                .iter()
+                .flat_map(|ex| [0, 1].map(|i| (ex.proj(i), x.as_slice())))
+                .collect();
+            let mut gu = QMatrix::matvecs(&jobs).into_iter();
+            let gs: Vec<Vec<f32>> = ids
+                .iter()
+                .map(|&e| {
+                    let (mut g, mut u) = (gu.next().unwrap(), gu.next().unwrap());
+                    if let Some((bg, bu, _)) = &biases {
+                        let ff = g.len();
+                        add_bias(std::slice::from_mut(&mut g), &bg[e * ff..(e + 1) * ff]);
+                        add_bias(std::slice::from_mut(&mut u), &bu[e * ff..(e + 1) * ff]);
+                    }
+                    f.act.apply(&mut g, &u);
+                    g
+                })
+                .collect();
+            let jobs: Vec<_> = exs
+                .iter()
+                .zip(&gs)
+                .map(|(ex, g)| (ex.proj(2), g.as_slice()))
+                .collect();
+            let mut ys = QMatrix::matvecs(&jobs);
+            if let Some((_, _, bd)) = &biases {
+                for (y, &e) in ys.iter_mut().zip(&ids) {
+                    add_bias(std::slice::from_mut(y), &bd[e * d..(e + 1) * d]);
                 }
-                for (g, u) in g.iter_mut().zip(&u) {
-                    f.act.apply(g, u);
-                }
-                let mut y = ex.proj(2).matmul(&g);
-                if let Some((_, _, bd)) = &biases {
-                    add_bias(&mut y, &bd[e * d..(e + 1) * d]);
-                }
-                Ok(us.iter().zip(y).map(|(&(ti, s), o)| (ti, s, o)).collect())
-            })
-            .collect::<io::Result<_>>()?;
+            }
+            return Ok(vec![weighted_sum(ys, &users, &routes[0], d)]);
+        }
+        let slot = |us: &[(usize, usize)], y: Vec<Vec<f32>>| -> Vec<(usize, usize, Vec<f32>)> {
+            us.iter().zip(y).map(|(&(ti, s), o)| (ti, s, o)).collect()
+        };
+        let per_expert: Vec<Vec<(usize, usize, Vec<f32>)>> = if team::engaged() {
+            let toks: Vec<Vec<usize>> = users
+                .iter()
+                .map(|us| us.iter().map(|u| u.0).collect())
+                .collect();
+            let xs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let biases = slices.map(|b| (b, ids.as_slice()));
+            let (ys, _) = batch_experts(&experts, &xs, &toks, f.act, biases, None)?;
+            users.iter().zip(ys).map(|(us, y)| slot(us, y)).collect()
+        } else {
+            experts
+                .par_iter()
+                .zip(&users)
+                .zip(&ids)
+                .map(|((p, us), &e)| {
+                    let ex = p.wait()?;
+                    let xe: Vec<&[f32]> = us.iter().map(|&(ti, _)| xs[ti].as_slice()).collect();
+                    let y = expert_on(&ex, &xe, f.act, slices.map(|b| (b, e)));
+                    Ok(slot(us, y))
+                })
+                .collect::<io::Result<_>>()?
+        };
         let mut outs: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; top_k]; xs.len()];
         for (ti, s, o) in per_expert.into_iter().flatten() {
             outs[ti][s] = o;
@@ -642,6 +886,158 @@ mod gpu_ops {
             // Start the experts while the CPU records what follows.
             self.b.flush();
             Ok(y)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::GgmlType;
+    use std::time::Duration;
+
+    const D: usize = 256;
+    const FF: usize = 320;
+    const N: usize = 5;
+
+    fn expert(seed: usize) -> Expert {
+        let ty = GgmlType::Q8_0;
+        let (be, bb) = ty.block().unwrap();
+        let shapes = [(FF, D), (FF, D), (D, FF)];
+        let parts = [0, 1, 2].map(|i| {
+            let (rows, cols) = shapes[i];
+            // Small byte values keep the scales finite.
+            (0..rows * cols / be * bb)
+                .map(|j| ((j * 37 + seed * 11 + i * 5) % 59) as u8)
+                .collect()
+        });
+        Expert::in_memory(ty, shapes, parts)
+    }
+
+    /// `N` loads; those not in `ready` finish later on another thread, the
+    /// second of them before the first, so groups form in several shapes.
+    fn loads(ready: &[usize]) -> (Vec<Pending>, std::thread::JoinHandle<()>) {
+        let (mut pending, mut late) = (vec![], vec![]);
+        for i in 0..N {
+            let (p, finish) = Pending::in_flight();
+            pending.push(p);
+            if ready.contains(&i) {
+                finish(Ok(expert(i)));
+            } else {
+                late.push((i, finish));
+            }
+        }
+        if late.len() > 1 {
+            late.swap(0, 1);
+        }
+        let h = std::thread::spawn(move || {
+            for (i, finish) in late {
+                std::thread::sleep(Duration::from_millis(3));
+                finish(Ok(expert(i)));
+            }
+        });
+        (pending, h)
+    }
+
+    fn bits(v: &[Vec<f32>]) -> Vec<u32> {
+        v.iter().flatten().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn one_token_experts_match_each_expert_alone() {
+        let x: Vec<f32> = (0..D).map(|i| (i as f32 * 0.37).sin()).collect();
+        let ids = [6, 0, 3, 1, 4];
+        let bias = |len: usize, k: f32| -> Vec<f32> {
+            (0..7 * len).map(|i| (i as f32 * k).sin()).collect()
+        };
+        let (bg, bu, bd) = (bias(FF, 0.11), bias(FF, 0.23), bias(D, 0.31));
+        let b = [bg.as_slice(), &bu, &bd];
+        let oai = Act::SwiGluOai {
+            alpha: 1.702,
+            limit: 7.0,
+        };
+        for (act, biased) in [
+            (Act::SwiGlu, false),
+            (Act::SwiGlu, true),
+            (oai, false),
+            (oai, true),
+        ] {
+            let want: Vec<Vec<f32>> = (0..N)
+                .map(|i| {
+                    let bias = biased.then_some((b, ids[i]));
+                    expert_on(&expert(i), &[&x], act, bias).remove(0)
+                })
+                .collect();
+            // Qwen4's per-expert path.
+            if matches!(act, Act::SwiGlu) && !biased {
+                for (i, w) in want.iter().enumerate() {
+                    let serial = expert(i).forward_batch_serial(&[&x]);
+                    assert_eq!(bits(&serial), bits(std::slice::from_ref(w)));
+                }
+            }
+            let _team = team::enter();
+            for ready in [&[0, 1, 2, 3, 4][..], &[1, 3], &[]] {
+                let (pending, loader) = loads(ready);
+                let biases = biased.then_some((b, &ids[..]));
+                let got = one_token_experts(&pending, &x, act, biases).unwrap();
+                loader.join().unwrap();
+                assert!(bits(&got) == bits(&want), "ready {ready:?} biased {biased}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_expert_in_the_same_fork_joins_changes_nothing() {
+        let x: Vec<f32> = (0..D).map(|i| (i as f32 * 0.37).sin()).collect();
+        let want: Vec<Vec<f32>> = (0..3)
+            .map(|i| expert_on(&expert(i), &[&x], Act::SwiGlu, None).remove(0))
+            .collect();
+        let gated = expert(5);
+        let shared_want = expert_on(&gated, &[&x], Act::SwiGlu, None);
+        let _team = team::enter();
+        for ready in [&[0, 1, 2][..], &[1], &[]] {
+            let (pending, loader) = loads(ready);
+            let shared = [0, 1, 2].map(|i| gated.proj(i));
+            let users = vec![vec![0]; 3];
+            let (got, shared_got) = batch_experts(
+                &pending[..3],
+                &[&x],
+                &users,
+                Act::SwiGlu,
+                None,
+                Some(shared),
+            )
+            .unwrap();
+            loader.join().unwrap();
+            let got: Vec<Vec<f32>> = got.into_iter().map(|mut o| o.remove(0)).collect();
+            assert!(bits(&got) == bits(&want), "ready {ready:?}");
+            assert!(bits(&shared_got) == bits(&shared_want), "ready {ready:?}");
+        }
+    }
+
+    #[test]
+    fn one_token_experts_return_a_failed_read() {
+        let _team = team::enter();
+        let x = vec![0.5f32; D];
+        for late in [false, true] {
+            let (ok, finish_ok) = Pending::in_flight();
+            let (bad, finish_bad) = Pending::in_flight();
+            finish_ok(Ok(expert(0)));
+            let fail = move || finish_bad(Err("disk gone".into()));
+            let loader = if late {
+                Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(3));
+                    fail();
+                }))
+            } else {
+                fail();
+                None
+            };
+            let e = one_token_experts(&[ok, bad], &x, Act::SwiGlu, None).unwrap_err();
+            assert!(e.to_string().contains("disk gone"));
+            if let Some(h) = loader {
+                h.join().unwrap();
+            }
         }
     }
 }

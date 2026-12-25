@@ -172,14 +172,25 @@ impl ExpertStore {
             })
     }
 
-    pub fn load(&self, (layer, e): Key) -> io::Result<Expert> {
-        let s = self.layers[layer as usize]
-            .ok_or_else(|| io::Error::other(format!("layer {layer} has no experts")))?;
-        // ponytail: 3 ranges per expert (gate, up, down), read at once by `read_parts`.
+    fn slices(&self, layer: u16) -> io::Result<[Slice; 3]> {
+        self.layers[layer as usize]
+            .ok_or_else(|| io::Error::other(format!("layer {layer} has no experts")))
+    }
+
+    /// Where part `p` of expert `key` is: (shard, offset, bytes). `key`'s
+    /// layer has experts.
+    fn range(&self, (layer, e): Key, p: usize) -> (usize, u64, usize) {
+        let s = self.layers[layer as usize].expect("a layer with experts")[p];
+        (s.shard, s.base + s.stride * e as u64, s.stride as usize)
+    }
+
+    pub fn load(&self, key: Key) -> io::Result<Expert> {
+        let s = self.slices(key.0)?;
+        // ponytail: 3 ranges per expert (gate, up, down), read in turn when mapped.
         // Repacking experts contiguously would make it one.
-        let ranges = s.map(|s| {
-            let off = s.base + s.stride * e as u64;
-            (&self.files[s.shard], off, s.stride as usize)
+        let ranges = [0, 1, 2].map(|p| {
+            let (shard, off, len) = self.range(key, p);
+            (&self.files[shard], off, len)
         });
         let parts = if self.direct {
             read_parts(&ranges)?
@@ -192,11 +203,85 @@ impl ExpertStore {
         Ok(Expert {
             #[cfg(target_os = "macos")]
             gpu: OnceLock::new(),
-            key: (layer, e),
+            key,
             parts,
             slices: s,
         })
     }
+
+    /// The reads of the experts `keys`, in file order (all their gates by
+    /// expert, then ups, then downs): each a run of (index in `keys`, part)
+    /// whose parts touch in the file, of at most `join` bytes, or one part.
+    fn jobs(&self, keys: &[Key], join: usize) -> Vec<Vec<(usize, usize)>> {
+        let mut parts: Vec<_> = (keys.iter().enumerate())
+            .flat_map(|(i, &k)| (0..3).map(move |p| (self.range(k, p), i, p)))
+            .collect();
+        parts.sort_unstable();
+        let mut jobs: Vec<Vec<(usize, usize)>> = vec![];
+        // The last job's shard, start and end.
+        let mut run = (usize::MAX, 0, 0);
+        for ((shard, off, len), i, p) in parts {
+            let end = off + len as u64;
+            match jobs.last_mut() {
+                Some(job) if (shard, off) == (run.0, run.2) && end - run.1 <= join as u64 => {
+                    job.push((i, p));
+                    run.2 = end;
+                }
+                _ => {
+                    jobs.push(vec![(i, p)]);
+                    run = (shard, off, end);
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Map the parts of one of the `jobs` of `reading`, reading a run of them
+    /// at once; `done` is called for each expert this completes.
+    fn run_job(&self, job: &[(usize, usize)], reading: &[Reading], done: impl Fn(&Reading)) {
+        let at = |&(i, p): &(usize, usize)| self.range(reading[i].key, p);
+        // A panic must still fill the cells, or their waiters hang.
+        let map = |shard: usize, off, len| {
+            std::panic::catch_unwind(|| self.files[shard].map(off, len))
+                .unwrap_or_else(|_| Err(io::Error::other("expert load panicked")))
+        };
+        if let [first, .., last] = job {
+            let ((shard, start, _), (_, off, len)) = (at(first), at(last));
+            // Into the page cache; an error shows again in the part it is in.
+            let _ = map(shard, start, (off - start) as usize + len);
+        }
+        for &(i, p) in job {
+            let (shard, off, len) = at(&(i, p));
+            let r = &reading[i];
+            let part = map(shard, off, len).map_err(|e| e.to_string());
+            let mut parts = r.parts.lock().unwrap();
+            parts[p] = Some(part);
+            if parts.iter().any(Option::is_none) {
+                continue;
+            }
+            let all: Result<Vec<Region>, String> =
+                parts.iter_mut().map(|p| p.take().unwrap()).collect();
+            let _ = r.cell.set(all.and_then(|parts| {
+                let slices = self.slices(r.key.0).map_err(|e| e.to_string())?;
+                Ok(Arc::new(Expert {
+                    #[cfg(target_os = "macos")]
+                    gpu: OnceLock::new(),
+                    key: r.key,
+                    parts,
+                    slices,
+                }))
+            }));
+            drop(parts);
+            done(r);
+        }
+    }
+}
+
+/// An expert that `ExpertStore::run_job` reads, part by part.
+struct Reading {
+    key: Key,
+    cell: Cell,
+    parts: Mutex<[Option<Result<Region, String>>; 3]>,
 }
 
 fn io_pool(threads: usize, name: &'static str) -> rayon::ThreadPool {
@@ -216,6 +301,9 @@ fn fill(store: &ExpertStore, key: Key, cell: &Cell) {
 }
 
 type Cell = Arc<OnceLock<Result<Arc<Expert>, String>>>;
+
+/// Parts that touch in the file are read together up to this much.
+const JOIN: usize = 4 << 20;
 
 /// Experts read at once by the background load: the drive is at full speed
 /// with two, and each one more is a longer wait for a requested read.
@@ -799,6 +887,7 @@ impl ExpertCache {
         // The file of an expert that has to be read.
         let mut miss = None;
         let mut slow = 0;
+        let mut reads = vec![];
         let cells = ids
             .iter()
             .map(|&e| {
@@ -825,7 +914,7 @@ impl ExpertCache {
                         if count {
                             inner.misses += 1;
                         }
-                        self.spawn_read(key, cell.clone());
+                        reads.push((key, cell.clone()));
                     } else if count {
                         inner.hits += 1;
                         inner.early.used += u64::from(ahead == Ahead::Read);
@@ -851,33 +940,64 @@ impl ExpertCache {
                         ahead: Ahead::No,
                     },
                 );
-                self.spawn_read(key, cell.clone());
+                reads.push((key, cell.clone()));
                 cell
             })
             .collect();
+        self.spawn_reads(reads);
         self.evict(&mut inner, tick);
         drop(inner);
         self.keep_awake_requested(miss);
         (cells, slow)
     }
 
-    fn spawn_read(&self, key: Key, cell: Cell) {
-        let store = self.store.clone();
-        let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
-        let loading = self.loading.clone();
-        if let Some(l) = &loading {
-            *l.wanted.lock().unwrap() += 1;
+    /// Start the requested `reads` on the request threads. Mapped ones go in
+    /// file order, the three parts of each expert apart, so that a few are read
+    /// at once and many stream from the drive; uncached ones an expert a task.
+    fn spawn_reads(&self, reads: Vec<(Key, Cell)>) {
+        if reads.is_empty() {
+            return;
         }
-        self.pool.spawn(move || {
-            let read_now = || activity.iter().for_each(|a| a.read_now());
-            read_now();
-            fill(&store, key, &cell);
-            read_now();
-            if let Some(l) = loading {
-                l.read(key, &cell);
+        if let Some(l) = &self.loading {
+            *l.wanted.lock().unwrap() += reads.len();
+        }
+        let loading = self.loading.clone();
+        let done = move |key: Key, cell: &Cell| {
+            if let Some(l) = &loading {
+                l.read(key, cell);
                 l.done();
             }
-        });
+        };
+        if self.store.direct {
+            for (key, cell) in reads {
+                let (store, done) = (self.store.clone(), done.clone());
+                let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+                self.pool.spawn(move || {
+                    let read_now = || activity.iter().for_each(|a| a.read_now());
+                    read_now();
+                    fill(&store, key, &cell);
+                    read_now();
+                    done(key, &cell);
+                });
+            }
+            return;
+        }
+        let keys: Vec<Key> = reads.iter().map(|r| r.0).collect();
+        let jobs = self.store.jobs(&keys, JOIN);
+        let reading: Arc<Vec<Reading>> = Arc::new(
+            (reads.into_iter())
+                .map(|(key, cell)| Reading {
+                    key,
+                    cell,
+                    parts: Default::default(),
+                })
+                .collect(),
+        );
+        for job in jobs {
+            let (store, reading, done) = (self.store.clone(), reading.clone(), done.clone());
+            self.pool
+                .spawn(move || store.run_job(&job, &reading, |r| done(r.key, &r.cell)));
+        }
     }
 
     fn keep_awake_requested(&self, miss: Option<usize>) {
@@ -1564,6 +1684,45 @@ mod tests {
         ExpertCache::new(Arc::new(store), budget, threads)
     }
 
+    /// `cache` reading through the mapping.
+    fn mapped(mut cache: ExpertCache) -> ExpertCache {
+        Arc::get_mut(&mut cache.store).unwrap().direct = false;
+        cache
+    }
+
+    #[test]
+    fn jobs_are_in_file_order_and_join_what_touches() {
+        let cache = small_cache("jobs", 1, 4, 1 << 20, 1);
+        let keys = [(0, 2), (0, 0), (0, 3)];
+        // Gates, ups, downs; expert 1 is a gap, and each stack's experts 2
+        // and 3 touch, as does expert 3 with the next stack's expert 0.
+        let want: Vec<Vec<(usize, usize)>> = vec![
+            vec![(1, 0)],
+            vec![(0, 0), (2, 0), (1, 1)],
+            vec![(0, 1), (2, 1), (1, 2)],
+            vec![(0, 2), (2, 2)],
+        ];
+        assert_eq!(cache.store.jobs(&keys, 1 << 20), want);
+        let lens: Vec<usize> = cache.store.jobs(&keys, 64).iter().map(Vec::len).collect();
+        assert_eq!(lens, [1, 2, 1, 2, 1, 2]);
+        assert!(cache.store.jobs(&keys, 0).iter().all(|j| j.len() == 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_reads_join_and_fail_by_expert() {
+        let cache = mapped(small_cache("joined", 1, 8, 1 << 20, 3));
+        get_soon(&cache, 0, &[5, 0, 1, 2, 7]);
+        // Layer 1 lies past the end of the file; again: a retry.
+        for misses in [3, 6] {
+            for p in cache.get_pending(1, &[0, 1, 2]) {
+                assert!(p.wait().is_err());
+            }
+            assert_eq!(cache.stats().misses, 5 + misses);
+        }
+        assert_eq!(cache.stats().loaded_bytes, 11 * 96);
+    }
+
     /// Occupy the only read-ahead thread until the sender is dropped.
     fn hold(cache: &ExpertCache) -> std::sync::mpsc::Sender<()> {
         assert_eq!(cache.io_threads, 1);
@@ -1756,14 +1915,17 @@ mod tests {
     fn random_reads_and_guesses_from_two_threads() {
         const SIZE: u64 = 96;
         const CAP: usize = 4;
-        for (budget, threads) in [(1, 1), (5 * 96, 2), (12 * 96, 4), (1 << 20, 2)] {
-            let cache = Arc::new(small_cache(
-                &format!("random{budget}"),
-                3,
-                8,
-                budget,
-                threads,
-            ));
+        for (budget, threads, direct) in [
+            (1, 1, true),
+            (5 * 96, 2, false),
+            (12 * 96, 4, true),
+            (1 << 20, 2, false),
+        ] {
+            let mut cache = small_cache(&format!("random{budget}"), 3, 8, budget, threads);
+            if cfg!(unix) && !direct {
+                cache = mapped(cache);
+            }
+            let cache = Arc::new(cache);
             let (done, finished) = std::sync::mpsc::channel();
             for t in 0..2u64 {
                 let (cache, done) = (cache.clone(), done.clone());
@@ -1976,6 +2138,9 @@ mod tests {
     fn background_load_reads_every_expert_once() {
         // Room for nothing at first: `prefetch_all` sizes the cache.
         let mut cache = small_cache("background", 2, 32, 1, 2);
+        if cfg!(unix) {
+            cache = mapped(cache);
+        }
         cache.prefetch_all();
         std::thread::scope(|s| {
             for t in 0..2 {

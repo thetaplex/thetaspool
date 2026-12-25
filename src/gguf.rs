@@ -7,6 +7,7 @@ use memmap2::Mmap;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// GGML tensor types this crate knows the block layout of.
@@ -114,12 +115,54 @@ pub struct GgufTensor {
     pub copied: Option<usize>,
 }
 
+/// Whether `name` holds a layer's routed expert weights, which are streamed an
+/// expert at a time. Their biases are trunk tensors: every pass reads them.
+fn is_expert_weight(name: &str) -> bool {
+    name.strip_suffix("_exps.weight").is_some_and(|n| {
+        [".ffn_gate", ".ffn_up", ".ffn_down"]
+            .iter()
+            .any(|p| n.ends_with(p))
+    })
+}
+
+/// Bytes a copy takes out of a file map before it gives those pages back, so
+/// that loading never holds much more than one of the two.
+pub(crate) const PIECE: usize = 64 << 20;
+
+/// Take `map[start..start + len]` out of this process's memory; a later read
+/// faults the same bytes back in from the file or its cache. `map` must be a
+/// read-only file map: on private memory this would lose what it holds.
+/// Elsewhere than Windows and Linux it does nothing.
+#[allow(unused_variables)]
+fn drop_pages(map: &Mmap, start: usize, len: usize) {
+    let part = &map[start..start + len];
+    #[cfg(windows)]
+    if !part.is_empty() {
+        // Unlocking pages that are not locked takes them out of the working
+        // set and reports ERROR_NOT_LOCKED (documented for VirtualUnlock).
+        // SAFETY: `part` is mapped; no memory changes.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualUnlock(part.as_ptr().cast(), part.len())
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if !part.is_empty() {
+        // SAFETY: a shared read-only file map reads the same after DONTNEED.
+        let _ =
+            unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len) };
+    }
+}
+
 pub struct Gguf {
     pub shards: Vec<PathBuf>,
     pub meta: HashMap<String, Value>,
     pub tensors: HashMap<String, GgufTensor>,
     maps: Vec<Mmap>,
     trunk_copy: Option<Mmap>,
+    /// A trunk tensor that the model holds in its own form.
+    held: Option<String>,
+    /// The shards, for [`Self::row`] once [`Self::unmap`] dropped the maps.
+    files: Vec<std::fs::File>,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -446,9 +489,28 @@ impl Gguf {
     /// Whether `name` is a trunk tensor (read for every token, unlike experts
     /// and embedding tables read a row at a time).
     pub fn is_trunk(&self, name: &str) -> bool {
-        !name.contains("_exps.")
+        self.held.as_deref() != Some(name)
+            && !is_expert_weight(name)
             && !name.ends_with("per_layer_token_embd.weight")
             && (name != "token_embd.weight" || !self.tensors.contains_key("output.weight"))
+    }
+
+    /// `name` is held in memory in another form: no longer keep its file
+    /// bytes in RAM with the trunk.
+    pub fn hold_elsewhere(&mut self, name: &str) {
+        self.held = Some(name.to_string());
+    }
+
+    /// The bytes `part` of `name`'s data in the file will not be read again,
+    /// or rarely: stop holding their pages.
+    pub fn release(&self, name: &str, part: Range<usize>) {
+        if let Some(t) = self.tensors.get(name)
+            && let Some(map) = self.maps.get(t.shard)
+        {
+            let end = (part.end as u64).min(t.nbytes) as usize;
+            let start = part.start.min(end);
+            drop_pages(map, t.offset as usize + start, end - start);
+        }
     }
 
     /// Page-aligned `(shard, start, end)` byte ranges of the trunk tensors
@@ -512,7 +574,8 @@ impl Gguf {
     /// Copy the trunk tensors into private anonymous memory and return the
     /// bytes copied. Keeps the trunk in private memory the OS cannot drop and
     /// re-read from the file; used when [`Self::lock_trunk`] fails or is
-    /// unsupported; needs no permission.
+    /// unsupported; needs no permission. The file's pages are released as
+    /// they are copied (see [`Self::release`]).
     pub fn copy_trunk(&mut self) -> io::Result<u64> {
         if self.trunk_copy.is_some() {
             return Ok(0);
@@ -542,7 +605,14 @@ impl Gguf {
         for (name, off, len) in &plan {
             let t = &self.tensors[name];
             let src = &self.maps[t.shard][t.offset as usize..(t.offset + t.nbytes) as usize];
-            buf[*off..*off + *len].copy_from_slice(src);
+            for (i, (to, from)) in buf[*off..*off + *len]
+                .chunks_mut(PIECE)
+                .zip(src.chunks(PIECE))
+                .enumerate()
+            {
+                to.copy_from_slice(from);
+                self.release(name, i * PIECE..i * PIECE + from.len());
+            }
         }
         self.trunk_copy = Some(buf.make_read_only()?);
         for (name, off, _) in plan {
@@ -567,24 +637,15 @@ impl Gguf {
             }
             tensors.extend(t);
         }
-        // Safety: weight files are treated as read-only for the process lifetime.
-        let maps = shards
-            .iter()
-            .map(|p| {
-                let m = unsafe { Mmap::map(&std::fs::File::open(p)?) }?;
-                // Expert data sits between trunk tensors; skip MADV_RANDOM on Linux
-                // where VM_RAND_READ disables reclaim recency (trunk is prefetched instead).
-                #[cfg(all(unix, not(target_os = "linux")))]
-                m.advise(memmap2::Advice::Random)?;
-                Ok(m)
-            })
-            .collect::<io::Result<_>>()?;
+        let maps = shards.iter().map(|p| map(p)).collect::<io::Result<_>>()?;
         Ok(Self {
             shards,
             meta,
             tensors,
             maps,
             trunk_copy: None,
+            held: None,
+            files: Vec::new(),
         })
     }
 
@@ -593,10 +654,7 @@ impl Gguf {
     pub fn add(&mut self, path: &Path) -> io::Result<HashMap<String, Value>> {
         let shard = self.shards.len();
         let (meta, tensors) = read_header(path, shard)?;
-        // Safety: as in `open_header`.
-        let m = unsafe { Mmap::map(&std::fs::File::open(path)?) }?;
-        #[cfg(all(unix, not(target_os = "linux")))]
-        m.advise(memmap2::Advice::Random)?;
+        let m = map(path)?;
         for (name, t) in tensors {
             if t.offset + t.nbytes > m.len() as u64 {
                 return Err(bad(format!(
@@ -621,10 +679,85 @@ impl Gguf {
 
     pub fn bytes(&self, name: &str) -> io::Result<&[u8]> {
         let t = self.get(name)?;
+        if t.nbytes == 0 {
+            return Ok(&[]);
+        }
         if let (Some(o), Some(copy)) = (t.copied, &self.trunk_copy) {
             return Ok(&copy[o..o + t.nbytes as usize]);
         }
-        Ok(&self.maps[t.shard][t.offset as usize..(t.offset + t.nbytes) as usize])
+        let map = self
+            .maps
+            .get(t.shard)
+            .ok_or_else(|| bad(format!("{name} is no longer mapped")))?;
+        Ok(&map[t.offset as usize..(t.offset + t.nbytes) as usize])
+    }
+
+    /// Row `r` of a 2-D tensor as f32, from memory or, after [`Self::unmap`],
+    /// from the file.
+    pub fn row(&self, name: &str, r: usize) -> io::Result<Vec<f32>> {
+        let t = self.get(name)?;
+        if t.copied.is_some() || !self.maps.is_empty() {
+            return Ok(self.matrix(name)?.row(r));
+        }
+        let cols = t.dims[0] as usize;
+        let rows = (t.dims.iter().product::<u64>() / t.dims[0]) as usize;
+        if r >= rows {
+            return Err(bad(format!("{name} has no row {r}")));
+        }
+        let mut b = vec![0u8; t.nbytes as usize / rows];
+        let offset = t.offset + (r * b.len()) as u64;
+        read_at(&self.files[t.shard], &mut b, offset)?;
+        Ok(QMatrix::new(t.ty, 1, cols, &b).row(0))
+    }
+
+    /// Drop the file maps, if nothing is read through them from here on. Call
+    /// after [`Self::copy_trunk`]; returns whether the maps are gone. Every
+    /// tensor must be in that copy, held in another form, `streamed` by the
+    /// expert cache, or an embedding table read by rows ([`Self::row`], and
+    /// the expert cache's `read_rows`): if one is not, this fails and the
+    /// maps stay.
+    ///
+    /// Windows only: while a shard is mapped, its uncached reads go nearly one
+    /// at a time (measured with the expert cache: 1.2 GB/s instead of 3.6, and
+    /// 1.8 ms instead of 0.9 ms for one expert). Open the files for those
+    /// reads ([`crate::io::DirectFile`]) before calling this: opened after it,
+    /// next to the buffered handles this opens, they stay as slow.
+    pub fn unmap(&mut self, streamed: impl Fn(&str) -> bool) -> io::Result<bool> {
+        if !cfg!(windows) || self.trunk_copy.is_none() {
+            return Ok(false);
+        }
+        let by_rows = ["token_embd.weight", "per_layer_token_embd.weight"];
+        let missing = self
+            .tensors
+            .iter()
+            .filter(|(n, t)| {
+                t.copied.is_none()
+                    && t.nbytes > 0
+                    && self.held.as_deref() != Some(n)
+                    && !by_rows.contains(&n.as_str())
+                    && !streamed(n)
+            })
+            .map(|(n, _)| n)
+            .min();
+        if let Some(name) = missing {
+            return Err(bad(format!("{name} is only in the mapped file")));
+        }
+        // In this order: a handle opened while the file is mapped keeps reads
+        // one at a time for as long as it is open, maps or no maps.
+        self.maps.clear();
+        match self.shards.iter().map(std::fs::File::open).collect() {
+            Ok(files) => self.files = files,
+            Err(e) => {
+                // Without them rows cannot be read: map the shards again.
+                self.maps = self
+                    .shards
+                    .iter()
+                    .map(|p| map(p))
+                    .collect::<io::Result<_>>()?;
+                return Err(e);
+            }
+        }
+        Ok(true)
     }
 
     /// A 2-D tensor as a matrix: ggml `[cols, rows]`.
@@ -667,9 +800,149 @@ impl Gguf {
     }
 }
 
+fn map(path: &Path) -> io::Result<Mmap> {
+    // Safety: weight files are treated as read-only for the process lifetime.
+    let m = unsafe { Mmap::map(&std::fs::File::open(path)?) }?;
+    // Expert data sits between trunk tensors; skip MADV_RANDOM on Linux where
+    // VM_RAND_READ disables reclaim recency (trunk is prefetched instead).
+    #[cfg(all(unix, not(target_os = "linux")))]
+    m.advise(memmap2::Advice::Random)?;
+    Ok(m)
+}
+
+/// Fill `buf` from `offset` of `file`, which is open for ordinary reads.
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_and_copied_weights_read_the_same() {
+        // Three F32 tensors, the small ones sharing pages with each other and
+        // with the large one between them.
+        let lens = [100usize, 40_000, 7];
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend((lens.len() as u64).to_le_bytes());
+        file.extend(0u64.to_le_bytes());
+        let mut offset = 0u64;
+        for (i, &n) in lens.iter().enumerate() {
+            let name = format!("t{i}");
+            file.extend((name.len() as u64).to_le_bytes());
+            file.extend(name.bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend((n as u64).to_le_bytes());
+            file.extend(0u32.to_le_bytes());
+            file.extend(offset.to_le_bytes());
+            offset += (4 * n as u64).next_multiple_of(32);
+        }
+        file.resize(file.len().next_multiple_of(32), 0);
+        let data = file.len();
+        file.extend((0..offset).map(|i| (i % 251) as u8));
+        let path = std::env::temp_dir().join(format!("ts-release-{}.gguf", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+
+        let mut g = Gguf::open(&path).unwrap();
+        let want: Vec<Vec<u8>> = (0..lens.len())
+            .map(|i| {
+                let t = g.get(&format!("t{i}")).unwrap();
+                assert!(t.offset as usize >= data);
+                file[t.offset as usize..(t.offset + t.nbytes) as usize].to_vec()
+            })
+            .collect();
+        let check = |g: &Gguf| {
+            for (i, want) in want.iter().enumerate() {
+                assert_eq!(g.bytes(&format!("t{i}")).unwrap(), want, "t{i}");
+            }
+        };
+        check(&g);
+        // One tensor, part of one, past its end, and nothing.
+        g.release("t1", 0..usize::MAX);
+        g.release("t0", 3..50);
+        g.release("t2", 1000..2000);
+        g.release("missing", 0..4);
+        check(&g);
+        assert_eq!(
+            g.copy_trunk().unwrap(),
+            4 * lens.iter().sum::<usize>() as u64
+        );
+        for i in 0..lens.len() {
+            g.release(&format!("t{i}"), 0..usize::MAX);
+        }
+        check(&g);
+        drop(g);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn unmapped_files_keep_copied_weights_and_rows() {
+        // An embedding table apart from the output head, as the F32 [3, 4]
+        // tensors `token_embd`, `output` and `norm`.
+        let names = ["token_embd.weight", "output.weight", "norm.weight"];
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend((names.len() as u64).to_le_bytes());
+        file.extend(0u64.to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            file.extend((name.len() as u64).to_le_bytes());
+            file.extend(name.bytes());
+            file.extend(2u32.to_le_bytes());
+            file.extend(3u64.to_le_bytes());
+            file.extend(4u64.to_le_bytes());
+            file.extend(0u32.to_le_bytes());
+            file.extend((64 * i as u64).to_le_bytes());
+        }
+        file.resize(file.len().next_multiple_of(32), 0);
+        file.extend((0..48).flat_map(|i| (i as f32).to_le_bytes()));
+        let path = std::env::temp_dir().join(format!("ts-unmap-{}.gguf", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+
+        let mut g = Gguf::open(&path).unwrap();
+        let rows = |g: &Gguf| -> Vec<Vec<f32>> {
+            names
+                .iter()
+                .skip(1)
+                .flat_map(|n| (0..4).map(|r| g.row(n, r).unwrap()))
+                .collect()
+        };
+        // Nothing copied yet: the maps must stay.
+        assert!(!g.unmap(|_| false).unwrap());
+        let want = rows(&g);
+        let embedding: Vec<_> = (0..4).map(|r| g.row(names[0], r).unwrap()).collect();
+        assert_eq!(embedding[1], [3.0, 4.0, 5.0]);
+        g.copy_trunk().unwrap();
+        assert_eq!(g.unmap(|_| false).unwrap(), cfg!(windows));
+        assert_eq!(rows(&g), want);
+        for (r, want) in embedding.iter().enumerate() {
+            assert_eq!(&g.row(names[0], r).unwrap(), want);
+        }
+        assert_eq!(g.bytes(names[0]).is_err(), cfg!(windows));
+        g.release(names[0], 0..usize::MAX);
+        if cfg!(windows) {
+            assert!(g.row(names[0], 4).is_err());
+        }
+        drop(g);
+        std::fs::remove_file(path).ok();
+    }
 
     #[test]
     fn model_paths_resolve_files_folders_and_split_sets() {

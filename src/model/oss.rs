@@ -5,7 +5,7 @@
 #[cfg(target_os = "macos")]
 use super::ops::GpuOps;
 use super::ops::{Act, Attn, CpuOps, Ffn, Ops};
-use super::{Arch, Config, LayerState, Model, State, Undo, Yarn, bad};
+use super::{Arch, Config, LayerState, Model, State, Undo, Yarn, bad, timed};
 use crate::gguf::Gguf;
 use serde_json::Value;
 use std::io;
@@ -91,7 +91,7 @@ impl Model {
         if let Some(g) = &self.cuda {
             return head(&mut super::cuda_ops::CudaOps { m: self, g }, hs);
         }
-        head(&mut CpuOps(self), hs)
+        timed("head", || head(&mut CpuOps(self), hs))
     }
 
     /// The residual stream of each of `tokens` after the last layer.
@@ -103,8 +103,10 @@ impl Model {
         undo: Option<&mut Undo>,
     ) -> io::Result<O::A> {
         let c = &self.cfg;
-        let emb = self.m("token_embd.weight");
-        let rows: Vec<Vec<f32>> = tokens.iter().map(|&t| emb.row(t as usize)).collect();
+        let rows = tokens
+            .iter()
+            .map(|&t| self.g.row("token_embd.weight", t as usize))
+            .collect::<io::Result<Vec<_>>>()?;
         let mut h = o.load(&rows);
         let pos = st.pos;
         if let Some(u) = undo {
@@ -123,9 +125,13 @@ impl Model {
             let w = |n: &str| format!("{p}.{n}.weight");
             let b = |n: &str| format!("{p}.{n}.bias");
             let x = o.norm(&h, &w("attn_norm"));
-            let mut q = o.linear(&w("attn_q"), Some(&b("attn_q")), &x);
-            let mut k = o.linear(&w("attn_k"), Some(&b("attn_k")), &x);
-            let v = o.linear(&w("attn_v"), Some(&b("attn_v")), &x);
+            let qkv = ["attn_q", "attn_k", "attn_v"].map(|n| (w(n), b(n)));
+            let mut qkv = timed("attn qkv", || {
+                o.linears(&qkv.each_ref().map(|(w, b)| (w.as_str(), b.as_str())), &x)
+            })
+            .into_iter();
+            let mut next = || qkv.next().expect("one output per matrix");
+            let (mut q, mut k, v) = (next(), next(), next());
             o.rope(&mut q, hd, pos, c.yarn.as_ref());
             o.rope(&mut k, hd, pos, c.yarn.as_ref());
             let LayerState::Attn { k: kc, v: vc, .. } = &mut st.layers[l] else {
@@ -136,17 +142,21 @@ impl Model {
                 sinks: Some(&w("attn_sinks")),
                 scale: 1.0 / (hd as f32).sqrt(),
             };
-            let a = o.attention(&q, &k, &v, kc, vc, pos, &spec);
-            let y = o.linear(&w("attn_output"), Some(&b("attn_output")), &a);
+            let a = timed("attention", || o.attention(&q, &k, &v, kc, vc, pos, &spec));
+            let y = timed("attn output", || {
+                o.linear(&w("attn_output"), Some(&b("attn_output")), &a)
+            });
             o.add(&mut h, &y);
             let x = o.norm(&h, &w("post_attention_norm"));
-            let lg = o.linear(&w("ffn_gate_inp"), Some(&b("ffn_gate_inp")), &x);
+            let lg = timed("router", || {
+                o.linear(&w("ffn_gate_inp"), Some(&b("ffn_gate_inp")), &x)
+            });
             let ffn = Ffn {
                 p: &p,
                 bias: true,
                 act: ffn_act,
             };
-            let y = o.moe(l, &x, &lg, &ffn)?;
+            let y = timed("experts", || o.moe(l, &x, &lg, &ffn))?;
             o.add(&mut h, &y);
         }
         st.pos += tokens.len();

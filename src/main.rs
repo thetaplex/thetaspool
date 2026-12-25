@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use thetaspool::experts::{ExpertCache, ExpertStore};
 use thetaspool::gguf::Gguf;
-use thetaspool::model::{Arch, Model, argmax};
+use thetaspool::model::{Arch, Model, pick};
+use thetaspool::spec::Auto;
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N]
+  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N|auto] [--repeat N] [--ignore-eos]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
   thetaspool pull <name>
   thetaspool list
@@ -29,7 +30,8 @@ const USAGE: &str = "usage:
 <model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
 or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
 ($THETASPOOL_MODELS) or the Hugging Face cache. MTP is off unless you pass
---mtp (or --mtp FILE).";
+--mtp (or --mtp FILE). --ignore-eos is for benchmarks: run writes exactly -n
+tokens and never picks an end token.";
 
 struct Args {
     pos: Vec<String>,
@@ -37,8 +39,9 @@ struct Args {
 }
 
 /// Flags that never take a value, so the word after them stays positional.
-const SWITCHES: [&str; 10] = [
+const SWITCHES: [&str; 11] = [
     "cpu",
+    "ignore-eos",
     "raw",
     "raw-output",
     "think",
@@ -135,7 +138,7 @@ fn main() {
             if let Some(log) = a.flags.get("log").filter(|s| !s.is_empty()) {
                 thetaspool::service::redirect_log(Path::new(log)).unwrap_or_else(|e| die(e));
             }
-            let model = open_model(&p, &a).unwrap_or_else(|e| die(e));
+            let model = open_model(&p, &a, true).unwrap_or_else(|e| die(e));
             // Default name: the GGUF's general.name, lower-cased with dashes.
             let default_name = model
                 .g
@@ -150,6 +153,7 @@ fn main() {
             let engine = thetaspool::server::Engine::new(model, a.get("states", 3), bt, name)
                 .unwrap_or_else(|e| die(e));
             let mut engine = engine;
+            engine.auto = a.flags.get("draft").is_some_and(|d| d == "auto");
             engine.draft = if engine.model.mtp {
                 a.get("draft", 3)
             } else {
@@ -331,29 +335,43 @@ fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Ar
 
 /// The expert cache budget in bytes: `--budget-gb`, or the default for a
 /// model whose trunk (see `trunk_bytes`) takes `trunk` bytes.
-fn gb(a: &Args, trunk: u64, trunk_copied: bool, shared_gpu_budget: usize) -> usize {
+fn gb(a: &Args, trunk: u64, trunk_copied: bool, shared_gpu_budget: usize, cpu: bool) -> usize {
     (a.get(
         "budget-gb",
-        default_budget_gb(trunk, trunk_copied, shared_gpu_budget),
+        default_budget_gb(trunk, trunk_copied, shared_gpu_budget, cpu),
     ) * 1e9) as usize
 }
 
 /// Expert memory without `--budget-gb`: the memory free now less the model's
-/// trunk and 0.5 GB (1.2 GB when the trunk was copied into unlocked anonymous
-/// memory on a Linux host with swap enabled, so page-cache growth does not push
-/// the anonymous trunk copy into swap); at least 1 GB. Where free memory is
+/// trunk and a margin (see [`margin_gb`]); at least 1 GB. Where free memory is
 /// unknown, half the RAM less 4 GB, within 3–24 GB. A Linux cgroup limit bounds both.
-fn default_budget_gb(trunk: u64, trunk_copied: bool, shared_gpu_budget: usize) -> f64 {
-    let margin = if trunk_copied && linux_has_swap() {
-        1.2
-    } else {
-        0.5
-    };
+fn default_budget_gb(trunk: u64, trunk_copied: bool, shared_gpu_budget: usize, cpu: bool) -> f64 {
+    let margin = margin_gb(cfg!(windows) && cpu, trunk_copied && linux_has_swap());
     if let Some(avail) = available_bytes() {
         return available_expert_budget_gb(avail, trunk, shared_gpu_budget, margin);
     }
     let Some(ram) = ram_bytes() else { return 3.0 };
     ((ram as f64 / 2.0 / 1e9 - 4.0).clamp(3.0, 24.0) - shared_gpu_budget as f64 / 1e9).max(1.0)
+}
+
+/// Free memory, in GB, that the default cache budget leaves alone.
+///
+/// Running the CPU on Windows: 1.5. About 1 GB should stay available in a
+/// reply, or Windows trims the process and reads slow down; the rest is what
+/// is allocated after the budget is set (KV and linear state, read and compute
+/// buffers) and the pages of the embedding rows read from the file maps.
+///
+/// 1.2 when the trunk was copied into unlocked anonymous memory on a Linux
+/// host with swap, so page-cache growth does not push the copy into swap;
+/// 0.5 otherwise.
+fn margin_gb(windows_cpu: bool, linux_copy_with_swap: bool) -> f64 {
+    if windows_cpu {
+        1.5
+    } else if linux_copy_with_swap {
+        1.2
+    } else {
+        0.5
+    }
 }
 
 /// Default cache budget from known free memory, reserving the trunk, any
@@ -541,7 +559,8 @@ fn peak_rss() -> Option<u64> {
     None
 }
 
-fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
+/// `greedy`: the command picks top tokens, so a split head pays.
+fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
     // `--mtp auto` (or a bare `--mtp`): the mtp-*.gguf next to the model's files.
     let mtp = match a.flags.get("mtp").map(String::as_str) {
         None => None,
@@ -552,25 +571,33 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
         ),
         Some(f) => Some(PathBuf::from(f)),
     };
-    let mut m = Model::open(path, mtp.as_deref(), 0, a.get("io-threads", 16))?;
-    if a.has("cpu") {
-        m.force_cpu();
+    let (mtp, io) = (mtp.as_deref(), a.get("io-threads", 16));
+    let mut m = if a.has("cpu") {
+        Model::open_cpu(path, mtp, 0, io)?
+    } else {
+        Model::open(path, mtp, 0, io)?
+    };
+    let mut trunk_note = String::new();
+    // The split head is private memory, like the trunk's copy, in place of its
+    // part of that copy.
+    let head = m.g.get("output.weight").map_or(0, |t| t.nbytes);
+    if greedy && !a.has("no-lock") && copy_fits(head) && m.split_head().is_some() {
+        trunk_note = format!(", head split ({:.1} GB)", head as f64 / 1e9);
     }
     // Locked or copied pages already count as used, so they leave the trunk in the budget.
     let mut trunk = trunk_bytes(&m.g);
     let mut trunk_copied = false;
-    let mut trunk_note = String::new();
     if m.backend() == "cpu" && !a.has("no-lock") {
         match m.g.lock_trunk() {
             Ok(n) if n > 0 => {
                 trunk = trunk.saturating_sub(n);
-                trunk_note = format!(", trunk locked ({:.1} GB)", n as f64 / 1e9);
+                trunk_note += &format!(", trunk locked ({:.1} GB)", n as f64 / 1e9);
             }
             _ if copy_fits(trunk) => match m.g.copy_trunk() {
                 Ok(n) if n > 0 => {
                     trunk = trunk.saturating_sub(n);
                     trunk_copied = true;
-                    trunk_note = format!(", trunk copied ({:.1} GB)", n as f64 / 1e9);
+                    trunk_note += &format!(", trunk copied ({:.1} GB)", n as f64 / 1e9);
                 }
                 Ok(_) => {}
                 Err(e) => eprintln!("trunk copy failed ({e}); continuing without it"),
@@ -581,13 +608,44 @@ fn open_model(path: &Path, a: &Args) -> std::io::Result<Model> {
             Ok(_) => eprintln!("trunk not kept in RAM: it does not fit in free memory"),
         }
     }
+    // Experts are read many at once only while no shard is mapped (Windows).
+    // The GPU backends still read weights through the maps.
+    if trunk_copied
+        && m.backend() == "cpu"
+        && let Err(e) = m.unmap_files()
+    {
+        eprintln!("keeping the model files mapped ({e}); expert reads will be slow");
+    }
     // Integrated Vulkan allocations share physical RAM with the expert cache.
     // Reserve the device's maximum weight-cache allocation when sizing the
     // default expert budget, or the two budgets can overcommit system memory.
     let shared_gpu_budget = m.shared_gpu_memory_budget();
-    let budget = gb(a, trunk, trunk_copied, shared_gpu_budget);
+    let budget = gb(
+        a,
+        trunk,
+        trunk_copied,
+        shared_gpu_budget,
+        m.backend() == "cpu",
+    );
     m.experts.set_budget(budget);
+    // A budget given by hand stays; the default makes room as requests and
+    // the rest of the machine need it.
+    if m.backend() == "cpu" && !a.has("budget-gb") {
+        let free: Option<thetaspool::experts::FreeMemory> =
+            cfg!(windows).then(|| Box::new(available_bytes) as _);
+        m.experts.adapt(free);
+    }
     let total = m.experts.total_bytes();
+    if a.has("budget-gb")
+        && let Some(free) = available_bytes()
+        && budget.min(total) as u64 > free
+    {
+        eprintln!(
+            "warning: --budget-gb cannot fit: {:.1} GB of experts, {:.1} GB free",
+            budget.min(total) as f64 / 1e9,
+            free as f64 / 1e9
+        );
+    }
     let direct = a.has("direct-io");
     if direct {
         m.experts.set_direct();
@@ -638,9 +696,33 @@ fn run_output(arch: Arch, text: &str, raw_output: bool) -> String {
     }
 }
 
+/// The text of a growing reply, decoding only what is new: decoding all of it
+/// for every token took 0.8 ms each in a 64-token reply.
+#[derive(Default)]
+struct Decoded {
+    /// The text of the first `done` tokens, which ends on a whole character.
+    text: String,
+    done: usize,
+}
+
+impl Decoded {
+    /// `decode(out)`, where `out` only grows and `decode` turns tokens' bytes,
+    /// put end to end, into text, U+FFFD for what is not UTF-8.
+    fn of(&mut self, out: &[u32], decode: impl Fn(&[u32]) -> String) -> String {
+        let tail = decode(&out[self.done..]);
+        let text = [self.text.as_str(), &tail].concat();
+        // A U+FFFD at the end may be a character that later tokens complete.
+        if !tail.ends_with('\u{fffd}') {
+            self.text.push_str(&tail);
+            self.done = out.len();
+        }
+        text
+    }
+}
+
 fn run(path: &Path, a: &Args) {
     let t0 = Instant::now();
-    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let model = open_model(path, a, true).unwrap_or_else(|e| die(e));
     let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
     let prompt = a
         .flags
@@ -672,56 +754,91 @@ fn run(path: &Path, a: &Args) {
     );
 
     let n: usize = a.get("n", 128);
+    // `--draft auto` drafts while it pays, with or without an MTP block.
+    let auto = a.flags.get("draft").is_some_and(|d| d == "auto");
     let drafts: usize = if model.mtp { a.get("draft", 3) } else { 0 };
     let is_stop = |t: u32| stop.contains(&t);
+    // Under --ignore-eos no stop token is ever picked, so none stops the reply.
+    let banned: &[u32] = if a.has("ignore-eos") { &stop } else { &[] };
     let repeats: usize = a.get("repeat", 1).max(1);
+    let profiling = std::env::var_os("THETASPOOL_PROFILE").is_some();
     for rep in 0..repeats {
         let s0 = model.experts.stats();
         let mut st = model.new_state();
+        let need = model.admit(&mut st, ids.len(), ids.len() + n, batch(a, &model), 0);
+        if rep == 0
+            && a.has("budget-gb")
+            && let Some(free) = available_bytes()
+        {
+            let cache = model.experts.budget().min(model.experts.total_bytes()) as u64;
+            // Not said again when the experts alone did not fit.
+            if cache <= free && cache + need > free {
+                eprintln!(
+                    "warning: --budget-gb and this request's {:.1} GB of state and buffers exceed the {:.1} GB free",
+                    need as f64 / 1e9,
+                    free as f64 / 1e9
+                );
+            }
+        }
         let t1 = Instant::now();
-        let mut logits = prefill(&model, &mut st, &ids, a);
+        let logits = prefill(&model, &mut st, &ids, a);
         let prefill = t1.elapsed().as_secs_f64();
+        let prompt_profile = if profiling {
+            thetaspool::model::profile_take()
+        } else {
+            Vec::new()
+        };
         let s1 = model.experts.stats();
 
         let t2 = Instant::now();
         let mut out = Vec::new();
         let mut printed = 0;
+        let mut decoded = Decoded::default();
         let mut emit = |out: &[u32]| {
             if rep > 0 {
                 return;
             }
             // Print only whole UTF-8: decode all, emit the new tail.
-            let decoded = tok.decode(out);
-            let s = run_output(model.cfg.arch, &decoded, a.has("raw-output"));
+            let text = decoded.of(out, |ids| tok.decode(ids));
+            let s = run_output(model.cfg.arch, &text, a.has("raw-output"));
             if !s.ends_with('\u{fffd}') {
-                print!("{}", &s[printed..]);
+                // Past an end token (--ignore-eos) GPT-OSS content may shrink.
+                print!("{}", s.get(printed..).unwrap_or_default());
                 std::io::stdout().flush().ok();
                 printed = s.len();
             }
         };
-        let (mut drafted, mut accepted) = (0, 0);
-        let mut next = argmax(&logits);
+        let (mut drafted, mut accepted, mut passes) = (0, 0, 0);
+        let mut drafter = auto.then(|| Auto::new(&ids));
+        let mut next = pick(&logits, banned);
         while out.len() < n && !is_stop(next) {
             out.push(next);
             emit(&out);
             if out.len() == n {
                 break;
             }
-            if drafts == 0 {
-                logits = model
-                    .forward(&mut st, next, None)
+            let got = if let Some(drafter) = &mut drafter {
+                drafter
+                    .step(&model, &mut st, next, banned, &is_stop)
+                    .unwrap_or_else(|e| die(e))
+            } else if drafts == 0 {
+                passes += 1;
+                next = model
+                    .forward_top(&mut st, next, banned)
                     .unwrap_or_else(|e| die(e));
-                next = argmax(&logits);
                 continue;
-            }
-            let d = model
-                .draft(&mut st, next, drafts)
-                .unwrap_or_else(|e| die(e));
-            let got = model
-                .verify(&mut st, next, &d, &mut |lg| argmax(lg), &is_stop)
-                .unwrap_or_else(|e| die(e));
-            drafted += d.len();
-            accepted += got.len() - 1;
+            } else {
+                passes += 1;
+                let d = model
+                    .draft(&mut st, next, drafts)
+                    .unwrap_or_else(|e| die(e));
+                let got = model
+                    .verify_top(&mut st, next, &d, banned, &is_stop)
+                    .unwrap_or_else(|e| die(e));
+                drafted += d.len();
+                accepted += got.len() - 1;
+                got
+            };
             let (&last, kept) = got.split_last().unwrap();
             for &t in kept.iter().take(n - out.len()) {
                 out.push(t);
@@ -733,13 +850,21 @@ fn run(path: &Path, a: &Args) {
         if rep == 0 {
             println!();
         }
-        if drafted > 0 {
+        if let Some(d) = &drafter {
+            (drafted, accepted, passes) = (d.drafted, d.accepted, d.passes);
+        }
+        if drafted > 0 || auto {
             eprintln!(
-                "drafts accepted {accepted}/{drafted} ({:.0}%)",
-                100.0 * accepted as f64 / drafted as f64
+                "drafts accepted {accepted}/{drafted} ({:.0}%), {passes} reply passes",
+                100.0 * accepted as f64 / drafted.max(1) as f64
             );
         }
         let decode = t2.elapsed().as_secs_f64();
+        let reply_profile = if profiling {
+            thetaspool::model::profile_take()
+        } else {
+            Vec::new()
+        };
         let s = model.experts.stats();
         let (hits, misses) = (s.hits - s0.hits, s.misses - s0.misses);
         eprintln!(
@@ -756,9 +881,37 @@ fn run(path: &Path, a: &Args) {
             (s1.loaded_bytes - s0.loaded_bytes) as f64 / 1e9,
             (s.loaded_bytes - s1.loaded_bytes) as f64 / 1e9,
         );
-    }
-    for (label, secs) in thetaspool::model::profile_report() {
-        eprintln!("  {label:<20} {secs:>8.3} s");
+        if profiling {
+            let mut rows = prompt_profile;
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("  prompt profile ({} tokens)", ids.len());
+            for (label, secs, calls) in rows {
+                eprintln!("    {label:<20} {secs:>8.3} s {calls:>10} calls");
+            }
+            // Passes after the first token, which the prefill's logits give.
+            let passes = out.len().saturating_sub(1).max(1);
+            let mut rows = reply_profile;
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("  reply profile ({passes} passes)");
+            for (label, secs, calls) in rows {
+                eprintln!(
+                    "    {label:<20} {:>8.1} ms/pass {:>8.1} calls/pass",
+                    secs * 1e3 / passes as f64,
+                    calls as f64 / passes as f64
+                );
+            }
+            if model.early.on {
+                let per_pass = |now: u64, then: u64| (now - then) as f64 / passes as f64;
+                eprintln!(
+                    "    reads ahead per pass: {:.1} queued, {:.1} started, {:.1} used, {:.1} dropped, {:.1} wasted",
+                    per_pass(s.early.issued, s1.early.issued),
+                    per_pass(s.early.started, s1.early.started),
+                    per_pass(s.early.used, s1.early.used),
+                    per_pass(s.early.dropped, s1.early.dropped),
+                    per_pass(s.early.wasted, s1.early.wasted),
+                );
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     if std::env::var_os("THETASPOOL_PROFILE").is_some() {
@@ -778,7 +931,7 @@ fn run(path: &Path, a: &Args) {
 
 /// Print the top-10 next tokens after raw `TEXT`.
 fn next(path: &Path, a: &Args) {
-    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let model = open_model(path, a, false).unwrap_or_else(|e| die(e));
     let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
     let ids = tok.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
     let mut st = model.new_state();
@@ -800,7 +953,7 @@ fn next(path: &Path, a: &Args) {
 /// Perplexity over consecutive `--ctx`-token chunks of a text file, scoring the
 /// second half of each chunk.
 fn perplexity(path: &Path, a: &Args) {
-    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let model = open_model(path, a, false).unwrap_or_else(|e| die(e));
     let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
     let file: String = a.get("f", String::new());
     let text = std::fs::read_to_string(&file).unwrap_or_else(|e| die(format!("{file}: {e}")));
@@ -835,7 +988,7 @@ fn perplexity(path: &Path, a: &Args) {
 /// Per layer: the sum of the hyper-connection state over all prompt tokens
 /// and token 0's first values.
 fn probe(path: &Path, a: &Args) {
-    let model = open_model(path, a).unwrap_or_else(|e| die(e));
+    let model = open_model(path, a, false).unwrap_or_else(|e| die(e));
     let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
     let ids = tok.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
     let mut st = model.new_state();
@@ -875,7 +1028,7 @@ fn bench_io(path: &Path, a: &Args) {
     let (num_experts, expert_bytes) = (store.num_experts, store.expert_bytes);
     let mut cache = ExpertCache::new(
         Arc::new(store),
-        gb(a, trunk_bytes(&g), false, 0),
+        gb(a, trunk_bytes(&g), false, 0, false),
         a.get("io-threads", 16),
     );
     if a.has("direct-io") {
@@ -952,6 +1105,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decoding_what_is_new_gives_the_text_of_all() {
+        // Tokens of one to three bytes of text with characters of up to four
+        // bytes, and bytes that are not UTF-8.
+        let mut bytes = "aé€😀z, ζ\u{fffd}!".as_bytes().to_vec();
+        bytes.extend([0xff, 0x80, b'a', 0xe2, b'b', 0xf0, 0x9f]);
+        bytes.extend("ñ.".as_bytes());
+        for step in 1..=3 {
+            let tokens: Vec<&[u8]> = bytes.chunks(step).collect();
+            let out: Vec<u32> = (0..tokens.len() as u32).collect();
+            let decode = |ids: &[u32]| {
+                let b: Vec<u8> = ids
+                    .iter()
+                    .flat_map(|&i| tokens[i as usize])
+                    .copied()
+                    .collect();
+                String::from_utf8_lossy(&b).into_owned()
+            };
+            let mut decoded = Decoded::default();
+            for n in 1..=out.len() {
+                assert_eq!(
+                    decoded.of(&out[..n], decode),
+                    decode(&out[..n]),
+                    "{step} {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn default_expert_budget_reserves_integrated_gpu_memory() {
         assert_eq!(
             available_expert_budget_gb(8_000_000_000, 3_000_000_000, 1_500_000_000, 0.5),
@@ -960,6 +1142,19 @@ mod tests {
         assert_eq!(
             available_expert_budget_gb(2_000_000_000, 3_000_000_000, 0, 0.5),
             1.0
+        );
+    }
+
+    #[test]
+    fn the_budget_leaves_more_free_on_windows_and_for_a_linux_trunk_copy() {
+        assert_eq!(margin_gb(true, false), 1.5);
+        assert_eq!(margin_gb(false, true), 1.2);
+        assert_eq!(margin_gb(false, false), 0.5);
+        // What a copy took is no longer in the trunk, and its source pages
+        // are free again: the budget is what is left after the margin.
+        assert_eq!(
+            available_expert_budget_gb(8_000_000_000, 0, 0, margin_gb(true, false)),
+            6.5
         );
     }
 
@@ -978,15 +1173,27 @@ mod tests {
                 "--mtp",
                 "auto",
                 "--think",
+                "--ignore-eos",
+                "hi",
             ]
             .map(String::from)
             .into_iter(),
         );
-        assert_eq!(a.pos, ["run", "m.gguf"]);
+        assert_eq!(a.pos, ["run", "m.gguf", "hi"]);
+        assert!(a.has("ignore-eos"));
         assert!(a.has("cpu") && a.has("direct-io") && a.has("think") && a.has("no-lock"));
         assert!(a.has("raw-output"));
         assert_eq!(a.get("n", 0), 4);
         assert_eq!(a.flags["mtp"], "auto");
+    }
+
+    #[test]
+    fn ignore_eos_never_picks_a_banned_token() {
+        let logits = [1.0, 5.0, 3.0, 4.0];
+        assert_eq!(pick(&logits, &[]), 1);
+        assert_eq!(pick(&logits, &[0]), 1);
+        assert_eq!(pick(&logits, &[1]), 3);
+        assert_eq!(pick(&logits, &[3, 1, 99]), 2);
     }
 
     #[test]

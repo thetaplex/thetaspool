@@ -1,4 +1,6 @@
 //! Kernel throughput: `cargo bench --bench matvec`. Random blocks; measures speed only.
+//! Env knobs: ROWS (default 4096), COLS (default 2048, a multiple of 256),
+//! TYPE (default all types; a Debug name such as MXFP4, ignoring case).
 use std::time::Instant;
 use thetaspool::gguf::GgmlType;
 use thetaspool::quant::QMatrix;
@@ -9,15 +11,40 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4096);
-    let cols = 2048usize;
-    for ty in [
+    let cols: usize = std::env::var("COLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    assert!(
+        cols > 0 && cols.is_multiple_of(256),
+        "COLS must be a multiple of 256, got {cols}"
+    );
+    let all = [
         GgmlType::Q8_0,
         GgmlType::Q4K,
         GgmlType::IQ4NL,
         GgmlType::MXFP4,
         GgmlType::Q6K,
         GgmlType::BF16,
-    ] {
+    ];
+    let types: Vec<GgmlType> = match std::env::var("TYPE") {
+        Ok(name) => {
+            let picked: Vec<GgmlType> = all
+                .into_iter()
+                .filter(|t| format!("{t:?}").eq_ignore_ascii_case(&name))
+                .collect();
+            if picked.is_empty() {
+                let names: Vec<String> = all.iter().map(|t| format!("{t:?}")).collect();
+                panic!(
+                    "TYPE={name} matches no benchmarked type; expected one of: {}",
+                    names.join(", ")
+                );
+            }
+            picked
+        }
+        Err(_) => all.to_vec(),
+    };
+    for ty in types {
         let (be, bb) = ty.block().unwrap();
         let mut data = vec![0u8; rows * cols / be * bb];
         let mut s = 1u32;

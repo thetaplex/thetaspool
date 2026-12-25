@@ -82,7 +82,10 @@ the cache size plus 3.5 GB, plus the saved conversation states of `serve`.
 | 32 GB and more | default | default |
 
 Without `--budget-gb`, the cache is the memory free at start less the trunk and
-0.5 GB, at least 1 GB; inside a container the memory limit bounds it. For `serve`
+0.5 GB (1.5 GB on Windows when running on the CPU), at least 1 GB; inside a container the memory limit bounds it. On the CPU
+this default cache also gives up room for a long request's state and buffers,
+and on Windows it shrinks while less than 1 GB is free and grows back later; a
+budget given with `--budget-gb` does not move. For `serve`
 on small machines, leave room for the saved states with a smaller budget. When every expert fits
 (18.1 GB for Qwen4, 10.2 GB for gpt-oss), ThetaSpool reads them all at start
 and pins them in RAM, and the first line on stderr says `all experts in RAM`.
@@ -105,6 +108,12 @@ prints one line with the reason.
 Most users need no setup. On an 8 GB Linux machine, a turn took 63.7 s with the
 copy, 63.9 s with the lock and 70.9 s with no lock. The copy is as fast as the
 lock. `--no-lock` turns off both.
+
+`run` and `serve` also keep a Q8_0 output head in private memory, split in two
+halves, so that a greedy pick (`run`, or temperature 0) reads about half of it
+(x86-64 only). The first line says `head split (0.5 GB)`, and `--no-lock` turns
+this off too. On Windows, once the trunk is copied, ThetaSpool stops mapping the
+model files, because a mapped file makes uncached expert reads much slower.
 
 You can raise the memory-lock limit. This is optional. Then ThetaSpool can lock
 the trunk, and the OS cannot move a locked trunk to swap. This helps when the
@@ -178,6 +187,11 @@ against 30.9 GB), and the disk is the limit.
 ```
 
 MTP is off by default; `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files; `--mtp FILE` names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
+
+`--draft auto` drafts only while measurements in the reply say that it pays. It
+uses the MTP block with `--mtp`, and otherwise text that the prompt and reply
+already hold. It is off by default, applies to greedy replies and does not change
+the text.
 `serve` takes the same options.
 
 ## Serve an agent

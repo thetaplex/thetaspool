@@ -16,7 +16,7 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | Option | Default | Meaning |
 |---|---|---|
 | `-p TEXT` | `Write a haiku about SSDs.` | Prompt |
-| `-n N` | 128 | Maximum answer tokens; reasoning is not counted, and reasoning alone stops at 4096 tokens or `-n` if higher |
+| `-n N` | 1024 | Maximum answer tokens; reasoning is not counted, and reasoning alone stops at 4096 tokens or `-n` if higher |
 | `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB (1.5 GB on Windows on the CPU), at least 1 (within a cgroup limit). On the CPU the default also makes room for long requests and, on Windows, follows free memory. On Metal, when not every expert fits, the default is at most 0.83 of the GPU's recommended working set less the trunk, at least 1 | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
 | `--cpu` | off | Run on the CPU even where a Metal GPU is found (macOS) |
 | `--threads N` | performance cores on Apple silicon, else all CPUs | Compute threads (all commands). While a CPU reply of a Qwen model streams many experts from the SSD, its one-token passes use two thirds of them, leaving the rest to the reads |
@@ -46,7 +46,7 @@ time. The server keeps model states at the start and end of recent replies and
 reuses the longest one that prefixes the next prompt; `usage.prompt_tokens_details.cached_tokens`
 reports how many tokens were reused.
 
-`max_tokens` and `max_completion_tokens` (default 4096) limit the answer tokens
+`max_tokens` and `max_completion_tokens` (default 1024) limit the answer tokens
 only. Reasoning is not counted. This differs from the OpenAI and Anthropic APIs,
 where the limit includes reasoning. `usage` still counts all generated tokens.
 As a safety stop, reasoning alone stops at 4096 tokens, or at the limit if it is

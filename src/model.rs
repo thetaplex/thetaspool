@@ -6,10 +6,13 @@
 //! and norm weights already folded to `1 + w`.
 //! Routed experts stream through `ExpertCache`; everything else is read via mmap.
 
-use crate::experts::{ExpertCache, ExpertStore};
-use crate::gguf::{GgmlType, Gguf};
-use crate::quant::QMatrix;
+use crate::budget;
+use crate::experts::{ExpertCache, ExpertStore, Pending};
+use crate::gguf::{self, GgmlType, Gguf};
+use crate::quant::{QMatrix, SplitHead};
 use crate::store::Store;
+use crate::team;
+use attend::{Heads, Keys};
 
 #[cfg(target_os = "macos")]
 mod gpu;
@@ -19,10 +22,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+mod attend;
 #[cfg(feature = "cuda")]
 mod cuda_layers;
 #[cfg(feature = "cuda")]
 mod cuda_ops;
+mod early;
 mod ops;
 mod oss;
 
@@ -176,10 +181,11 @@ impl Config {
 
 // ---------- profiling ----------
 
-/// Wall time per step, kept when `THETASPOOL_PROFILE` is set; see `profile_report`.
-static PROFILE: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
+/// (label, wall seconds, calls) per step, kept when `THETASPOOL_PROFILE` is set; see `profile_take`.
+static PROFILE: std::sync::Mutex<Vec<(&'static str, f64, u64)>> = std::sync::Mutex::new(Vec::new());
 
-fn timed<T>(label: &'static str, f: impl FnOnce() -> T) -> T {
+/// Runs `f`, adding its wall time to `label` when `THETASPOOL_PROFILE` is set (read once).
+pub(crate) fn timed<T>(label: &'static str, f: impl FnOnce() -> T) -> T {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("THETASPOOL_PROFILE").is_some()) {
         return f();
@@ -189,15 +195,33 @@ fn timed<T>(label: &'static str, f: impl FnOnce() -> T) -> T {
     let dt = t.elapsed().as_secs_f64();
     let mut p = PROFILE.lock().unwrap();
     match p.iter_mut().find(|e| e.0 == label) {
-        Some(e) => e.1 += dt,
-        None => p.push((label, dt)),
+        Some(e) => {
+            e.1 += dt;
+            e.2 += 1;
+        }
+        None => p.push((label, dt, 1)),
     }
     r
 }
 
-/// Seconds per profiled step, if profiling is on.
-pub fn profile_report() -> Vec<(&'static str, f64)> {
-    PROFILE.lock().unwrap().clone()
+/// The profiled steps since the last call, as (label, seconds, calls), and
+/// clears them. Labels starting with "." are parts of the step above them.
+/// "expert wait" and "expert math" are timed on the caller in a one-token CPU
+/// pass on the team; otherwise experts run in parallel, so their sums can
+/// exceed the "experts" wall time.
+pub fn profile_take() -> Vec<(&'static str, f64, u64)> {
+    std::mem::take(&mut *PROFILE.lock().unwrap())
+}
+
+/// `(0..n).map(f)`, on all threads when there are several: a batch's tokens.
+fn each_token<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    if n < 2 {
+        (0..n).map(f).collect()
+    } else if team::engaged() {
+        team::map(n, f)
+    } else {
+        (0..n).into_par_iter().map(f).collect()
+    }
 }
 
 // ---------- small numeric helpers ----------
@@ -226,6 +250,131 @@ fn dot8(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     s.iter().sum::<f32>() + tail
+}
+
+/// Rows of the SSM state updated at once, so that their dot products' adds
+/// overlap instead of each waiting for the last.
+const SSM_ROWS: usize = 8;
+
+/// One token's step of one value head of DeltaNet, over its state `s` (one
+/// row of `kh.len()` a value): decay by `g`, write `vh` under key `kh` by
+/// `beta`, and read `qh` into `o`.
+fn ssm_step(s: &mut [f32], g: f32, beta: f32, kh: &[f32], qh: &[f32], vh: &[f32], o: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { ssm_avx2(s, g, beta, kh, qh, vh, o) };
+    }
+    ssm_body(s, g, beta, kh, qh, vh, o)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn ssm_avx2(s: &mut [f32], g: f32, beta: f32, kh: &[f32], qh: &[f32], vh: &[f32], o: &mut [f32]) {
+    ssm_body(s, g, beta, kh, qh, vh, o)
+}
+
+#[inline(always)]
+fn ssm_body(s: &mut [f32], g: f32, beta: f32, kh: &[f32], qh: &[f32], vh: &[f32], o: &mut [f32]) {
+    let dk = kh.len();
+    s.iter_mut().for_each(|x| *x *= g);
+    let blocks = s.chunks_mut(SSM_ROWS * dk);
+    for ((rows, vh), o) in blocks.zip(vh.chunks(SSM_ROWS)).zip(o.chunks_mut(SSM_ROWS)) {
+        if o.len() < SSM_ROWS {
+            for ((row, v), o) in rows.chunks_mut(dk).zip(vh).zip(o) {
+                let delta = (v - dot(row, kh)) * beta;
+                row.iter_mut().zip(kh).for_each(|(x, k)| *x += k * delta);
+                *o = dot(row, qh);
+            }
+            continue;
+        }
+        let read = dot_rows(rows, kh);
+        for ((row, v), read) in rows.chunks_mut(dk).zip(vh).zip(read) {
+            let delta = (v - read) * beta;
+            row.iter_mut().zip(kh).for_each(|(x, k)| *x += k * delta);
+        }
+        o.copy_from_slice(&dot_rows(rows, qh));
+    }
+}
+
+/// [`dot`] of each of `SSM_ROWS` rows of `rows` with `x`.
+#[inline(always)]
+fn dot_rows(rows: &[f32], x: &[f32]) -> [f32; SSM_ROWS] {
+    let n = x.len();
+    let rows: [&[f32]; SSM_ROWS] = std::array::from_fn(|i| &rows[i * n..][..n]);
+    // -0.0: what `Iterator::sum` starts from.
+    let mut a = [-0.0f32; SSM_ROWS];
+    for (k, x) in x.iter().enumerate() {
+        for (a, row) in a.iter_mut().zip(&rows) {
+            *a += row[k] * x;
+        }
+    }
+    a
+}
+
+/// The batch from which turning the state twice pays.
+const TURN_FROM: usize = 8;
+
+/// The columns of the `rows` x `cols` matrix `a`, one after another.
+fn transposed(a: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0; rows * cols];
+    for (r, row) in a.chunks_exact(cols).enumerate() {
+        for (c, &x) in row.iter().enumerate() {
+            out[c * rows + r] = x;
+        }
+    }
+    out
+}
+
+/// [`ssm_step`] on the state turned on its side: one column of `vh.len()`
+/// values for each of `kh`'s. Every row sums its products in the same order.
+fn ssm_step_side(
+    s: &mut [f32],
+    g: f32,
+    beta: f32,
+    kh: &[f32],
+    qh: &[f32],
+    vh: &[f32],
+    o: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { side_avx2(s, g, beta, kh, qh, vh, o) };
+    }
+    side_body(s, g, beta, kh, qh, vh, o)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn side_avx2(s: &mut [f32], g: f32, beta: f32, kh: &[f32], qh: &[f32], vh: &[f32], o: &mut [f32]) {
+    side_body(s, g, beta, kh, qh, vh, o)
+}
+
+#[inline(always)]
+fn side_body(s: &mut [f32], g: f32, beta: f32, kh: &[f32], qh: &[f32], vh: &[f32], o: &mut [f32]) {
+    let dv = vh.len();
+    // -0.0: what `Iterator::sum` starts from. `o` holds each row's read of
+    // the key, then the step it takes.
+    o.fill(-0.0);
+    for (col, &k) in s.chunks_exact_mut(dv).zip(kh) {
+        for (x, o) in col.iter_mut().zip(o.iter_mut()) {
+            *x *= g;
+            *o += *x * k;
+        }
+    }
+    for (o, v) in o.iter_mut().zip(vh) {
+        *o = (v - *o) * beta;
+    }
+    let mut read = [-0.0f32; 512];
+    let read = &mut read[..dv];
+    for ((col, &k), &q) in s.chunks_exact_mut(dv).zip(kh).zip(qh) {
+        for ((x, delta), read) in col.iter_mut().zip(o.iter()).zip(read.iter_mut()) {
+            *x += k * delta;
+            *read += *x * q;
+        }
+    }
+    o.copy_from_slice(read);
 }
 
 /// `x / sqrt(mean(x^2) + eps)`, in place.
@@ -323,10 +472,142 @@ pub struct State {
     paired: Option<u32>,
     /// Which of the last 32 tokens had an id past DRAFT_ROWS, one bit each.
     high: u32,
+    /// The last token's router inputs, kept for `early`'s guess.
+    routed: early::Inputs,
 }
 
 /// A token's routed experts: ids, unnormalised weights, their sum.
 type Route = (Vec<usize>, Vec<f32>, f32);
+
+/// The attention of one layer, as a CPU pass runs it, for the benchmark: row
+/// `t` of `q` attends at position `pos + t` to the last `window` positions of
+/// the caches (all when 0), and past `top` of them to every other one of the
+/// last `2 * top` (as many as QSA would choose).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn bench_attention(
+    (nkv, group, hd): (usize, usize, usize),
+    q: &[&[f32]],
+    kc: &[f32],
+    vc: &[f32],
+    pos: usize,
+    window: usize,
+    top: usize,
+    sinks: Option<&[f32]>,
+) -> Vec<Vec<f32>> {
+    let lists: Vec<Vec<usize>> = (pos..pos + q.len())
+        .map(|p| match p + 1 > top && top > 0 {
+            true => ((p + 1).saturating_sub(2 * top)..=p)
+                .rev()
+                .step_by(2)
+                .collect(),
+            false => vec![],
+        })
+        .collect();
+    let keys: Vec<Keys> = lists
+        .iter()
+        .zip(pos..)
+        .map(|(l, p)| match l.as_slice() {
+            [] if window > 0 => Keys::Span((p + 1).saturating_sub(window), p + 1),
+            [] => Keys::Span(0, p + 1),
+            l => Keys::List(l),
+        })
+        .collect();
+    let heads = Heads {
+        nkv,
+        group,
+        hd,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    attend::attend(heads, q, kc, vc, &keys, sinks)
+}
+
+/// The expert part of one gpt-oss layer for the tokens `xs`, as a reply runs
+/// it on the CPU team: `users[i]` lists the tokens routed to `experts[i]`, and
+/// each token's experts are weighted by `weights` in that order, with the
+/// layer's gate, up and down biases. For `benches/reply.rs`.
+#[doc(hidden)]
+pub fn bench_moe(
+    experts: &[Pending],
+    xs: &[&[f32]],
+    users: &[Vec<usize>],
+    biases: [&[f32]; 3],
+    weights: &[f32],
+) -> io::Result<Vec<Vec<f32>>> {
+    let ids: Vec<usize> = (0..experts.len()).collect();
+    let act = ops::Act::SwiGluOai {
+        alpha: 1.702,
+        limit: 7.0,
+    };
+    let (ys, _) = ops::batch_experts(experts, xs, users, act, Some((biases, &ids)), None)?;
+    let wsum = weights.iter().sum();
+    Ok((0..xs.len())
+        .map(|t| {
+            let mine = users.iter().zip(&ys).filter_map(|(us, ys)| {
+                let k = us.iter().position(|&u| u == t)?;
+                Some(ys[k].clone())
+            });
+            let slots: Vec<_> = (0..weights.len()).map(|s| vec![(0, s)]).collect();
+            let route = (vec![], weights.to_vec(), wsum);
+            ops::weighted_sum(mine, &slots, &route, xs[t].len())
+        })
+        .collect())
+}
+
+/// CPU passes of up to this many tokens run on the thread team, as a pass of
+/// one does; prompt batches run on rayon.
+pub const SMALL_PASS: usize = 5;
+
+/// A `verify` pass waiting for its picks.
+struct Run {
+    batch: Vec<u32>,
+    /// Each token's output of the last layer.
+    hs: Vec<Vec<f32>>,
+    undo: Option<Undo>,
+}
+
+/// What greedy picks are made from.
+enum PickFrom<'a> {
+    Logits(Vec<Vec<f32>>),
+    /// The split head, what it multiplies per row, and the picks its coarse
+    /// sweep settled.
+    Split(&'a SplitHead, Vec<Vec<f32>>, Vec<Option<u32>>),
+}
+
+struct Picks<'a> {
+    banned: &'a [u32],
+    head: PickFrom<'a>,
+}
+
+impl Picks<'_> {
+    /// The pick of row `i`.
+    fn pick(&mut self, i: usize) -> u32 {
+        match &self.head {
+            PickFrom::Logits(logits) => pick(&logits[i], self.banned),
+            PickFrom::Split(head, xs, tops) => {
+                tops[i].unwrap_or_else(|| timed("head", || pick(&head.full(&xs[i]), self.banned)))
+            }
+        }
+    }
+}
+
+/// The picks of a pass that started with one token and then `drafts`: the
+/// drafts as far as each is picked and none stops, and the pick after them.
+fn accept(
+    drafts: &[u32],
+    stop: &dyn Fn(u32) -> bool,
+    mut pick: impl FnMut(usize) -> u32,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(drafts.len() + 1);
+    for i in 0..=drafts.len() {
+        let y = pick(i);
+        out.push(y);
+        if i == drafts.len() || y != drafts[i] || stop(y) {
+            break;
+        }
+    }
+    out
+}
 
 /// Stop drafting before a token that, with the drafts before it, the MTP head
 /// gives less than this probability (their product): a further draft costs a
@@ -485,6 +766,10 @@ pub struct Model {
     pub experts: ExpertCache,
     /// The MTP draft block (`blk.{layers}`) is loaded.
     pub mtp: bool,
+    /// `output.weight` in two planes, for the greedy pick on the CPU.
+    split: Option<SplitHead>,
+    /// Expert reads ahead of the router (see `early.rs`).
+    pub early: early::Early,
 }
 
 impl Model {
@@ -558,8 +843,62 @@ impl Model {
             cfg,
             g,
             experts,
+            early: early::Early::default(),
             mtp: mtp.is_some(),
+            split: None,
         })
+    }
+
+    /// Drop the model files' maps where they slow expert reads and nothing
+    /// needs them: see [`Gguf::unmap`]. For the CPU backend, after
+    /// `g.copy_trunk`.
+    pub fn unmap_files(&mut self) -> io::Result<bool> {
+        let experts = &self.experts;
+        self.g.unmap(|n| experts.streams(n))
+    }
+
+    /// What a request takes besides the experts, by its length.
+    pub fn memory_shape(&self) -> budget::Shape {
+        let c = &self.cfg;
+        let linear = c.is_linear.iter().filter(|&&l| l).count() as u64;
+        let attn = c.layers as u64 - linear;
+        let indexed = c.idx_ratio.iter().filter(|&&r| r > 0).count() as u64;
+        let conv = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
+        let state = c.lin_nv * c.lin_dv * c.lin_dk + conv * c.conv_k.saturating_sub(1);
+        budget::Shape {
+            fixed: linear * state as u64 * 4,
+            // Keys and values, and the indexer's raw and pooled keys.
+            per_position: attn * self.kvdim() as u64 * 8
+                + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
+            // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
+            per_batch_token: 80 * c.hidden as u64,
+        }
+    }
+
+    /// A request is coming: `new` tokens, in batches of up to `batch`, to a
+    /// sequence that will reach `positions`, with `kept` bytes of other state
+    /// besides. On the CPU, allocate the attention caches of `st` once, at
+    /// that length, and make room in a default expert budget.
+    pub fn admit(
+        &self,
+        st: &mut State,
+        new: usize,
+        positions: usize,
+        batch: usize,
+        kept: u64,
+    ) -> u64 {
+        if self.backend() != "cpu" {
+            return 0;
+        }
+        for layer in &mut st.layers {
+            if let LayerState::Attn { k, v, .. } = layer {
+                k.reserve_total(positions * self.kvdim());
+                v.reserve_total(positions * self.kvdim());
+            }
+        }
+        let need = self.memory_shape().need(positions, batch.min(new)) + kept;
+        self.experts.reserve(need);
+        need
     }
 
     /// Tokens in each batch of a `len`-token prompt run in batches of at most
@@ -668,6 +1007,24 @@ impl Model {
         m.matmul(xs)
     }
 
+    /// [`Self::mm`] of one token's `x` by each of `names` on the CPU, all in one
+    /// [`QMatrix::matvecs`]; a split tensor's two parts join the same pass.
+    fn mm_one<const N: usize>(&self, names: [&str; N], x: &[f32]) -> [Vec<f32>; N] {
+        let mut jobs = vec![];
+        let parts = names.map(|name| match split_fused(name) {
+            Some((a, b)) if self.g.get(name).is_err() => {
+                jobs.extend([a, b].map(|n| (self.m(&n), x)));
+                2
+            }
+            _ => {
+                jobs.push((self.m(name), x));
+                1
+            }
+        });
+        let mut ys = QMatrix::matvecs(&jobs).into_iter();
+        parts.map(|n| ys.by_ref().take(n).flatten().collect())
+    }
+
     /// Each expert's SwiGLU on its tokens: `users[i]` lists the rows of `xs`
     /// routed to `experts[i]`. Output per expert, per user.
     #[cfg(target_os = "macos")]
@@ -711,19 +1068,28 @@ impl Model {
                 .collect::<io::Result<Vec<_>>>()?;
             return Ok(self.run_experts(&loaded, users, xs));
         }
+        if team::engaged() {
+            let xs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let act = ops::Act::SwiGlu;
+            return Ok(ops::batch_experts(experts, &xs, users, act, None, None)?.0);
+        }
         let serial = experts.len() >= rayon::current_num_threads();
+        let one = |p: &crate::experts::Pending, us: &Vec<usize>| -> io::Result<Vec<Vec<f32>>> {
+            // Experts run in parallel here: the labels' sums can exceed "experts" wall time.
+            let ex = timed(". expert wait", || p.wait())?;
+            let xe: Vec<&[f32]> = us.iter().map(|&t| xs[t].as_slice()).collect();
+            Ok(timed(". expert math", || {
+                if serial || (xe.len() <= 2 && ex.proj_elems() <= 1_048_576) {
+                    ex.forward_batch_serial(&xe)
+                } else {
+                    ex.forward_batch(&xe)
+                }
+            }))
+        };
         experts
             .par_iter()
             .zip(users)
-            .map(|(p, us)| {
-                let ex = p.wait()?;
-                let xe: Vec<&[f32]> = us.iter().map(|&t| xs[t].as_slice()).collect();
-                if serial || (xe.len() <= 2 && ex.proj_elems() <= 1_048_576) {
-                    Ok(ex.forward_batch_serial(&xe))
-                } else {
-                    Ok(ex.forward_batch(&xe))
-                }
-            })
+            .map(|(p, us)| one(p, us))
             .collect()
     }
 
@@ -758,7 +1124,32 @@ impl Model {
             pending: None,
             paired: None,
             high: 0,
+            routed: Default::default(),
         }
+    }
+
+    /// Hold `output.weight` in the two planes of [`SplitHead`], so that
+    /// [`Self::forward_top`] reads about half of it, and leave the file's copy
+    /// out of the trunk. Returns the file bytes left out; none when the head
+    /// stays as it is: not on the CPU, not Q8_0, on ARM (no coarse kernel
+    /// there yet).
+    pub fn split_head(&mut self) -> Option<u64> {
+        if !cfg!(target_arch = "x86_64") || self.backend() != "cpu" {
+            return None;
+        }
+        let bytes = self.g.get("output.weight").ok()?.nbytes;
+        let m = self.g.matrix("output.weight").ok()?;
+        let done = |part| self.g.release("output.weight", part);
+        self.split = Some(SplitHead::new_in_pieces(&m, gguf::PIECE, done)?);
+        self.g.hold_elsewhere("output.weight");
+        Some(bytes)
+    }
+
+    /// `output.weight` times each of `x`, when the head is split.
+    fn split_output(&self, x: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        let head = self.split.as_ref()?;
+        let x: Vec<&[f32]> = x.iter().map(Vec::as_slice).collect();
+        Some(head.full_many(&x))
     }
 
     fn m(&self, name: &str) -> QMatrix<'_> {
@@ -796,21 +1187,28 @@ impl Model {
         tokens: &[u32],
         mut probe: Option<Probe>,
         mut undo: Option<&mut Undo>,
-        // The caller reads the last row only: the others may be left out.
-        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] last: bool,
+        // The caller reads the last row only: the others may be left out. Set
+        // by `forward_batch` alone, not by verify or perplexity passes.
+        last: bool,
     ) -> io::Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
+        // A big batch is a sweep: the experts that it loads are evicted first,
+        // so it does not push out the experts that replies use. It does not
+        // read the next layer ahead: on 8 and 16 GB that read 29-39 % unused
+        // experts and made agent turns 19-30 % slower (ADR 0018).
+        // Not on CUDA, where experts in VRAM are not read from RAM.
+        let sweep = tokens.len() * c.top_k >= 4 * c.n_experts && self.backend() == "cpu";
+        let _sweep = sweep.then(|| self.experts.sweep());
         if c.arch == Arch::GptOss {
             return self.oss_layers(st, tokens, undo);
         }
-        let emb = self.m("token_embd.weight");
         let mut hs: Vec<Vec<f32>> = tokens
             .iter()
             .map(|&t| {
-                let e = emb.row(t as usize);
-                (0..c.hc).flat_map(|_| e.iter().copied()).collect()
+                let e = self.g.row("token_embd.weight", t as usize)?;
+                Ok((0..c.hc).flat_map(|_| e.iter().copied()).collect())
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
         let pos = st.pos;
         if let Some(u) = undo.as_deref_mut() {
             u.pos = pos;
@@ -829,13 +1227,17 @@ impl Model {
         {
             return Ok(out);
         }
-        // A big batch is a sweep: the experts that it loads are evicted first,
-        // so it does not push out the experts that replies use. It does not
-        // read the next layer ahead: on 8 and 16 GB that read 29-39 % unused
-        // experts and made agent turns 19-30 % slower (ADR 0018).
-        // Not on CUDA, where experts in VRAM are not read from RAM.
-        let sweep = tokens.len() * c.top_k >= 4 * c.n_experts && self.backend() == "cpu";
-        let _sweep = sweep.then(|| self.experts.sweep());
+        // Experts are read ahead of the router in one-token CPU passes only.
+        let mut early = false;
+        if self.early.on && self.backend() == "cpu" {
+            self.experts.mark_pass();
+            early = last && tokens.len() == 1;
+        }
+        // Every such pass keeps its last token's router inputs.
+        let mut inputs: &mut [Vec<f32>] = &mut [];
+        if self.early.on && self.backend() == "cpu" {
+            inputs = st.routed.begin(pos, c.layers);
+        }
         for l in 0..c.layers {
             let p = format!("blk.{l}");
             if let Some(ple) = st.ple[l].as_mut() {
@@ -849,16 +1251,21 @@ impl Model {
                 .as_deref_mut()
                 .filter(|_| c.is_linear[l])
                 .map(|u| u.lin[l].insert(Default::default()));
-            self.block(l, &p, &mut st.layers[l], &mut hs, pos, lin)?;
+            let ls = &mut st.layers[l];
+            self.block(l, &p, ls, &mut hs, pos, lin, early, inputs)?;
             if let Some(f) = probe.as_mut() {
                 hs.iter().for_each(|h| f(l, h));
             }
         }
         st.pos += tokens.len();
+        if self.early.on {
+            st.routed.end(st.pos);
+        }
         Ok(hs)
     }
 
     /// One block: hyper-connection, attention or DeltaNet, hyper-connection, MoE.
+    #[allow(clippy::too_many_arguments)]
     fn block(
         &self,
         l: usize,
@@ -867,6 +1274,8 @@ impl Model {
         hs: &mut [Vec<f32>],
         pos: usize,
         lin: Option<&mut LinUndo>,
+        early: bool,
+        inputs: &mut [Vec<f32>],
     ) -> io::Result<()> {
         let add = |hs: &mut [Vec<f32>], ys: &[Vec<f32>], inj: &[Vec<f32>]| {
             for ((h, y), w) in hs.iter_mut().zip(ys).zip(inj) {
@@ -908,7 +1317,7 @@ impl Model {
                 true,
             )
         });
-        let ys = self.moe(l, p, &xs)?;
+        let ys = self.moe(l, p, &xs, early, inputs)?;
         add(hs, &ys, &inj);
         Ok(())
     }
@@ -930,16 +1339,19 @@ impl Model {
         let c = &self.cfg;
         let (d, hc, l) = (c.hidden, c.hc, c.layers);
         let p = format!("blk.{l}");
-        let emb = self.m("token_embd.weight");
+        let embs = tokens
+            .iter()
+            .map(|&t| self.g.row("token_embd.weight", t as usize))
+            .collect::<io::Result<Vec<_>>>()?;
         let hn = self.vec(&format!("{p}.nextn.hnorm.weight"));
         let en = self.vec(&format!("{p}.nextn.enorm.weight"));
         // Per stream: [rms(embedding) ; that stream of rms(h)], one RMS over all streams of h.
         let ins: Vec<Vec<f32>> = hs
             .iter()
-            .zip(tokens)
-            .flat_map(|(h, &t)| {
+            .zip(&embs)
+            .flat_map(|(h, e)| {
                 let h = rms_norm(h, &hn, hc * d, c.eps);
-                let e = rms_norm(&emb.row(t as usize), &en, d, c.eps);
+                let e = rms_norm(e, &en, d, c.eps);
                 (0..hc)
                     .map(|s| [&e[..], &h[s * d..(s + 1) * d]].concat())
                     .collect::<Vec<_>>()
@@ -959,7 +1371,7 @@ impl Model {
             let logits = rows.map(|rows| self.mtp_head(&res, rows));
             return Ok((res, logits));
         }
-        self.block(l, &p, kv, &mut res, pos, None)?;
+        self.block(l, &p, kv, &mut res, pos, None, false, &mut [])?;
         let logits = rows.map(|rows| self.mtp_head(&res, rows));
         Ok((res, logits))
     }
@@ -976,13 +1388,14 @@ impl Model {
 
     fn mtp_head(&self, hs: &[Vec<f32>], rows: usize) -> Vec<Vec<f32>> {
         let p = format!("blk.{}.nextn", self.cfg.layers);
-        self.head_with(
-            &format!("{p}.hc_head_norm.weight"),
-            &format!("{p}.hc_head_down.weight"),
-            &format!("{p}.hc_head_up.weight"),
-            hs,
-            rows,
-        )
+        let names = ["norm", "down", "up"].map(|n| format!("{p}.hc_head_{n}.weight"));
+        let [norm, down, up] = names.each_ref().map(String::as_str);
+        // A draft may be wrong, so the coarse values of a split head do.
+        if let Some(head) = &self.split {
+            let (x, _) = self.hyper(norm, down, up, hs, false);
+            return x.iter().map(|x| head.approximate(x, rows)).collect();
+        }
+        self.head_with(norm, down, up, hs, rows)
     }
 
     /// Logits through the hyper-connection head named by `norm`, `down`, `up`.
@@ -1006,7 +1419,9 @@ impl Model {
             return y;
         }
         let (x, _) = self.hyper(norm, down, up, hs, false);
-        self.mm_q(&self.m("output.weight").head_rows(rows), &x)
+        // A split head is asked for all rows here: drafts go through `mtp_head`.
+        self.split_output(&x)
+            .unwrap_or_else(|| self.mm_q(&self.m("output.weight").head_rows(rows), &x))
     }
 
     /// Keep the first `n` entries of the MTP cache.
@@ -1067,6 +1482,8 @@ impl Model {
         let Some(mut h) = st.pending.clone().filter(|_| self.mtp) else {
             return Ok(vec![]);
         };
+        // Steps of one token, as small as a pass of one.
+        let _team = (self.backend() == "cpu").then(team::enter);
         // Step 0 of this draft replaces one left by an earlier draft.
         if st.paired.take().is_some() {
             self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
@@ -1109,24 +1526,47 @@ impl Model {
         pick: &mut dyn FnMut(&[f32]) -> u32,
         stop: &dyn Fn(u32) -> bool,
     ) -> io::Result<Vec<u32>> {
+        let _team = self.team_for(1 + drafts.len());
+        let run = self.verify_run(st, last, drafts)?;
+        let logits = self.head(&run.hs);
+        let out = accept(drafts, stop, |i| pick(&logits[i]));
+        self.verify_end(st, run, out)
+    }
+
+    /// [`Self::verify`] for a greedy reply: [`pick`], never one of `banned`.
+    pub fn verify_top(
+        &self,
+        st: &mut State,
+        last: u32,
+        drafts: &[u32],
+        banned: &[u32],
+        stop: &dyn Fn(u32) -> bool,
+    ) -> io::Result<Vec<u32>> {
+        let _team = self.team_for(1 + drafts.len());
+        let run = self.verify_run(st, last, drafts)?;
+        let mut picks = self.picks(&run.hs, banned);
+        let out = accept(drafts, stop, |i| picks.pick(i));
+        drop(picks);
+        self.verify_end(st, run, out)
+    }
+
+    /// The pass of a `verify`, up to the head.
+    fn verify_run(&self, st: &mut State, last: u32, drafts: &[u32]) -> io::Result<Run> {
         let mut batch = vec![last];
         batch.extend(drafts);
         // Without drafts there is nothing to take back.
         let mut undo = (!drafts.is_empty()).then(Undo::default);
         let hs = self.layers(st, &batch, None, undo.as_mut(), false)?;
-        let mut out = Vec::with_capacity(batch.len());
-        for (i, lg) in self.head(&hs).iter().enumerate() {
-            let y = pick(lg);
-            out.push(y);
-            if i == drafts.len() || y != drafts[i] || stop(y) {
-                break;
-            }
-        }
-        if let Some(u) = undo {
+        Ok(Run { batch, hs, undo })
+    }
+
+    /// Keep the tokens of `run` that gave `out`, and take back the others.
+    fn verify_end(&self, st: &mut State, run: Run, out: Vec<u32>) -> io::Result<Vec<u32>> {
+        if let Some(u) = run.undo {
             self.rewind(st, u, out.len());
         }
         // Only now: the MTP cache takes the accepted tokens alone.
-        self.mtp_catch_up(st, &hs[..out.len()], &batch[..out.len()])?;
+        self.mtp_catch_up(st, &run.hs[..out.len()], &run.batch[..out.len()])?;
         Ok(out)
     }
 
@@ -1158,15 +1598,21 @@ impl Model {
                     LayerState::Attn { .. } => ls.truncate(u.pos + keep, kvdim, ratio(l)),
                 }
             }
-            copies
-                .into_par_iter()
-                .for_each(|(dst, src)| dst.copy_from_slice(src));
+            if team::engaged() {
+                team::for_each_chunk_mut(&mut copies, 1, |_, c| c[0].0.copy_from_slice(c[0].1));
+            } else {
+                copies
+                    .into_par_iter()
+                    .for_each(|(dst, src)| dst.copy_from_slice(src));
+            }
             for (p, rec) in st.ple.iter_mut().zip(&u.ple) {
                 if let (Some(p), Some(rec)) = (p, rec) {
                     (p.history, p.conv) = rec[keep - 1].clone();
                 }
             }
             st.pos = u.pos + keep;
+            // They were a rejected token's.
+            st.routed = Default::default();
         }
     }
 
@@ -1197,9 +1643,76 @@ impl Model {
         tokens: &[u32],
         probe: Option<Probe>,
     ) -> io::Result<Vec<f32>> {
+        let _team = self.pass_team(tokens.len());
         let hs = self.layers(st, tokens, probe, None, true)?;
         self.mtp_catch_up(st, &hs, tokens)?;
         Ok(self.head(&hs[hs.len() - 1..]).remove(0))
+    }
+
+    /// [`Self::forward`] for a greedy reply: [`pick`] of the next logits, never
+    /// one of `banned`. A split head finds it without computing them all.
+    pub fn forward_top(&self, st: &mut State, token: u32, banned: &[u32]) -> io::Result<u32> {
+        let _team = self.pass_team(1);
+        let hs = self.layers(st, &[token], None, None, true)?;
+        self.mtp_catch_up(st, &hs, &[token])?;
+        Ok(self.picks(&hs, banned).pick(0))
+    }
+
+    /// The greedy picks of the rows `hs` after the last layer, never one of
+    /// `banned`; see [`Picks::pick`].
+    fn picks<'a>(&'a self, hs: &'a [Vec<f32>], banned: &'a [u32]) -> Picks<'a> {
+        let Some(head) = self.split.as_ref().filter(|h| h.worth_trying()) else {
+            return Picks {
+                banned,
+                head: PickFrom::Logits(self.head(hs)),
+            };
+        };
+        // One sweep over the coarse plane finds most of them.
+        let (xs, tops) = timed("head", || {
+            let xs = self.head_inputs(hs);
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let tops = head.top_many(&refs, banned);
+            (xs, tops)
+        });
+        Picks {
+            banned,
+            head: PickFrom::Split(head, xs, tops),
+        }
+    }
+
+    /// What `output.weight` multiplies, from the last layer's outputs `hs`.
+    fn head_inputs(&self, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        if self.cfg.arch == Arch::GptOss {
+            let w = self.vec("output_norm.weight");
+            return hs
+                .iter()
+                .map(|h| rms_norm(h, &w, h.len(), self.cfg.eps))
+                .collect();
+        }
+        self.hyper(
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+            hs,
+            false,
+        )
+        .0
+    }
+
+    /// A pass of a few tokens on the CPU is many tiny parallel steps: it runs
+    /// them on the spinning team. GPU backends never take the guard. The
+    /// threads change only here, between passes.
+    fn team_for(&self, tokens: usize) -> Option<team::Guard> {
+        (tokens <= SMALL_PASS && self.backend() == "cpu").then(team::enter)
+    }
+
+    /// [`Self::team_for`] a `forward_batch`: a pass of one token reads ahead,
+    /// and then computes on fewer threads.
+    fn pass_team(&self, tokens: usize) -> Option<team::Guard> {
+        match tokens {
+            1 if self.backend() == "cpu" => Some(team::enter_sized(self.early.begin_pass())),
+            _ => self.team_for(tokens),
+        }
     }
 
     /// Like `forward_batch`, returning every token's logits (for perplexity).
@@ -1229,18 +1742,21 @@ impl Model {
         let c = &self.cfg;
         let (d, hc) = (c.hidden, c.hc);
         let nw = self.vec(norm);
-        let normed: Vec<Vec<f32>> = hs.iter().map(|h| rms_norm(h, &nw, d, c.eps)).collect();
-        let mut dn = self.mm(down, &normed);
+        let normed: Vec<Vec<f32>> = timed(". hyper norm", || {
+            each_token(hs.len(), |t| rms_norm(&hs[t], &nw, d, c.eps))
+        });
+        let mut dn = timed(". hyper down", || self.mm(down, &normed));
         dn.iter_mut().flatten().for_each(|v| *v /= hc as f32);
         let w: Vec<Vec<f32>> = dn
             .iter()
             .map(|dn| dn[..c.lowrank].iter().map(|&v| silu(v)).collect())
             .collect();
-        let w = self.mm(up, &w);
-        let mixed = normed
-            .iter()
-            .zip(&w)
-            .map(|(normed, w)| {
+        let w = timed(". hyper up", || self.mm(up, &w));
+        let mixed: Vec<Vec<f32>> = timed(". hyper mix", || {
+            // A lone token's chunks, or whole tokens, on all threads.
+            let lone = hs.len() == 1;
+            let mix = |t: usize| {
+                let (normed, w) = (&normed[t], &w[t]);
                 let mut mixed = vec![0.0; d];
                 let mix_chunk = |(ci, out): (usize, &mut [f32])| {
                     let base = ci * 256;
@@ -1251,14 +1767,21 @@ impl Model {
                         }
                     }
                 };
-                if d * hc <= 32_768 {
+                // The team costs microseconds to join, so it takes even
+                // small work; rayon does not.
+                if !lone {
+                    mixed.chunks_mut(256).enumerate().for_each(mix_chunk);
+                } else if team::engaged() {
+                    team::for_each_chunk_mut(&mut mixed, 256, |i, o| mix_chunk((i, o)));
+                } else if d * hc <= 32_768 {
                     mixed.chunks_mut(256).enumerate().for_each(mix_chunk);
                 } else {
                     mixed.par_chunks_mut(256).enumerate().for_each(mix_chunk);
                 }
                 mixed
-            })
-            .collect();
+            };
+            each_token(hs.len(), mix)
+        });
         let inject = dn
             .iter()
             .map(|dn| {
@@ -1293,42 +1816,57 @@ impl Model {
         let (nk, nv, dk, dv) = (c.lin_nk, c.lin_nv, c.lin_dk, c.lin_dv);
         let key_dim = nk * dk;
         let qkv_len = 2 * key_dim + nv * dv;
-        let qkvz = self.mm(&format!("{p}.attn_qkv_gate.weight"), xs);
-        let ba = self.mm(&format!("{p}.ssm_beta_alpha.weight"), xs);
+        let qkv_name = format!("{p}.attn_qkv_gate.weight");
+        let ba_name = format!("{p}.ssm_beta_alpha.weight");
+        let (qkvz, ba) = if let [x] = xs
+            && team::engaged()
+        {
+            let [qkvz, ba] = timed(". delta qkv+beta", || self.mm_one([&qkv_name, &ba_name], x));
+            (vec![qkvz], vec![ba])
+        } else {
+            (
+                timed(". delta qkv", || self.mm(&qkv_name, xs)),
+                timed(". delta beta", || self.mm(&ba_name, xs)),
+            )
+        };
 
         // Depthwise causal conv over [state..., qkv]; ggml weight [K, C]. Sequential in tokens.
         let w = self.vec(&format!("{p}.ssm_conv1d.weight"));
         let k = c.conv_k;
         let inv = 1.0 / (dk as f32).sqrt();
         let mut convs = Vec::new();
-        let cos: Vec<Vec<f32>> = qkvz
-            .iter()
-            .map(|qkvz| {
-                let qkv = &qkvz[..qkv_len];
+        let cos: Vec<Vec<f32>> = timed(". delta conv", || {
+            // The inputs in order: the `k - 1` kept, then one row a token.
+            // Token `ti` convolves rows `ti..ti + k`.
+            let t = qkvz.len();
+            let kept: &[f32] = conv;
+            let row = |i: usize| match i.checked_sub(k - 1) {
+                Some(i) => &qkvz[i][..qkv_len],
+                None => &kept[i * qkv_len..(i + 1) * qkv_len],
+            };
+            let cos = each_token(t, |ti| {
+                let taps: Vec<&[f32]> = (ti..ti + k).map(row).collect();
                 let mut co = vec![0.0; qkv_len];
-                let state: &[f32] = conv;
                 let conv_chunk = |(ci, out): (usize, &mut [f32])| {
                     let base = ci * 256;
                     for (j, o) in out.iter_mut().enumerate() {
                         let ch = base + j;
                         let wc = &w[ch * k..(ch + 1) * k];
-                        let mut s = wc[k - 1] * qkv[ch];
+                        let mut s = wc[k - 1] * taps[k - 1][ch];
                         for tap in 0..k - 1 {
-                            s += wc[tap] * state[tap * qkv_len + ch];
+                            s += wc[tap] * taps[tap][ch];
                         }
                         *o = silu(s);
                     }
                 };
-                if qkv_len * k <= 65_536 {
+                if t > 1 {
+                    co.chunks_mut(256).enumerate().for_each(conv_chunk);
+                } else if team::engaged() {
+                    team::for_each_chunk_mut(&mut co, 256, |i, o| conv_chunk((i, o)));
+                } else if qkv_len * k <= 65_536 {
                     co.chunks_mut(256).enumerate().for_each(conv_chunk);
                 } else {
                     co.par_chunks_mut(256).enumerate().for_each(conv_chunk);
-                }
-                conv.copy_within(qkv_len.., 0);
-                let n = conv.len();
-                conv[n - qkv_len..].copy_from_slice(qkv);
-                if undo.is_some() {
-                    convs.extend_from_slice(conv);
                 }
                 // L2-normalise q and k; q also takes the 1/sqrt(dk) readout scale.
                 let (q, rest) = co.split_at_mut(key_dim);
@@ -1339,8 +1877,17 @@ impl Model {
                     l2norm(&mut rest[hh * dk..(hh + 1) * dk], c.eps);
                 }
                 co
-            })
-            .collect();
+            });
+            // The rows kept after each token: all of them to undo a batch,
+            // else the last.
+            let after = |ti: usize| (ti + 1..ti + k).flat_map(&row).copied();
+            if undo.is_some() {
+                convs = (0..t).flat_map(after).collect();
+            }
+            let last: Vec<f32> = after(t - 1).collect();
+            conv.copy_from_slice(&last);
+            cos
+        });
         let ssm_a = self.vec(&format!("{p}.ssm_a"));
         let dt_bias = self.vec(&format!("{p}.ssm_dt.bias"));
         let norm_w = self.vec(&format!("{p}.ssm_norm.weight"));
@@ -1350,49 +1897,70 @@ impl Model {
         let mut hist = vec![0.0f32; nv * (keep * dv * dk).max(1)];
         // Parallel over value heads, sequential over tokens: [head][token][dv].
         let mut flat = vec![0.0f32; nv * t * dv];
-        flat.par_chunks_mut(t * dv)
-            .zip(ssm.par_chunks_mut(dv * dk))
-            .zip(hist.par_chunks_mut((keep * dv * dk).max(1)))
-            .enumerate()
-            .for_each(|(hv, ((os, s), hist))| {
-                // Value heads are tiled over key heads in GGUF.
-                let kh_i = hv % nk;
-                for (ti, o) in os.chunks_mut(dv).enumerate() {
-                    let co = &cos[ti];
-                    let (b, a) = ba[ti].split_at(nv);
-                    let g = (ssm_a[hv] * softplus(a[hv] + dt_bias[hv])).exp();
-                    let beta = sigmoid(b[hv]);
-                    let qh = &co[kh_i * dk..(kh_i + 1) * dk];
-                    let kh = &co[key_dim + kh_i * dk..key_dim + (kh_i + 1) * dk];
-                    let vh = &co[2 * key_dim + hv * dv..2 * key_dim + (hv + 1) * dv];
-                    for (i, row) in s.chunks_mut(dk).enumerate() {
-                        row.iter_mut().for_each(|x| *x *= g);
-                        let delta = (vh[i] - dot(row, kh)) * beta;
-                        row.iter_mut().zip(kh).for_each(|(x, k)| *x += k * delta);
-                        o[i] = dot(row, qh);
-                    }
-                    if ti < keep {
-                        hist[ti * dv * dk..(ti + 1) * dv * dk].copy_from_slice(s);
-                    }
-                    rms(o, c.eps);
-                    let zh = &qkvz[ti][qkv_len + hv * dv..qkv_len + (hv + 1) * dv];
-                    for ((o, w), z) in o.iter_mut().zip(norm_w.iter()).zip(zh) {
-                        *o *= w * sigmoid(*z);
-                    }
+        let head = |hv: usize, os: &mut [f32], s: &mut [f32], hist: &mut [f32]| {
+            // Value heads are tiled over key heads in GGUF.
+            let kh_i = hv % nk;
+            // A prompt's tokens run on the state turned on its side, so that
+            // the rows of a column fill a vector. Undo wants it upright.
+            let turn = keep == 0 && t >= TURN_FROM;
+            let mut side = turn.then(|| transposed(s, dv, dk));
+            for (ti, o) in os.chunks_mut(dv).enumerate() {
+                let co = &cos[ti];
+                let (b, a) = ba[ti].split_at(nv);
+                let g = (ssm_a[hv] * softplus(a[hv] + dt_bias[hv])).exp();
+                let beta = sigmoid(b[hv]);
+                let qh = &co[kh_i * dk..(kh_i + 1) * dk];
+                let kh = &co[key_dim + kh_i * dk..key_dim + (kh_i + 1) * dk];
+                let vh = &co[2 * key_dim + hv * dv..2 * key_dim + (hv + 1) * dv];
+                match &mut side {
+                    Some(side) => ssm_step_side(side, g, beta, kh, qh, vh, o),
+                    None => ssm_step(s, g, beta, kh, qh, vh, o),
                 }
-            });
-        let outs: Vec<Vec<f32>> = (0..t)
-            .map(|ti| {
+                if ti < keep {
+                    hist[ti * dv * dk..(ti + 1) * dv * dk].copy_from_slice(s);
+                }
+                rms(o, c.eps);
+                let zh = &qkvz[ti][qkv_len + hv * dv..qkv_len + (hv + 1) * dv];
+                for ((o, w), z) in o.iter_mut().zip(norm_w.iter()).zip(zh) {
+                    *o *= w * sigmoid(*z);
+                }
+            }
+            if let Some(side) = side {
+                s.copy_from_slice(&transposed(&side, dk, dv));
+            }
+        };
+        let hist_len = (keep * dv * dk).max(1);
+        timed(". delta ssm", || {
+            if team::engaged() {
+                let mut heads: Vec<_> = flat
+                    .chunks_mut(t * dv)
+                    .zip(ssm.chunks_mut(dv * dk))
+                    .zip(hist.chunks_mut(hist_len))
+                    .collect();
+                team::for_each_chunk_mut(&mut heads, 1, |hv, h| {
+                    let ((os, s), hist) = &mut h[0];
+                    head(hv, os, s, hist);
+                });
+            } else {
+                flat.par_chunks_mut(t * dv)
+                    .zip(ssm.par_chunks_mut(dv * dk))
+                    .zip(hist.par_chunks_mut(hist_len))
+                    .enumerate()
+                    .for_each(|(hv, ((os, s), hist))| head(hv, os, s, hist));
+            }
+        });
+        timed(". delta out", || {
+            let outs: Vec<Vec<f32>> = each_token(t, |ti| {
                 (0..nv)
                     .flat_map(|hv| &flat[(hv * t + ti) * dv..(hv * t + ti + 1) * dv])
                     .copied()
                     .collect()
-            })
-            .collect();
-        if let Some(u) = undo {
-            *u = (Saved::Cpu(convs), Saved::Cpu(hist));
-        }
-        self.mm(&format!("{p}.ssm_out.weight"), &outs)
+            });
+            if let Some(u) = undo {
+                *u = (Saved::Cpu(convs), Saved::Cpu(hist));
+            }
+            self.mm(&format!("{p}.ssm_out.weight"), &outs)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1418,11 +1986,10 @@ impl Model {
         let idx_k = (ratio > 0).then(|| self.mm(&format!("{p}.indexer.k_proj.weight"), xs));
         let idx_q = (ratio > 0 && pos + xs.len() > c.idx_budget)
             .then(|| self.mm(&format!("{p}.indexer.q_proj.weight"), xs));
-        let scale = 1.0 / (hd as f32).sqrt();
-        let group = nh / nkv;
-        let mut outs = Vec::with_capacity(xs.len());
-        for (ti, (qg, mut k)) in qgs.iter().zip(ks).enumerate() {
-            let pos = pos + ti;
+        let mut qs = Vec::with_capacity(xs.len());
+        let mut gates = Vec::with_capacity(xs.len());
+        let prepared = each_token(xs.len(), |ti| {
+            let (pos, qg, mut k) = (pos + ti, &qgs[ti], ks[ti].clone());
             let mut q = vec![0.0; nh * hd];
             let mut gate = vec![0.0; nh * hd];
             for h in 0..nh {
@@ -1438,61 +2005,56 @@ impl Model {
                 kh.copy_from_slice(&n);
                 rope(kh, c.rope_dim, c.rope_theta, pos as f32);
             }
+            (q, gate, k)
+        });
+        for (ti, (q, gate, k)) in prepared.into_iter().enumerate() {
             kc.extend_from_slice(&k);
             vc.extend_from_slice(&vs[ti]);
-            let t = pos + 1; // keys visible
-            let sel = idx_k.as_ref().and_then(|ik| {
-                let iq = idx_q.as_ref().map(|q| q[ti].as_slice());
-                self.indexer(p, ratio, ik[ti].clone(), iq, pos, idx_raw, idx_blocks)
-            });
-            let idx: Vec<usize> = sel.unwrap_or_else(|| (0..t).collect());
-            let mut out = vec![0.0f32; nh * hd];
-            let attn_head = |(h, o): (usize, &mut [f32])| {
-                let g = h / group;
-                let qh = &q[h * hd..(h + 1) * hd];
-                let key = |j: usize| &kc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
-                let val = |j: usize| &vc[(j * nkv + g) * hd..(j * nkv + g + 1) * hd];
-                let mut sc: Vec<f32> = idx.iter().map(|&j| dot(qh, key(j)) * scale).collect();
-                let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                sc.iter_mut().for_each(|s| {
-                    *s = (*s - m).exp();
-                    sum += *s;
-                });
-                for (&j, s) in idx.iter().zip(&sc) {
-                    let w = s / sum;
-                    o.iter_mut().zip(val(j)).for_each(|(o, v)| *o += w * v);
-                }
-            };
-            if idx.len() < 128 {
-                out.chunks_mut(hd).enumerate().for_each(attn_head);
-            } else {
-                out.par_chunks_mut(hd).enumerate().for_each(attn_head);
+            qs.push(q);
+            gates.push(gate);
+            if let Some(ik) = &idx_k {
+                self.index_push(p, ratio, ik[ti].clone(), idx_raw, idx_blocks);
             }
+        }
+        // Each token's keys, from the blocks complete by its position. Past
+        // the budget this scores every block, so tokens go in parallel.
+        let blocks: &[Vec<f32>] = idx_blocks;
+        let select = |ti: usize| {
+            idx_k.as_ref().and_then(|_| {
+                let (pos, iq) = (pos + ti, idx_q.as_ref().map(|q| q[ti].as_slice()));
+                self.index_select(p, ratio, iq, pos, &blocks[..(pos + 1) / ratio])
+            })
+        };
+        let lists: Vec<Option<Vec<usize>>> = if idx_q.is_none() || xs.len() == 1 {
+            (0..xs.len()).map(select).collect()
+        } else if team::engaged() {
+            team::map(xs.len(), select)
+        } else {
+            (0..xs.len()).into_par_iter().map(select).collect()
+        };
+        // A token sees the keys its indexer chose, or all up to its own.
+        let keys: Vec<Keys> = lists
+            .iter()
+            .enumerate()
+            .map(|(ti, l)| match l {
+                Some(l) => Keys::List(l),
+                None => Keys::Span(0, pos + ti + 1),
+            })
+            .collect();
+        let heads = Heads {
+            nkv,
+            group: nh / nkv,
+            hd,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        let q: Vec<&[f32]> = qs.iter().map(Vec::as_slice).collect();
+        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None);
+        for (out, gate) in outs.iter_mut().zip(&gates) {
             out.iter_mut()
-                .zip(&gate)
+                .zip(gate)
                 .for_each(|(o, g)| *o *= sigmoid(*g));
-            outs.push(out);
         }
         self.mm(&format!("{p}.attn_output.weight"), &outs)
-    }
-
-    /// QSA indexer for one token: cache its key projection `kraw`; past the
-    /// budget, pick the top blocks of pooled keys plus the query's own partial
-    /// block. `qraw` (the query projection) is needed only past the budget.
-    #[allow(clippy::too_many_arguments)]
-    fn indexer(
-        &self,
-        p: &str,
-        r: usize,
-        kraw: Vec<f32>,
-        qraw: Option<&[f32]>,
-        pos: usize,
-        raw: &mut Vec<Vec<f32>>,
-        blocks: &mut Vec<Vec<f32>>,
-    ) -> Option<Vec<usize>> {
-        self.index_push(p, r, kraw, raw, blocks);
-        self.index_select(p, r, qraw, pos, blocks)
     }
 
     /// The indexer's bookkeeping for one more token's raw key: a new block
@@ -1585,7 +2147,14 @@ impl Model {
 
     /// Routed experts plus the gated shared expert. Each expert the batch routes
     /// to is loaded once and run on all of its tokens together.
-    fn moe(&self, layer: usize, p: &str, xs: &[Vec<f32>]) -> io::Result<Vec<Vec<f32>>> {
+    fn moe(
+        &self,
+        layer: usize,
+        p: &str,
+        xs: &[Vec<f32>],
+        early: bool,
+        inputs: &mut [Vec<f32>],
+    ) -> io::Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         let logits = timed("router", || {
             self.mm(&format!("{p}.ffn_gate_inp.weight"), xs)
@@ -1599,21 +2168,67 @@ impl Model {
         // Start routed-expert reads before the shared expert. The shared
         // expert's three matmuls then overlap the routed experts' disk I/O
         // instead of running after every routed expert has arrived.
-        let pending = (self.backend() != "cuda").then(|| self.experts.get_pending(layer, &ids));
-        // Shared expert, gated per token.
-        let shared = timed("shared expert", || {
-            let g = self.mm(&format!("{p}.ffn_gate_shexp.weight"), xs);
-            let u = self.mm(&format!("{p}.ffn_up_shexp.weight"), xs);
-            let hmid: Vec<Vec<f32>> = g
-                .iter()
-                .zip(&u)
-                .map(|(g, u)| g.iter().zip(u).map(|(g, u)| silu(*g) * u).collect())
-                .collect();
-            self.mm(&format!("{p}.ffn_down_shexp.weight"), &hmid)
+        let pending = (self.backend() != "cuda").then(|| {
+            if !early {
+                let pending = self.experts.get_pending(layer, &ids);
+                self.experts.chosen(layer, &ids, &users);
+                return pending;
+            }
+            let (pending, slow) = self.experts.get_routed(layer, &ids);
+            self.early.note(slow);
+            pending
         });
-        let outs = timed("experts", || match &pending {
-            Some(pending) => self.run_pending(pending, &toks, xs),
-            None => self.expert_outputs(layer, &ids, &toks, xs),
+        // After the requested reads, the guess for the next layer.
+        if early && layer + 1 < c.layers && self.early.active() {
+            self.read_ahead(layer + 1, || early::drift(inputs, layer, &xs[0]));
+        }
+        // Only now: the guess above read the previous token's input here.
+        if let (Some(kept), Some(x)) = (inputs.get_mut(layer), xs.last()) {
+            kept.clone_from(x);
+        }
+        // Shared expert, gated per token. In a one-token pass on the team it
+        // shares the routed experts' fork-joins.
+        let merged = match (xs, &pending) {
+            ([_], Some(_)) if team::engaged() => ["gate", "up", "down"]
+                .map(|n| self.g.matrix(&format!("{p}.ffn_{n}_shexp.weight")).ok())
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .and_then(|m| <[QMatrix; 3]>::try_from(m).ok()),
+            _ => None,
+        };
+        let alone = merged.is_none().then(|| {
+            timed("shared expert", || {
+                let gate = format!("{p}.ffn_gate_shexp.weight");
+                let up = format!("{p}.ffn_up_shexp.weight");
+                let (g, u) = if let [x] = xs
+                    && team::engaged()
+                {
+                    let [g, u] = self.mm_one([&gate, &up], x);
+                    (vec![g], vec![u])
+                } else {
+                    (self.mm(&gate, xs), self.mm(&up, xs))
+                };
+                let hmid: Vec<Vec<f32>> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(g, u)| g.iter().zip(u).map(|(g, u)| silu(*g) * u).collect())
+                    .collect();
+                self.mm(&format!("{p}.ffn_down_shexp.weight"), &hmid)
+            })
+        });
+        let (outs, shared) = timed("experts", || match (&pending, merged, alone) {
+            (Some(pending), Some(merged), _) => {
+                let x: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+                let act = ops::Act::SwiGlu;
+                ops::batch_experts(pending, &x, &toks, act, None, Some(merged))
+            }
+            (pending, _, alone) => {
+                let outs = match pending {
+                    Some(pending) => self.run_pending(pending, &toks, xs),
+                    None => self.expert_outputs(layer, &ids, &toks, xs),
+                }?;
+                Ok((outs, alone.expect("computed when not merged")))
+            }
         })?;
         let per_expert = users
             .into_iter()
@@ -1693,7 +2308,9 @@ impl Model {
         routes: &[Route],
     ) -> (Vec<crate::experts::Pending>, Vec<Vec<(usize, usize)>>) {
         let (uniq, users) = route_users(routes);
-        (self.experts.get_pending(layer, &uniq), users)
+        let pending = self.experts.get_pending(layer, &uniq);
+        self.experts.chosen(layer, &uniq, &users);
+        (pending, users)
     }
 
     /// The n-gram rows this token reads from `per_layer_token_embd`.
@@ -1807,40 +2424,57 @@ impl Model {
         let k = c.ple_conv_k;
         // Gate each token, then the conv over the last (K-1)*n normed rows
         // and this one: out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*n].
-        let gated: Vec<Vec<f32>> = hs
-            .par_iter()
-            .zip(keys.par_iter().zip(&values))
-            .map(|(h, (key, value))| {
-                let key = rms_norm(key, &nk, d, c.eps);
-                let query = rms_norm(h, &nq, d, c.eps);
-                let mut gated = vec![0.0f32; hc * d];
-                for s in 0..hc {
-                    let g = dot(&key[s * d..(s + 1) * d], &query[s * d..(s + 1) * d])
-                        / (d as f32).sqrt();
-                    let g = sigmoid(g.abs().max(1e-6).sqrt() * g.signum());
-                    for i in 0..d {
-                        gated[s * d + i] = g * value[i];
-                    }
+        let engaged = team::engaged();
+        let gate = |h: &Vec<f32>, key: &Vec<f32>, value: &Vec<f32>| {
+            let key = rms_norm(key, &nk, d, c.eps);
+            let query = rms_norm(h, &nq, d, c.eps);
+            let mut gated = vec![0.0f32; hc * d];
+            for s in 0..hc {
+                let g =
+                    dot(&key[s * d..(s + 1) * d], &query[s * d..(s + 1) * d]) / (d as f32).sqrt();
+                let g = sigmoid(g.abs().max(1e-6).sqrt() * g.signum());
+                for i in 0..d {
+                    gated[s * d + i] = g * value[i];
                 }
-                gated
-            })
-            .collect();
+            }
+            gated
+        };
+        let gated: Vec<Vec<f32>> = if engaged {
+            let len = hs.len().min(keys.len()).min(values.len());
+            team::map(len, |t| gate(&hs[t], &keys[t], &values[t]))
+        } else {
+            hs.par_iter()
+                .zip(keys.par_iter().zip(&values))
+                .map(|(h, (key, value))| gate(h, key, value))
+                .collect()
+        };
         let past = st.conv.len();
         let mut rows = std::mem::take(&mut st.conv);
-        rows.par_extend(gated.par_iter().map(|g| rms_norm(g, &nc, d, c.eps)));
-        let out = gated
-            .par_iter()
-            .enumerate()
-            .map(|(t, gated)| {
-                let rows = &rows[t..];
-                (0..hc * d)
-                    .map(|ch| {
-                        let s: f32 = (0..k).map(|j| w[ch * k + j] * rows[j * n][ch]).sum();
-                        gated[ch] + silu(s)
-                    })
-                    .collect()
-            })
-            .collect();
+        if engaged {
+            rows.extend(team::map(gated.len(), |t| {
+                rms_norm(&gated[t], &nc, d, c.eps)
+            }));
+        } else {
+            rows.par_extend(gated.par_iter().map(|g| rms_norm(g, &nc, d, c.eps)));
+        }
+        let conv = |t: usize, gated: &Vec<f32>| -> Vec<f32> {
+            let rows = &rows[t..];
+            (0..hc * d)
+                .map(|ch| {
+                    let s: f32 = (0..k).map(|j| w[ch * k + j] * rows[j * n][ch]).sum();
+                    gated[ch] + silu(s)
+                })
+                .collect()
+        };
+        let out = if engaged {
+            team::map(gated.len(), |t| conv(t, &gated[t]))
+        } else {
+            gated
+                .par_iter()
+                .enumerate()
+                .map(|(t, gated)| conv(t, gated))
+                .collect()
+        };
         if let Some(u) = undo {
             for t in 0..gated.len() {
                 u.push((hist[u.len()].clone(), rows[t + 1..t + 1 + past].to_vec()));
@@ -1888,11 +2522,40 @@ pub fn argmax(x: &[f32]) -> u32 {
         let m = part.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1));
         m.map_or((0, f32::NEG_INFINITY), |(i, &v)| (p * LOGIT_PART + i, v))
     };
-    x.par_chunks(LOGIT_PART)
-        .enumerate()
-        .map(best)
-        .reduce_with(|a, b| if b.1.total_cmp(&a.1).is_ge() { b } else { a })
-        .map_or(0, |(i, _)| i as u32)
+    let later = |a: (usize, f32), b: (usize, f32)| {
+        if b.1.total_cmp(&a.1).is_ge() { b } else { a }
+    };
+    let top = if team::engaged() {
+        let part = |p: usize| {
+            let end = x.len().min((p + 1) * LOGIT_PART);
+            best((p, &x[p * LOGIT_PART..end]))
+        };
+        team::map(x.len().div_ceil(LOGIT_PART), part)
+            .into_iter()
+            .reduce(later)
+    } else {
+        x.par_chunks(LOGIT_PART)
+            .enumerate()
+            .map(best)
+            .reduce_with(later)
+    };
+    top.map_or(0, |(i, _)| i as u32)
+}
+
+/// The greedy next token of `logits`, never one of `banned` (`--ignore-eos`,
+/// as llama.cpp: their logits count as minus infinity).
+pub fn pick(logits: &[f32], banned: &[u32]) -> u32 {
+    let t = argmax(logits);
+    if !banned.contains(&t) {
+        return t;
+    }
+    let mut logits = logits.to_vec();
+    for &b in banned {
+        if let Some(v) = logits.get_mut(b as usize) {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+    argmax(&logits)
 }
 
 /// Logits a thread takes at a time.
@@ -1901,10 +2564,13 @@ const LOGIT_PART: usize = 8 << 10;
 /// `sum(exp(x - top))`, the softmax denominator of the logit `top`, in parts on
 /// all threads and added in order.
 fn exp_sum(x: &[f32], top: f32) -> f32 {
-    let parts: Vec<f32> = x
-        .par_chunks(LOGIT_PART)
-        .map(|p| p.iter().map(|x| (x - top).exp()).sum())
-        .collect();
+    let sum = |p: &[f32]| p.iter().map(|x| (x - top).exp()).sum::<f32>();
+    let parts: Vec<f32> = if team::engaged() {
+        let part = |p: usize| sum(&x[p * LOGIT_PART..x.len().min((p + 1) * LOGIT_PART)]);
+        team::map(x.len().div_ceil(LOGIT_PART), part)
+    } else {
+        x.par_chunks(LOGIT_PART).map(sum).collect()
+    };
     parts.iter().sum()
 }
 
@@ -2003,5 +2669,35 @@ mod tests {
             ))
         );
         assert_eq!(split_fused("blk.0.attn_q.weight"), None);
+    }
+
+    #[test]
+    fn the_ssm_step_matches_row_by_row() {
+        let v = |n: usize, f: f32| (0..n).map(|i| (i as f32 * f).sin()).collect::<Vec<_>>();
+        for (dv, dk) in [(128, 128), (8, 5), (19, 12), (3, 4)] {
+            let (kh, qh, vh) = (v(dk, 0.3), v(dk, 0.7), v(dv, 1.1));
+            let mut s = v(dv * dk, 0.17);
+            let mut want = s.clone();
+            let mut out = vec![0.0; dv];
+            ssm_step(&mut s, 0.9, 0.4, &kh, &qh, &vh, &mut out);
+            for (i, row) in want.chunks_mut(dk).enumerate() {
+                row.iter_mut().for_each(|x| *x *= 0.9);
+                let delta = (vh[i] - dot(row, &kh)) * 0.4;
+                row.iter_mut().zip(&kh).for_each(|(x, k)| *x += k * delta);
+                assert_eq!(
+                    out[i].to_bits(),
+                    dot(row, &qh).to_bits(),
+                    "{dv}x{dk} row {i}"
+                );
+            }
+            assert_eq!(s, want);
+            // And turned on its side, a second step.
+            let mut side = transposed(&s, dv, dk);
+            let mut turned = vec![0.0; dv];
+            ssm_step(&mut s, 0.8, 0.3, &kh, &qh, &vh, &mut out);
+            ssm_step_side(&mut side, 0.8, 0.3, &kh, &qh, &vh, &mut turned);
+            assert_eq!(turned, out);
+            assert_eq!(transposed(&side, dk, dv), s);
+        }
     }
 }

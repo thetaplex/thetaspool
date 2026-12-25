@@ -163,6 +163,14 @@ impl Auto {
     ) -> io::Result<Vec<u32>> {
         self.lookup.push(next);
         let mtp = model.mtp;
+        if self.passes == 0 && mtp && model.experts.holds_all() {
+            // A wrong draft costs no reads, and most are right: draft at once,
+            // and let a few misses, not one, stop it.
+            self.accept = [0.8; MAX_DRAFTS];
+            self.scored = [2; MAX_DRAFTS];
+            // Without reads a longer pass costs little more, up to 4 tokens.
+            self.passes_of = [1.3, 1.45, 1.6, 3.0];
+        }
         // The MTP block's cost and length are known only by running it.
         let k = if self.one == 0.0 {
             0

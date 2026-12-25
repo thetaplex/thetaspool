@@ -1241,8 +1241,15 @@ impl Model {
         // so it does not push out the experts that replies use. It does not
         // read the next layer ahead: on 8 and 16 GB that read 29-39 % unused
         // experts and made agent turns 19-30 % slower (ADR 0018).
+        // On Metal every prompt pass is one, while not every expert stays: in a
+        // replay of three traces that missed 6-16 % less in replies than LRU. A
+        // pass with `undo` verifies drafts: a reply's.
         // Not on CUDA, where experts in VRAM are not read from RAM.
-        let sweep = tokens.len() * c.top_k >= 4 * c.n_experts && self.backend() == "cpu";
+        let sweep = match self.backend() {
+            "cpu" => tokens.len() * c.top_k >= 4 * c.n_experts,
+            "metal" => tokens.len() > SMALL_PASS && undo.is_none() && !self.experts.holds_all(),
+            _ => false,
+        };
         let _sweep = sweep.then(|| self.experts.sweep());
         if c.arch == Arch::GptOss {
             return self.oss_layers(st, tokens, undo);

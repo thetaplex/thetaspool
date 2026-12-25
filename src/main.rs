@@ -608,6 +608,16 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
             Ok(_) => eprintln!("trunk not kept in RAM: it does not fit in free memory"),
         }
     }
+    // Metal wraps the mapped pages without a copy, so locking them keeps the
+    // OS from evicting them under the experts' reads. No copy if refused.
+    if m.backend() == "metal"
+        && !a.has("no-lock")
+        && let Ok(n) = m.g.lock_trunk()
+        && n > 0
+    {
+        trunk = trunk.saturating_sub(n);
+        trunk_note += &format!(", trunk locked ({:.1} GB)", n as f64 / 1e9);
+    }
     // Experts are read many at once only while no shard is mapped (Windows).
     // The GPU backends still read weights through the maps.
     if trunk_copied

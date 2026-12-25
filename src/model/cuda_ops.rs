@@ -158,15 +158,14 @@ impl Ops for CudaOps<'_> {
         let c = &self.m.cfg;
         let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
         assert!(hd <= 256);
-        // The caches live on the CPU (snapshots, rewinds) with a GPU copy
-        // that takes only the new rows.
-        // ponytail: k and v cross PCIe twice; append on the GPU if it shows in profiles.
-        for (s, x) in [(&mut *kc, k), (&mut *vc, v)] {
-            let rows = self.g.read(x.buf.ptr(), x.t * x.n);
-            s.truncate(pos * x.n);
-            s.extend_from_slice(&rows);
-        }
-        let (kp, vp) = (kc.cuda(self.g), vc.cuda(self.g));
+        // Append on the attention stream. Store downloads changed rows only
+        // when the CPU needs them, for example to take a snapshot.
+        let [kp, vp] = [(kc, k), (vc, v)].map(|(cache, x)| {
+            let (old, add) = (pos * x.n, x.t * x.n);
+            let base = cache.cuda_append(self.g, old, add);
+            self.g.copy_d2d(base + 4 * old as u64, x.buf.ptr(), add * 4);
+            base
+        });
         let out = self.new_act(q.t, nh * hd);
         let sinks = a.sinks.map(|s| self.v(s));
         self.g.launch(

@@ -924,6 +924,47 @@ fn gpu_matches_cpu() {
 }
 
 #[test]
+fn gpt_oss_gpu_cache_survives_growth_rewind_and_snapshot() {
+    let dir = tmpdir("oss-kv");
+    // Compare cache behaviour without Q8 activation rounding in the CPU head.
+    let path = build_oss_head(&dir, "output.weight");
+    let gpu = Model::open(&path, None, 1 << 30, 2).unwrap();
+    if gpu.backend() == "cpu" {
+        std::fs::remove_dir_all(dir).ok();
+        return;
+    }
+    let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+    let (mut dev, mut host) = (gpu.new_state(), cpu.new_state());
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let check = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
+        }
+    };
+    // Cross the sliding window and grow past the initial 1024 floats per store.
+    for end in [6, 7, 8, 16, 17, 31] {
+        let ids = &tokens[dev.pos..end];
+        check(
+            &gpu.forward_batch(&mut dev, ids, None).unwrap(),
+            &cpu.forward_batch(&mut host, ids, None).unwrap(),
+        );
+    }
+    // Reject all proposals, then snapshot only the kept prefix.
+    gpu.verify(&mut dev, tokens[31], &[1, 2, 3], &mut |_| 4, &|_| false)
+        .unwrap();
+    cpu.forward(&mut host, tokens[31], None).unwrap();
+    assert_eq!(dev.pos, 32);
+    let mut resumed = dev.clone();
+    for &id in &tokens[32..] {
+        let got = gpu.forward(&mut dev, id, None).unwrap();
+        check(&got, &cpu.forward(&mut host, id, None).unwrap());
+        assert_eq!(got, gpu.forward(&mut resumed, id, None).unwrap());
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn loaded_bytes_counts_each_load() {
     let dir = tmpdir("loaded");
     let path = build_model(&dir, false);
@@ -1287,6 +1328,10 @@ fn split_head_picks_the_same_tokens_and_logits() {
 /// A tiny gpt-oss: two layers, the first with a sliding window of `WINDOW`,
 /// 16 experts of which 4 are used, and a Q8_0 output head.
 fn build_oss(dir: &Path) -> PathBuf {
+    build_oss_head(dir, "output.weight#q8")
+}
+
+fn build_oss_head(dir: &Path, head: &str) -> PathBuf {
     const L: u64 = 2;
     let mut seed = 0x1234_5678_9ABC_DEF1;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
@@ -1296,7 +1341,7 @@ fn build_oss(dir: &Path) -> PathBuf {
         t.push((name, dims, data));
     };
     tensor("token_embd.weight".into(), vec![D, VOCAB]);
-    tensor("output.weight#q8".into(), vec![D, VOCAB]);
+    tensor(head.into(), vec![D, VOCAB]);
     tensor("output_norm.weight".into(), vec![D]);
     for l in 0..L {
         let p = format!("blk.{l}");

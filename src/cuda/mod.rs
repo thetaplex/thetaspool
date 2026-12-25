@@ -14,10 +14,12 @@ use crate::experts::{Expert, Key};
 use crate::gguf::GgmlType;
 use crate::quant::{QMatrix, int_path};
 use rayon::prelude::*;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 /// A shared library and its symbols.
@@ -99,22 +101,28 @@ api!(Driver {
     cuDeviceGetName: fn(*mut c_char, i32, i32);
     cuDevicePrimaryCtxRetain: fn(*mut P, i32);
     cuCtxSetCurrent: fn(P);
+    cuDevicePrimaryCtxRelease_v2: fn(i32);
     cuMemGetInfo_v2: fn(*mut usize, *mut usize);
     cuMemAlloc_v2: fn(*mut u64, usize);
     cuMemFree_v2: fn(u64);
     cuMemHostAlloc: fn(*mut P, usize, u32);
+    cuMemFreeHost: fn(P);
     cuMemcpyHtoDAsync_v2: fn(u64, *const c_void, usize, P);
     cuMemcpyDtoHAsync_v2: fn(*mut c_void, u64, usize, P);
     cuMemcpyDtoDAsync_v2: fn(u64, u64, usize, P);
     cuMemsetD8Async: fn(u64, u8, usize, P);
     cuStreamCreate: fn(*mut P, u32);
+    cuStreamDestroy_v2: fn(P);
     cuStreamSynchronize: fn(P);
     cuStreamWaitEvent: fn(P, P, u32);
     cuEventCreate: fn(*mut P, u32);
+    cuEventDestroy_v2: fn(P);
+    cuEventQuery: fn(P);
     cuEventRecord: fn(P, P);
     cuEventElapsedTime: fn(*mut f32, P, P);
     cuModuleLoadData: fn(*mut P, *const c_void);
     cuModuleGetFunction: fn(*mut P, P, *const c_char);
+    cuModuleUnload: fn(P);
     cuLaunchKernel: fn(P, u32, u32, u32, u32, u32, u32, u32, P, *mut P, *mut P);
     cuGetErrorString: fn(i32, *mut *const c_char);
 });
@@ -453,17 +461,80 @@ struct Ahead {
     taken: Taken,
 }
 
+/// A reply's copies: experts and their slots, and whose `Arc` keeps the GPU
+/// while they are sent.
+type Job = (Arc<Cuda>, Vec<(u64, Arc<Expert>)>);
+
+/// The thread that puts a reply's copies on the feed stream, one job at a time
+/// in the order given, so the host neither spawns one a layer nor waits for it.
+struct Later {
+    /// The `Arc` goes with the job, not the thread: an idle worker holds none.
+    jobs: Sender<Job>,
+    /// One for each job issued; closed when the worker has panicked.
+    done: Receiver<()>,
+    /// Jobs sent and not yet counted from `done`.
+    pending: usize,
+    thread: std::thread::JoinHandle<()>,
+}
+
 /// Who may give up a slot (`take_slot`), found on the first need: valid while
 /// the slots' lock is held and the tick stays. All of the call's residents get
 /// the new tick before it is built, so it never names one of them.
-type Victims = Option<Vec<(u64, Key)>>;
+type Victims = Option<Oldest>;
+
+/// Those that may go, ordered only as far as they are taken: a reply takes a
+/// few of thousands, and a sort of all cost it more than the rest of the call.
+/// By (last use, expert, layer): by layer first, ties would go a whole layer
+/// after another, the order in which the next token wants them back.
+struct Oldest {
+    /// `Reverse`, so that the oldest are at the end.
+    list: Vec<Reverse<(u64, u16, u16)>>,
+    /// How many at the end are in order.
+    sorted: usize,
+    /// A first batch was ordered: who takes more gets the rest at once.
+    more: bool,
+}
+
+impl Oldest {
+    const FIRST: usize = 16;
+
+    /// The residents that the latest call does not use.
+    fn new(s: &Slots) -> Self {
+        let old = s.map.iter().filter(|e| (e.1).1 < s.tick);
+        Self {
+            list: old.map(|(&(l, e), v)| Reverse((v.1, e, l))).collect(),
+            sorted: 0,
+            more: false,
+        }
+    }
+
+    fn pop(&mut self) -> Option<Key> {
+        if self.sorted == 0 {
+            let n = self.list.len();
+            let from = match self.more {
+                false => n.saturating_sub(Self::FIRST),
+                true => 0,
+            };
+            if from > 0 {
+                self.list.select_nth_unstable(from);
+            }
+            self.list[from..].sort_unstable();
+            (self.sorted, self.more) = (n - from, true);
+        }
+        let Reverse((_, e, l)) = self.list.pop()?;
+        self.sorted -= 1;
+        Some((l, e))
+    }
+}
 
 /// Per expert copied ahead: its key, its slot, and the expert that had it.
 type Taken = Vec<(Key, u64, Option<(Key, Entry)>)>;
 
 pub struct Cuda {
     d: Driver,
+    dev: i32,
     ctx: P,
+    module: P,
     stream: P,
     /// `start_read`: its own stream, the event it waits for, its pinned buffer.
     side: (P, P, usize),
@@ -481,11 +552,16 @@ pub struct Cuda {
     /// A prompt's missing experts go up on their own stream, while the resident
     /// ones run: the stream, the event it records, its pinned ring (0: none).
     feed: (P, P, Mutex<(usize, usize)>),
-    /// Experts that `prefetch` copies and the main stream has yet to wait for.
-    ahead: Mutex<Vec<Key>>,
-    /// The thread that puts them on the feed stream: filling the ring takes
-    /// the host as long as the copy, and it has the next layer to launch.
+    /// Whether `feed` got its ring: its lock is held while a copy is staged.
+    ringed: bool,
+    /// Experts (and their slots) with copies on the feed stream that the main
+    /// stream has yet to wait for, or that are still to be put there.
+    ahead: Mutex<Vec<(Key, u64)>>,
+    /// The thread that puts `prefetch`'s on the feed stream: filling the ring
+    /// takes the host as long as the copy, and it has the next layer to launch.
     copying: Mutex<Option<Ahead>>,
+    /// The same for a reply's copies (made on first use).
+    later: Mutex<Option<Later>>,
     /// Set to have that thread send no more batches.
     stop: AtomicBool,
     /// Measured here, 0 until then: the CPU's seconds per expert and token (an
@@ -508,6 +584,67 @@ pub struct Cuda {
     sms: usize,
     /// `MAXES` words, one for each matrix in `St::scales`.
     maxes: u64,
+}
+
+impl Drop for Cuda {
+    /// Give back what this instance took: the tests open many in one process.
+    /// Errors are ignored: this may run while a panic unwinds.
+    fn drop(&mut self) {
+        // The copy threads first. One of them may be dropping the last `Arc`,
+        // and cannot join itself.
+        let here = std::thread::current().id();
+        let later = self.later.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(Later { jobs, thread, .. }) = later.take() {
+            drop(jobs);
+            if thread.thread().id() != here {
+                let _ = thread.join();
+            }
+        }
+        let copying = self.copying.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = copying.take()
+            && a.thread.thread().id() != here
+        {
+            let _ = a.thread.join();
+        }
+        self.bind();
+        // These hold pool buffers: into the pool before it is emptied.
+        *self.shared_q.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
+        st.consts.clear();
+        let d = &self.d;
+        let (side, event, behind) = self.side;
+        let (feed, fed, ring) = &mut self.feed;
+        let ring = ring.get_mut().unwrap_or_else(|e| e.into_inner()).0;
+        let stage = self.stage.get_mut().unwrap_or_else(|e| e.into_inner()).0;
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let vram = (pool.drain().flat_map(|c| c.1))
+            .chain(st.weights.values().flatten().copied())
+            .chain(st.slots.iter().flat_map(|s| s.chunks.iter().map(|c| c.0)))
+            .chain((self.maxes != 0).then_some(self.maxes));
+        // SAFETY: each was made by this instance and is freed once, after its
+        // streams are idle. The context is shared: released, not destroyed.
+        unsafe {
+            for s in [self.stream, side, *feed] {
+                (d.cuStreamSynchronize)(s);
+            }
+            for p in vram {
+                (d.cuMemFree_v2)(p);
+            }
+            for p in [behind, ring, stage] {
+                if p != 0 {
+                    (d.cuMemFreeHost)(p as P);
+                }
+            }
+            for e in [event, *fed, self.timing.0, self.timing.1] {
+                (d.cuEventDestroy_v2)(e);
+            }
+            for s in [self.stream, side, *feed] {
+                (d.cuStreamDestroy_v2)(s);
+            }
+            (d.cuModuleUnload)(self.module);
+            (d.cuDevicePrimaryCtxRelease_v2)(self.dev);
+        }
+    }
 }
 
 // The context and stream may be used from any thread (`bind` makes the
@@ -681,7 +818,9 @@ impl Cuda {
                 runs: Mutex::new(HashMap::new()),
                 prompt: AtomicBool::new(false),
                 d,
+                dev,
                 ctx,
+                module,
                 stream,
                 side: (side, event, behind as usize),
                 funcs,
@@ -692,8 +831,10 @@ impl Cuda {
                 timing: (t0, t1, Mutex::new(0)),
                 #[cfg(test)]
                 deny: Default::default(),
+                ringed: !ring.is_null(),
                 ahead: Mutex::default(),
                 copying: Mutex::default(),
+                later: Mutex::default(),
                 stop: AtomicBool::new(false),
                 shared_q: Mutex::new(None),
                 st: Mutex::new(St {
@@ -750,11 +891,18 @@ impl Cuda {
         while s.all.len() < max && self.grow(s, (s.all.len() + step).min(max)) {}
     }
 
+    /// Tests: copies cost so much that a reply's misses go to the CPU.
+    #[cfg(test)]
+    pub(crate) fn test_dear_copies(&self) {
+        self.rates.lock().unwrap().1 = 1.0;
+    }
+
     /// Tests: fail the next `n` allocations, after dropping the idle buffers
     /// so that there are some.
     #[cfg(test)]
     pub(crate) fn test_full(&self, n: usize) {
         self.join_copy();
+        self.later_issued(true);
         self.drain(0);
         self.deny.store(n, Ordering::Relaxed);
     }
@@ -804,6 +952,8 @@ impl Cuda {
         // A chunk given up below may hold slots that `prefetch` is filling.
         // Without `stop` it sends them all: nothing unsent stays in the map.
         self.join_copy();
+        // Likewise a reply's copies, queued ones too (the worker takes no `st`).
+        self.later_issued(true);
         self.ok(unsafe { (self.d.cuStreamSynchronize)(self.feed.0) }, "sync");
         loop {
             // Counted, not asked of the driver: what is freed stays in its
@@ -839,16 +989,7 @@ impl Cuda {
         if let Some(slot) = s.free.pop() {
             return Some((slot, None));
         }
-        // Those that the latest call does not use, the longest unused last.
-        let list = victims.get_or_insert_with(|| {
-            let old = s.map.iter().filter(|e| (e.1).1 < s.tick);
-            let mut list: Vec<(u64, Key)> = old.map(|(&k, v)| (v.1, k)).collect();
-            // By use only: ties in key order would go a layer after another,
-            // the order in which the next token wants them back.
-            list.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
-            list
-        });
-        let k = list.pop()?.1;
+        let k = victims.get_or_insert_with(|| Oldest::new(s)).pop()?;
         let old = s.map.remove(&k)?;
         let (slot, _, sh) = old;
         load.give(k, |i, b| {
@@ -1647,11 +1788,15 @@ impl Cuda {
     /// overwrites an evicted slot at once. That holds only while every caller
     /// has read this layer's router logits back to the host first: that read
     /// waits for all earlier kernels, so for all that read the old slot. A
-    /// caller that routes on the GPU must pass `aside` false.
+    /// caller that routes on the GPU must pass `aside` false. A copy queued for
+    /// `Later` lands later still: the old key is out of the map by then, so no
+    /// kernel launched since reads the old bytes.
     fn upload_experts(&self, to: &[(u64, Arc<Expert>)], aside: bool) {
         let pieces = expert_pieces(to);
-        let aside = aside && !pieces.is_empty() && self.feed.2.lock().unwrap().0 != 0;
+        let aside = aside && !pieces.is_empty() && self.ringed;
         if aside {
+            // One thread at a time on the feed stream.
+            self.later_issued(true);
             self.copy_aside(&pieces);
             self.await_feed();
         } else {
@@ -1664,6 +1809,7 @@ impl Cuda {
     fn copy_aside(&self, pieces: &[(u64, &[u8])]) -> usize {
         let (feed, fed, ring) = &self.feed;
         let (t0, t1, pending) = &self.timing;
+        self.bind();
         self.time_copy();
         // Small batches tell of latency, not of the rate. One at a time: only
         // one thread is here at once.
@@ -1693,6 +1839,79 @@ impl Cuda {
         Some((unsent, ahead.pool, ahead.taken))
     }
 
+    /// Queue a reply's copies.
+    fn send_later(self: &Arc<Self>, to: Vec<(u64, Arc<Expert>)>) -> io::Result<()> {
+        let mut later = self.later.lock().unwrap();
+        if later.is_none() {
+            let (jobs, rx) = channel::<Job>();
+            let (tx, done) = channel();
+            let thread = std::thread::Builder::new()
+                .name("later".into())
+                .spawn(move || {
+                    for (gpu, to) in rx {
+                        gpu.copy_aside(&expert_pieces(&to));
+                        // The last one if the model went meanwhile: `drop` runs
+                        // here, and `done` is closed.
+                        drop(gpu);
+                        if tx.send(()).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            *later = Some(Later {
+                jobs,
+                done,
+                pending: 0,
+                thread,
+            });
+        }
+        let l = later.as_mut().unwrap();
+        l.jobs.send((self.clone(), to)).expect("expert copy thread");
+        l.pending += 1;
+        Ok(())
+    }
+
+    /// Whether the worker has put all queued copies on the feed stream; `wait`
+    /// until it has. Panics if it did.
+    fn later_issued(&self, wait: bool) -> bool {
+        let mut later = self.later.lock().unwrap();
+        let Some(l) = later.as_mut() else {
+            return true;
+        };
+        while l.pending > 0 {
+            match l.done.try_recv() {
+                Ok(()) => {}
+                Err(TryRecvError::Empty) if !wait => return false,
+                Err(TryRecvError::Empty) => l.done.recv().expect("expert copy thread"),
+                Err(TryRecvError::Disconnected) => panic!("expert copy thread"),
+            }
+            l.pending -= 1;
+        }
+        true
+    }
+
+    /// Forget the copies in flight if all have landed, without waiting.
+    fn landed(&self) {
+        // The event tells only of what was issued before it: no thread may
+        // still be sending.
+        if self.copying.lock().unwrap().is_some() || !self.later_issued(false) {
+            return;
+        }
+        let mut ahead = self.ahead.lock().unwrap();
+        if ahead.is_empty() {
+            return;
+        }
+        self.bind();
+        match unsafe { (self.d.cuEventQuery)(self.feed.1) } {
+            // Not ready.
+            600 => {}
+            r => {
+                self.ok(r, "event query");
+                ahead.clear();
+            }
+        }
+    }
+
     /// Have `prefetch` send no more, and give the slots of the experts that
     /// it did not send back to the experts they held, which are still there.
     pub fn stop_prefetch(&self) {
@@ -1708,7 +1927,10 @@ impl Cuda {
         for &(key, slot, old) in &taken[taken.len() - unsent..] {
             s.map.remove(&key);
             s.coming.retain(|&k| k != key);
-            ahead.retain(|&k| k != key);
+            // This copy's record only: an earlier one to the slot stays.
+            if let Some(i) = ahead.iter().rposition(|&a| a == (key, slot)) {
+                ahead.remove(i);
+            }
             match old {
                 Some((k, entry)) => _ = s.map.insert(k, entry),
                 None => s.free.push(slot),
@@ -1716,11 +1938,13 @@ impl Cuda {
         }
     }
 
-    /// `await_feed` for what `prefetch` copies: the main stream may then
-    /// write its slots.
+    /// `await_feed` for all copies under way or queued: the main stream may
+    /// then read and write their slots.
     fn await_ahead(&self) {
         self.join_copy();
+        self.later_issued(true);
         self.await_feed();
+        self.ahead.lock().unwrap().clear();
     }
 
     /// Add the timed batch to the copy rate, once it is done.
@@ -1775,8 +1999,10 @@ impl Cuda {
         split: bool,
     ) -> io::Result<()> {
         self.stop_prefetch();
+        // One thread at a time on the feed stream.
+        self.later_issued(true);
         // Only from RAM, where eviction needs no copy back.
-        if !load.stays() || self.feed.2.lock().unwrap().0 == 0 {
+        if !load.stays() || !self.ringed {
             return Ok(());
         }
         let (cpu, byte, ..) = *self.rates.lock().unwrap();
@@ -1804,7 +2030,8 @@ impl Cuda {
 
     /// Start copying `layer`'s experts `away` into slots, on the feed stream.
     /// `guess`: ahead of the routes, so they go out again first and
-    /// `stop_prefetch` ends it; else all are sent, and stay.
+    /// `stop_prefetch` ends it; else all are queued for `Later`, and stay.
+    /// No guess may be under way.
     fn copy_ahead(
         self: &Arc<Self>,
         layer: usize,
@@ -1812,7 +2039,7 @@ impl Cuda {
         load: Load,
         guess: bool,
     ) -> io::Result<()> {
-        if away.is_empty() || self.feed.2.lock().unwrap().0 == 0 {
+        if away.is_empty() || !self.ringed {
             return Ok(());
         }
         let mut st = self.st.lock().unwrap();
@@ -1837,15 +2064,19 @@ impl Cuda {
             load.forget(key(*e));
             to.push((slot, ex));
             taken.push((key(*e), slot, old));
-            ahead.push(key(*e));
+            ahead.push((key(*e), slot));
         }
-        if guess {
-            s.coming = s.passing.split_off(before);
+        if to.is_empty() {
+            return Ok(());
         }
+        if !guess {
+            return self.send_later(to);
+        }
+        s.coming = s.passing.split_off(before);
         let me = self.clone();
         let copy = std::thread::Builder::new()
             // Only "feed" is paced, and so stoppable (`put_through`).
-            .name(if guess { "feed" } else { "later" }.into())
+            .name("feed".into())
             .spawn(move || me.copy_aside(&expert_pieces(&to)) / 3)?;
         *self.copying.lock().unwrap() = Some(Ahead {
             thread: copy,
@@ -1897,7 +2128,8 @@ impl Cuda {
         };
         // Those still being copied ahead last: the others need no wait.
         let ahead = self.ahead.lock().unwrap().clone();
-        here.sort_by_key(|e| (ahead.contains(&(layer as u16, e.0 as u16)), e.1.len()));
+        let coming = |e: usize| ahead.iter().any(|a| a.0 == (layer as u16, e as u16));
+        here.sort_by_key(|e| (coming(e.0), e.1.len()));
         away.sort_by_key(|e| e.1.len());
         let mut cpu = 0;
         if split && total >= PROMPT_USERS && !away.is_empty() {
@@ -1966,11 +2198,14 @@ impl Cuda {
         let start = std::time::Instant::now();
         let units: usize = users.iter().map(|u| u.len() + 1).sum();
         let exs = load.get(layer, ids)?;
-        let one = |(ex, u): (&Arc<Expert>, &Vec<usize>)| {
-            let xs: Vec<&[f32]> = u.iter().map(|&t| &x[t * cols..][..cols]).collect();
-            split::forward(ex, &xs)
+        let xs =
+            |u: &Vec<usize>| -> Vec<&[f32]> { u.iter().map(|&t| &x[t * cols..][..cols]).collect() };
+        let outs: Vec<Vec<f32>> = if prompt {
+            let one = |(ex, u): (&Arc<Expert>, &Vec<usize>)| split::forward(ex, &xs(u));
+            exs.par_iter().zip(users).map(one).collect()
+        } else {
+            split::forward_reply(&exs, &users.iter().map(xs).collect::<Vec<_>>())
         };
-        let outs: Vec<Vec<f32>> = exs.par_iter().zip(users).map(one).collect();
         let c = start.elapsed().as_secs_f64() / units as f64;
         let mut rates = self.rates.lock().unwrap();
         let rate = if prompt { &mut rates.0 } else { &mut rates.3 };
@@ -2001,21 +2236,26 @@ impl Cuda {
         let gpu = ids.len() - cpu;
         let xrows = users.iter().flatten().max().map_or(0, |&t| t + 1);
         let total: usize = users.iter().map(Vec::len).sum();
+        let prompt = total >= PROMPT_USERS;
+        // A prompt waits for every copy; a reply only for one to a slot that
+        // it uses, so it drops those that landed.
+        if !prompt {
+            self.landed();
+        }
         // Also when the copies were another layer's: a miss below may take
         // one of their slots.
-        let ahead = std::mem::take(&mut *self.ahead.lock().unwrap());
+        let ahead = self.ahead.lock().unwrap().clone();
         // Those in VRAM already, when they come first: a prompt runs them while
         // the rest are copied up.
         let lead = {
             let st = self.st.lock().unwrap();
             let s = &st.slots[(layer >= st.big_from) as usize];
             let here = |e: &&usize| {
-                let k = (layer as u16, **e as u16);
-                s.map.contains_key(&k) && !ahead.contains(&k)
+                let v = s.map.get(&(layer as u16, **e as u16));
+                v.is_some_and(|v| ahead.iter().all(|a| a.1 != v.0))
             };
             ids[..gpu].iter().take_while(here).count()
         };
-        let prompt = total >= PROMPT_USERS;
         let resident = self.resident(layer, &ids[..gpu], load, prompt);
         // Not running them here: what comes next may write any slot.
         if !ahead.is_empty() && !matches!(resident, Ok(Some(_))) {
@@ -2090,7 +2330,10 @@ impl Cuda {
                 row += users[group].iter().map(Vec::len).sum::<usize>();
             }
         } else {
-            if !ahead.is_empty() {
+            // `ptrs` name the slots read here, those of `fresh` among them,
+            // which the main stream writes.
+            let busy = || ptrs.iter().any(|p| ahead.iter().any(|a| a.1 == p[0]));
+            if !ahead.is_empty() && (prompt || busy()) {
                 self.await_ahead();
             }
             self.upload_experts(&fresh, prompt);
@@ -2107,13 +2350,33 @@ impl Cuda {
                 x,
                 yb.at(at * d),
             )?;
-            // A reply's: up to VRAM meanwhile, for their next use.
-            if !prompt && load.stays() {
-                self.stop_prefetch();
-                self.copy_ahead(layer, &ids[gpu..], load, false)?;
-            }
         }
         Ok(Some(yb))
+    }
+
+    /// After a reply's `experts` (same arguments): those the CPU computed up
+    /// to VRAM, for their next use. Its own call, to be made once the kernels
+    /// that read the output are launched: choosing slots takes the host a
+    /// while, and the GPU need not wait for it.
+    ///
+    /// The victims are still safe then: never slots of the latest call, and
+    /// this layer's router read-back waited for all kernels older than it.
+    /// Those launched since read the output, not slots, and may only allocate,
+    /// which frees no chunk holding a slot of the latest call (`shed`).
+    pub fn copy_later(
+        self: &Arc<Self>,
+        layer: usize,
+        ids: &[usize],
+        load: Load,
+        users: &[Vec<usize>],
+        cpu: usize,
+    ) -> io::Result<()> {
+        let total: usize = users.iter().map(Vec::len).sum();
+        if cpu == 0 || total >= PROMPT_USERS || !load.stays() {
+            return Ok(());
+        }
+        self.stop_prefetch();
+        self.copy_ahead(layer, &ids[ids.len() - cpu..], load, false)
     }
 
     /// The small tables of a group's kernels in VRAM. A group that waits for
@@ -2263,6 +2526,101 @@ impl From<QMatrix<'_>> for Shape {
 
 #[cfg(test)]
 mod tests {
+    /// The least recently used go first, ties spread over layers, and none of
+    /// the latest call's.
+    #[test]
+    fn oldest_first() {
+        use super::*;
+        let mut s = Slots {
+            tick: 3,
+            ..Default::default()
+        };
+        let none = Shape {
+            ty: GgmlType::F32,
+            rows: 0,
+            cols: 0,
+            row_bytes: 0,
+        };
+        // More than the first batch, with ties.
+        for i in 0..100u16 {
+            let (k, used) = ((i % 3, i), u64::from(i % 7 % 4));
+            s.map.insert(k, (0, used, [none; 3]));
+        }
+        let mut want: Vec<(u64, u16, u16)> = s
+            .map
+            .iter()
+            .filter(|e| (e.1).1 < 3)
+            .map(|(&(l, e), v)| (v.1, e, l))
+            .collect();
+        want.sort_unstable();
+        let mut list = Oldest::new(&s);
+        let got: Vec<Key> = std::iter::from_fn(|| list.pop()).collect();
+        assert_eq!(got, want.iter().map(|v| (v.2, v.1)).collect::<Vec<_>>());
+    }
+
+    /// `index_select` against a sort on the host.
+    #[test]
+    fn index_select_matches_a_sort() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let mut seed = 9u32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(48271) % 0x7fff_ffff;
+            (seed >> 3) % n
+        };
+        let r = 4usize;
+        // Blocks and how many to keep, a token each.
+        for tokens in [
+            &[(1, 1)][..],
+            &[(31, 31), (0, 0), (33, 1), (32, 5)],
+            &[(1000, 512), (999, 999), (1001, 1)],
+            &[(4097, 512), (5000, 5000)],
+        ] {
+            let t = tokens.len();
+            let most = tokens.iter().map(|x| x.0).max().unwrap_or(0);
+            let pos0 = most * r;
+            let most = most.next_multiple_of(4);
+            // Few values, so many ties; zeros of both signs tie too.
+            let values = [-0.0f32, 0.0, 0.5, 1.0, 2.0, 3.5];
+            for values in [&values[..], &values[..1]] {
+                let score: Vec<f32> = (0..t * most)
+                    .map(|_| values[rand(values.len() as u32) as usize])
+                    .collect();
+                let (mut plan, mut want) = (vec![], Vec::<u32>::new());
+                for (ti, &(n, k)) in tokens.iter().enumerate() {
+                    plan.extend([want.len() as u32, n as u32, k as u32]);
+                    let s = &score[ti * most..][..n];
+                    let mut best: Vec<usize> = (0..n).collect();
+                    // Stable: ties stay by index.
+                    best.sort_by(|&a, &b| s[b].partial_cmp(&s[a]).expect("no NaN"));
+                    let keys = best[..k].iter().flat_map(|&j| j * r..(j + 1) * r);
+                    want.extend(keys.chain(n * r..pos0 + ti + 1).map(|p| p as u32));
+                }
+                let (plan, score) = (g.upload(&plan), g.upload(&score));
+                let sel = g.upload(&vec![u32::MAX; want.len()]);
+                g.launch(
+                    "index_select",
+                    [most.div_ceil(32).max(1), t, 1],
+                    32,
+                    &[
+                        (&plan).into(),
+                        (&score).into(),
+                        (&sel).into(),
+                        r.into(),
+                        pos0.into(),
+                        most.into(),
+                    ],
+                );
+                let got = g.read(sel.ptr(), want.len());
+                let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got, want, "{tokens:?}");
+            }
+        }
+    }
+
     #[test]
     fn half_attention_matches_float64() {
         use super::*;

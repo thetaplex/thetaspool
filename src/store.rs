@@ -16,8 +16,9 @@ use std::sync::{
 
 #[cfg(feature = "cuda")]
 struct CudaStore {
-    gpu: Arc<crate::cuda::Cuda>,
+    /// Before `gpu`, to be back in its pool before the last `Arc` empties it.
     buf: crate::cuda::DevBuf,
+    gpu: Arc<crate::cuda::Cuda>,
     /// Leading values in `buf` that reflect CPU writes (`gpu_clean..len` need
     /// upload before GPU use).
     gpu_clean: usize,

@@ -1,6 +1,7 @@
 //! ThetaSpool: run large sparse Mixture-of-Experts models on low-RAM machines
 //! by streaming expert weights from SSD.
 
+pub mod budget;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod experts;
@@ -13,7 +14,9 @@ pub mod quant;
 pub mod registry;
 pub mod server;
 pub mod service;
+pub mod spec;
 pub mod store;
+pub mod team;
 pub mod tokenizer;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;

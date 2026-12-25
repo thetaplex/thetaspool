@@ -22,6 +22,12 @@ All notable changes are recorded here. The format follows
 - CUDA: Qwen4 runs much faster on a T4 than in 0.1.4: prompts of 900 to 4,900 tokens 8 to 13 times, replies 1.5 to 1.8 times, and 7 to 9 times with `--mtp` ([measurements](docs/reference/benchmarks/2026-12-24-cuda-t4.md), ADR 22).
 - CUDA: greedy text can differ from 0.1.4, because the new kernels round differently. The same prompt still gives the same text, with MTP on or off.
 - The expert cache counts its budget in bytes, not in experts, so the larger MTP experts no longer take it over the budget.
+- Vulkan on Qualcomm Adreno uses the CPU by default, as Intel does (ADR 28); `THETASPOOL_VULKAN=1` forces the GPU.
+
+### Fixed
+
+- Vulkan on Adreno chose a memory type the driver refuses, so all products silently ran on the CPU.
+- Q8_0 products were wrong on Vulkan on Adreno.
 
 ## [0.1.4] - 2026-12-22
 

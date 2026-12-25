@@ -87,16 +87,17 @@ fn use_vulkan(integrated: bool, tokens: usize) -> bool {
     !integrated || tokens != 1
 }
 
-/// Intel's integrated GPUs run the current scalar Vulkan kernels slower than
-/// the CPU's AVX2 kernels (measured on Iris Xe: about half the prompt speed).
+/// The current scalar Vulkan kernels run slower than the CPU's SIMD kernels on
+/// some integrated GPUs: Intel Iris Xe (about half the prompt speed) and
+/// Qualcomm Adreno X1-85 (13.7 against 20.4 tok/s on a 923-token Qwen4 prompt).
 /// Use the CPU by default there; `THETASPOOL_VULKAN=1` forces Vulkan for
 /// kernel development and benchmarking.
 fn force_integrated(mode: &Option<String>) -> bool {
     matches!(mode.as_deref(), Some("1") | Some("force"))
 }
 
-/// Vendor ID for Intel, whose integrated GPUs default to the CPU path.
-const INTEL_VENDOR_ID: u32 = 0x8086;
+/// Vendor IDs of Intel and Qualcomm, whose integrated GPUs default to the CPU path.
+const SLOWER_THAN_CPU: [u32; 2] = [0x8086, 0x5143];
 
 impl Vulkan {
     /// The first usable GPU, preferring an integrated or discrete one; None
@@ -222,9 +223,9 @@ impl Vulkan {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let integrated = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-        if integrated && props.vendor_id == INTEL_VENDOR_ID && !force_integrated {
+        if integrated && SLOWER_THAN_CPU.contains(&props.vendor_id) && !force_integrated {
             return Err(format!(
-                "{name}: Intel integrated GPUs default to the faster CPU path; set THETASPOOL_VULKAN=1 to force Vulkan"
+                "{name}: this integrated GPU defaults to the faster CPU path; set THETASPOOL_VULKAN=1 to force Vulkan"
             ));
         }
 
@@ -710,7 +711,8 @@ mod tests {
     }
 
     #[test]
-    fn intel_integrated_vulkan_requires_force() {
+    fn slow_integrated_vulkan_requires_force() {
+        assert!(SLOWER_THAN_CPU.contains(&0x5143));
         assert!(!force_integrated(&None));
         assert!(force_integrated(&Some("1".to_string())));
         assert!(force_integrated(&Some("force".to_string())));

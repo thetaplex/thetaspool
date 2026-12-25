@@ -553,10 +553,17 @@ impl Gpu {
         let p = data.as_ptr() as usize;
         let base = p / PAGE * PAGE;
         let len = (p + data.len() - base).div_ceil(PAGE) * PAGE;
-        let id: Option<Id> = unsafe {
-            msg_send![&self.device, newBufferWithBytesNoCopy: base as *mut c_void,
-                length: len, options: 0usize, deallocator: NilBlock(std::ptr::null())]
+        let new = || -> Option<Id> {
+            unsafe {
+                msg_send![&self.device, newBufferWithBytesNoCopy: base as *mut c_void,
+                    length: len, options: 0usize, deallocator: NilBlock(std::ptr::null())]
+            }
         };
+        // Refused while another thread pins pages of it: again with none able to.
+        let id = new().or_else(|| {
+            let _wiring = crate::io::wiring();
+            new()
+        });
         (
             id.unwrap_or_else(|| panic!("Metal: cannot wrap {len} bytes of weights")),
             p - base,
@@ -1543,5 +1550,26 @@ mod bandwidth {
                 (size * k * n) as f64 / best / 1e9
             );
         }
+    }
+
+    #[test]
+    fn wraps_while_neighbouring_pages_are_pinned() {
+        let Some(g) = Gpu::new() else { return };
+        let path = std::env::temp_dir().join(format!("thetaspool-wrap-{}", std::process::id()));
+        std::fs::write(&path, vec![1u8; 8 * PAGE]).unwrap();
+        let f = crate::io::DirectFile::open(&path).unwrap();
+        let (all, part) = (f.map(0, 4 * PAGE), f.map(3 * PAGE as u64, 2 * PAGE));
+        let (all, part) = (all.unwrap(), part.unwrap());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) && part.lock() {
+                    part.unlock();
+                }
+            });
+            (0..2000).for_each(|_| drop(g.wrap_bytes(&all)));
+            stop.store(true, Ordering::Relaxed);
+        });
+        std::fs::remove_file(path).ok();
     }
 }

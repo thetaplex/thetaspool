@@ -53,9 +53,37 @@ pub struct Expert {
     pub key: Key,
     parts: Vec<Region>,
     slices: [Slice; 3],
+    /// Whether `parts` are pinned in RAM; set by the first [`Self::lock`].
+    locked: OnceLock<bool>,
+}
+
+// On macOS a mapped expert is pinned once read: its pages are clean file pages
+// that the GPU's use does not mark as used, so the OS would drop them. Wiring
+// nests per map entry there, so a page shared with a neighbour at a slice's
+// edge stays pinned until both are dropped.
+#[cfg(target_os = "macos")]
+impl Drop for Expert {
+    fn drop(&mut self) {
+        if self.locked.get() == Some(&true) {
+            self.parts.iter().for_each(Region::unlock);
+        }
+    }
 }
 
 impl Expert {
+    /// Pin the parts in RAM, once however often it is called. False if the OS
+    /// refused, and then none is pinned.
+    fn lock(&self) -> bool {
+        *self.locked.get_or_init(|| {
+            let n = self.parts.iter().take_while(|p| p.lock()).count();
+            let all = n == self.parts.len();
+            if !all {
+                self.parts[..n].iter().for_each(Region::unlock);
+            }
+            all
+        })
+    }
+
     /// 0 = gate, 1 = up, 2 = down.
     pub fn proj(&self, i: usize) -> QMatrix<'_> {
         let s = self.slices[i];
@@ -200,13 +228,23 @@ impl ExpertStore {
                 .map(|&(f, off, len)| f.map(off, len))
                 .collect::<io::Result<_>>()?
         };
-        Ok(Expert {
+        Ok(self.expert(key, parts, s))
+    }
+
+    /// The expert of `key`, just read into `parts`.
+    fn expert(&self, key: Key, parts: Vec<Region>, slices: [Slice; 3]) -> Expert {
+        let e = Expert {
             #[cfg(target_os = "macos")]
             gpu: OnceLock::new(),
             key,
             parts,
-            slices: s,
-        })
+            slices,
+            locked: OnceLock::new(),
+        };
+        if cfg!(target_os = "macos") && !self.direct {
+            e.lock();
+        }
+        e
     }
 
     /// The reads of the experts `keys`, in file order (all their gates by
@@ -263,13 +301,7 @@ impl ExpertStore {
                 parts.iter_mut().map(|p| p.take().unwrap()).collect();
             let _ = r.cell.set(all.and_then(|parts| {
                 let slices = self.slices(r.key.0).map_err(|e| e.to_string())?;
-                Ok(Arc::new(Expert {
-                    #[cfg(target_os = "macos")]
-                    gpu: OnceLock::new(),
-                    key: r.key,
-                    parts,
-                    slices,
-                }))
+                Ok(Arc::new(self.expert(r.key, parts, slices)))
             }));
             drop(parts);
             done(r);
@@ -327,9 +359,7 @@ impl Loading {
         if let Some(Ok(e)) = cell.get()
             && !self.stop.load(Ordering::Relaxed)
         {
-            e.parts.iter().for_each(|p| {
-                p.lock();
-            });
+            e.lock();
             // Read again after `forget`, it is counted again: hence checked.
             let _ =
                 self.left[key.0 as usize]
@@ -421,6 +451,7 @@ impl Expert {
             #[cfg(target_os = "macos")]
             gpu: OnceLock::new(),
             key: (0, 0),
+            locked: OnceLock::new(),
             slices: shapes.map(|(rows, cols)| Slice {
                 shard: 0,
                 base: 0,
@@ -564,6 +595,10 @@ pub struct ExpertCache {
     keep_awake: Option<KeepAwake>,
     /// Set by `prefetch_all`.
     loading: Option<Arc<Loading>>,
+    /// Where removed entries are dropped, made at the first: unlocking an
+    /// expert takes too long to do under `inner` on the compute thread.
+    #[cfg(target_os = "macos")]
+    dropper: OnceLock<std::sync::mpsc::Sender<Cell>>,
 }
 
 impl Drop for ExpertCache {
@@ -616,6 +651,8 @@ impl ExpertCache {
             unsettled: AtomicUsize::new(0),
             keep_awake,
             loading: None,
+            #[cfg(target_os = "macos")]
+            dropper: OnceLock::new(),
         }
     }
 
@@ -834,7 +871,7 @@ impl ExpertCache {
         let mut locked = true;
         for c in cells {
             let e = c.wait().clone().map_err(io::Error::other)?;
-            locked &= e.parts.iter().all(|p| p.lock());
+            locked &= e.lock();
         }
         Ok(locked)
     }
@@ -1201,9 +1238,21 @@ impl ExpertCache {
     }
 
     fn remove(&self, inner: &mut Inner, key: Key) {
-        if inner.map.remove(&key).is_some() {
+        if let Some(_entry) = inner.map.remove(&key) {
             inner.bytes -= self.store.layer_expert_bytes(key.0 as usize);
+            #[cfg(target_os = "macos")]
+            let _ = self.dropper().send(_entry.cell);
         }
+    }
+
+    /// The thread that drops what it is sent; it ends with the cache.
+    #[cfg(target_os = "macos")]
+    fn dropper(&self) -> &std::sync::mpsc::Sender<Cell> {
+        self.dropper.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || rx.into_iter().for_each(drop));
+            tx
+        })
     }
 
     /// Evict finished entries not used at `tick`, unneeded reads ahead first.
@@ -1259,6 +1308,7 @@ impl ExpertCache {
             key,
             parts,
             slices: s,
+            locked: OnceLock::new(),
         };
         let cell: Cell = Arc::default();
         let _ = cell.set(Ok(Arc::new(e)));
@@ -2187,6 +2237,23 @@ mod tests {
         assert!(cache.loading(0));
         loading.done();
         loaded(&cache, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mapped_experts_are_locked_and_evicted_ones_dropped() {
+        // Room for one.
+        let cache = mapped(small_cache("locked", 1, 4, 96, 1));
+        let first = cache.get(0, &[0]).unwrap().remove(0);
+        assert_eq!(first.locked.get(), Some(&true));
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        get_soon(&cache, 0, &[1]);
+        let start = Instant::now();
+        while gone.strong_count() > 0 {
+            assert!(start.elapsed().as_secs() < 20, "never dropped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

@@ -30,16 +30,6 @@ layout(push_constant) uniform P {
 
 shared float red[WG][NT];
 
-// The 32-bit little-endian word at byte offset `o`, any alignment.
-uint word_at(uint o) {
-    uint i = o >> 2;
-    uint s = (o & 3u) * 8u;
-    if (s == 0u) {
-        return w[i];
-    }
-    return (w[i] >> s) | (w[i + 1u] << (32u - s));
-}
-
 // The f16 at even byte offset `o`, widened.
 float half_at(uint o) {
     uint v = (w[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu;
@@ -71,8 +61,14 @@ void main() {
 #if defined(Q8_0)
         uint o = base + u * 34u;
         float d = half_at(o);
+        // The weights start at o + 2: word i0, bit sh (0 or 16). Do not write
+        // i0 as (o + 2u) >> 2: Adreno's compiler (driver 31.0.160) drops the
+        // carry of that sum and reads one word too early. Two shifts, as a
+        // shift by 32 is undefined.
+        uint i0 = (o >> 2) + ((o >> 1) & 1u);
+        uint sh = 16u - (o & 2u) * 8u;
         for (uint i = 0u; i < 8u; i++) {
-            uint v = word_at(o + 2u + 4u * i);
+            uint v = (w[i0 + i] >> sh) | ((w[i0 + i + 1u] << 1) << (31u - sh));
             for (uint k = 0u; k < 4u; k++) {
                 q[4u * i + k] = d * float(int(v << (24u - 8u * k)) >> 24);
             }

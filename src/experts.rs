@@ -1205,7 +1205,8 @@ mod tests {
     }
 
     /// A reply's calls (one token, or a few drafts): misses go to the CPU or
-    /// are copied, and the CPU's go up for later. Same bits wherever each ran.
+    /// are copied, and the CPU's go up for later, with no wait in between. Some
+    /// calls are a prompt's, or follow `prefetch`. Same bits wherever each ran.
     #[cfg(feature = "cuda")]
     #[test]
     fn reply_split_matches_cpu() {
@@ -1224,47 +1225,77 @@ mod tests {
             .map(|_| (rand() % 2001) as f32 / 1000.0 - 1.0)
             .collect();
         let cache = ExpertCache::new(store.clone(), 256 << 20, 1);
-        let Some(g) = Cuda::new(store.expert_bytes, None, 0) else {
-            eprintln!("no CUDA GPU; skipped");
-            return;
-        };
-        let g = std::sync::Arc::new(g);
-        let xb = g.upload(&x);
-        // Room for a third of them: the rest are misses again and again.
-        g.test_slots(n, 8);
-        for step in 0..200 {
-            let l = step % layers;
-            let tokens = if step % 2 == 0 { 1 } else { t };
-            let mut ids: Vec<usize> = (0..4).map(|_| rand() as usize % n).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            let mut users: Vec<Vec<usize>> = ids
-                .iter()
-                .map(|_| (0..1 + rand() as usize % tokens).collect())
-                .collect();
-            let cpu = g.plan_experts(l, &mut ids, &mut users, true);
-            let y = g
-                .experts(l, &ids, &cache, &users, xb.ptr(), Glu::SwiGlu, None, cpu)
-                .unwrap()
-                .expect("run on the GPU");
-            let got = g.read(y.ptr(), users.iter().map(Vec::len).sum::<usize>() * d);
-            let want: Vec<f32> = cache
-                .get(l, &ids)
-                .unwrap()
-                .iter()
-                .zip(&users)
-                .flat_map(|(ex, u)| {
-                    let xs: Vec<&[f32]> = u.iter().map(|&t| &x[t * d..][..d]).collect();
-                    split::forward(ex, &xs)
-                })
-                .collect();
-            let same = got
-                .iter()
-                .zip(&want)
-                .all(|(a, b)| a.to_bits() == b.to_bits());
-            assert!(same, "step {step}, {cpu} of {} on the CPU", ids.len());
+        // Few slots: copies to a slot still in flight. More: experts stay.
+        for slots in [6, n] {
+            let Some(g) = Cuda::new(store.expert_bytes, None, 0) else {
+                eprintln!("no CUDA GPU; skipped");
+                return;
+            };
+            let g = std::sync::Arc::new(g);
+            let xb = g.upload(&x);
+            g.test_slots(slots, 2);
+            g.test_dear_copies();
+            // Outputs not read yet: a read would wait for the GPU.
+            let mut calls = Vec::new();
+            let (mut last, mut on_cpu) = ((0, vec![]), 0);
+            for step in 0..600 {
+                let tokens = if step % 2 == 0 { 1 } else { t };
+                // Often the last call's experts again, their copies just queued.
+                let (l, mut ids) = if step % 3 == 2 {
+                    last.clone()
+                } else {
+                    let mut ids: Vec<usize> = (0..4).map(|_| rand() as usize % n).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    (step % layers, ids)
+                };
+                last = (l, ids.clone());
+                let prompt = step % 37 == 36;
+                let mut users: Vec<Vec<usize>> = ids
+                    .iter()
+                    .map(|_| match prompt {
+                        true => (0..150).map(|i| i % t).collect(),
+                        false => (0..1 + rand() as usize % tokens).collect(),
+                    })
+                    .collect();
+                if step % 23 == 22 {
+                    g.prefetch((l + 1) % layers, &cache, slots, 8, false)
+                        .unwrap();
+                }
+                let cpu = g.plan_experts(l, &mut ids, &mut users, true);
+                on_cpu += cpu;
+                let y = g
+                    .experts(l, &ids, &cache, &users, xb.ptr(), Glu::SwiGlu, None, cpu)
+                    .unwrap()
+                    .expect("run on the GPU");
+                g.copy_later(l, &ids, &cache, &users, cpu).unwrap();
+                calls.push((step, l, ids, users, cpu, y));
+                if calls.len() < 7 {
+                    continue;
+                }
+                for (step, l, ids, users, cpu, y) in calls.drain(..) {
+                    let got = g.read(y.ptr(), users.iter().map(Vec::len).sum::<usize>() * d);
+                    let want: Vec<f32> = cache
+                        .get(l, &ids)
+                        .unwrap()
+                        .iter()
+                        .zip(&users)
+                        .flat_map(|(ex, u)| {
+                            let xs: Vec<&[f32]> = u.iter().map(|&t| &x[t * d..][..d]).collect();
+                            split::forward(ex, &xs)
+                        })
+                        .collect();
+                    let same = got
+                        .iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    let of = ids.len();
+                    assert!(same, "{slots} slots, step {step}: {cpu} of {of} on the CPU");
+                }
+            }
+            assert!(on_cpu > 100, "{on_cpu} on the CPU");
+            // Dropped with copies still queued or in flight.
         }
-        g.test_full(0);
         std::fs::remove_file(path).ok();
     }
 

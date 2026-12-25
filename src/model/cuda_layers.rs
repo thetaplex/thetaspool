@@ -500,7 +500,7 @@ impl Model {
         let split = crate::cuda::split::available()
             && self.experts.is_q4k(l)
             && (self.experts.stays() || t > 16);
-        let cpu = g.plan_experts(l, &mut ids, &mut users, split);
+        let mut cpu = g.plan_experts(l, &mut ids, &mut users, split);
         let toks: Vec<Vec<usize>> = users
             .iter()
             .map(|u| u.iter().map(|p| p.0).collect())
@@ -533,6 +533,7 @@ impl Model {
             Some(yb) => yb,
             None => {
                 // No kernel or no VRAM room for these experts: run them on the CPU.
+                cpu = 0; // And none to copy up after.
                 let xflat = g.read(xf.ptr(), t * d);
                 let xv: Vec<Vec<f32>> = xflat.chunks(d).map(<[f32]>::to_vec).collect();
                 let pending = self.experts.get_pending(l, &ids);
@@ -579,6 +580,7 @@ impl Model {
             );
             None
         };
+        g.copy_later(l, &ids, &self.experts, &toks, cpu)?;
         // A long chunk uses most experts: copy the next layer's while this one
         // computes, until its routes are known.
         if l + 1 < c.layers && t > 16 {
@@ -1075,8 +1077,9 @@ impl Model {
         );
         g.launch(
             "index_select",
-            [t, 1, 1],
-            1024,
+            // A block even with none complete: it lists the tail.
+            [most.div_ceil(32).max(1), t, 1],
+            32,
             &[
                 (&plan).into(),
                 (&score).into(),

@@ -1089,6 +1089,34 @@ fn early_reads_change_no_logits() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// The same on the default backend, whose routed path reads ahead too.
+#[test]
+fn early_reads_change_no_logits_on_the_gpu() {
+    let dir = tmpdir("early-gpu");
+    let path = build_model(&dir, false);
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    // About ten experts of the 32.
+    let budget = (10 * 3 * D * FF * 4) as usize;
+    let run = |on| {
+        let mut m = Model::open(&path, None, budget, 2).unwrap();
+        m.early.on = on;
+        (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
+        let mut st = m.new_state();
+        m.forward_batch(&mut st, &tokens[..4], None).unwrap();
+        let logits: Vec<Vec<f32>> = tokens[4..]
+            .iter()
+            .map(|&t| m.forward(&mut st, t, None).unwrap())
+            .collect();
+        let guessed = m.experts.stats().early.issued;
+        if m.backend() != "cuda" {
+            assert_eq!(guessed > 0, on, "{guessed} guesses");
+        }
+        logits
+    };
+    assert_eq!(run(true), run(false));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// The drift guess needs the previous token's router inputs: none after a
 /// rewind or in a new conversation. Reads ahead change no logits meanwhile.
 #[test]

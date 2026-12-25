@@ -2336,13 +2336,7 @@ impl Model {
         routes: &[Route],
     ) -> io::Result<(Vec<Arc<crate::experts::Expert>>, Vec<Vec<(usize, usize)>>)> {
         let (pending, users) = self.route_experts_pending(layer, routes);
-        let experts = timed("expert io wait", || {
-            pending
-                .into_iter()
-                .map(|p| p.wait())
-                .collect::<io::Result<Vec<_>>>()
-        })?;
-        Ok((experts, users))
+        Ok((wait_experts(pending)?, users))
     }
 
     /// Like `route_experts`, without waiting for the loads to finish.
@@ -2540,6 +2534,15 @@ fn route(lg: &[f32], k: usize) -> (Vec<usize>, Vec<f32>, f32) {
     let ws: Vec<f32> = ids.iter().map(|&i| (lg[i] - m).exp()).collect();
     let wsum = ws.iter().sum();
     (ids, ws, wsum)
+}
+
+/// The experts of `pending`, once all are loaded.
+fn wait_experts(
+    pending: Vec<crate::experts::Pending>,
+) -> io::Result<Vec<Arc<crate::experts::Expert>>> {
+    timed("expert io wait", || {
+        pending.into_iter().map(|p| p.wait()).collect()
+    })
 }
 
 /// The expert ids `routes` use, ascending, and for each its (token, slot) users.

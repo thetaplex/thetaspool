@@ -1,4 +1,5 @@
-//! Expert reads ahead of the router, in one-token CPU passes of the Qwen path.
+//! Expert reads ahead of the router, in one-token CPU and Metal passes of the
+//! Qwen path.
 //!
 //! A layer's experts are read once its router has run, and the layer waits for
 //! them. A guess lets the read start earlier: after the router of the layer
@@ -151,7 +152,13 @@ impl Model {
         let k = self.cfg.top_k;
         let ids = timed(". predict math", || {
             let gate = format!("blk.{layer}.ffn_gate_inp.weight");
-            let lg = self.mm(&gate, &[x()?]).remove(0);
+            let x = x()?;
+            // On the CPU on Metal too: `mm` would submit GPU work.
+            let lg = match self.backend() {
+                "metal" => self.m(&gate).matmul(&[&x]),
+                _ => self.mm(&gate, &[x]),
+            }
+            .remove(0);
             let mut ids = route(&lg, k).0;
             ids.sort_unstable_by(|&a, &b| lg[b].total_cmp(&lg[a]));
             ids.truncate((k / 2).max(1));

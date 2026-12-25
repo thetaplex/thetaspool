@@ -222,13 +222,7 @@ pub(super) fn encode_experts(
     };
     let ws: Vec<&[Wrapped; 3]> = experts
         .iter()
-        .map(|e| {
-            e.gpu.get_or_init(|| {
-                timed("expert wrap", || {
-                    [0, 1, 2].map(|i| g.wrap_matrix(&e.proj(i)))
-                })
-            })
-        })
+        .map(|e| timed("expert wrap", || g.wrap_expert(e)))
         .collect();
     // One dispatch per projection for all experts, which needs them to share
     // each projection's type and shape.
@@ -405,22 +399,8 @@ impl Model {
         {
             return Ok(None);
         }
-        let ws: Vec<&[Wrapped; 3]> = experts
-            .iter()
-            .map(|e| {
-                e.gpu
-                    .get_or_init(|| [0, 1, 2].map(|i| g.wrap_matrix(&e.proj(i))))
-            })
-            .collect();
-        let tab = |i: usize| {
-            let mut b = g.buf(e_n * 8);
-            b.u64s_mut()
-                .iter_mut()
-                .zip(&ws)
-                .for_each(|(o, w)| *o = w[i].address());
-            b
-        };
-        let tabs = [tab(0), tab(1), tab(2)];
+        let ws: Vec<&[Wrapped; 3]> = experts.iter().map(|e| g.wrap_expert(e)).collect();
+        let tabs = g.expert_tables(layer, &ws);
         for w in ws.iter().flat_map(|w| w.iter()) {
             b.reads(w);
         }

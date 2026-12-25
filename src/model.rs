@@ -755,7 +755,7 @@ pub struct Model {
     /// The Metal GPU, when this Mac has one sharing memory with the CPU.
     /// Declared first so its buffers over the mmapped weights drop first.
     #[cfg(target_os = "macos")]
-    gpu: Option<crate::metal::Gpu>,
+    gpu: Option<Arc<crate::metal::Gpu>>,
     /// The CUDA GPU, when an NVIDIA GPU, its driver and NVRTC are found.
     #[cfg(feature = "cuda")]
     cuda: Option<Arc<crate::cuda::Cuda>>,
@@ -850,18 +850,20 @@ impl Model {
         Ok(Self {
             #[cfg(target_os = "macos")]
             gpu: if use_gpu {
-                crate::metal::Gpu::new().filter(|gpu| {
-                    // Other architectures run on shared ops, which fall back to the
-                    // CPU per op; Qwen4's own GPU path needs a kernel for every matrix.
-                    cfg.arch != Arch::Qwen4
-                        || g.tensors.iter().all(|(n, t)| {
-                            t.dims.len() < 2
-                                || ["conv1d", "ple_", "token_embd"]
-                                    .iter()
-                                    .any(|s| n.contains(s))
-                                || gpu.fits(t.ty, t.dims[0] as usize)
-                        })
-                })
+                crate::metal::Gpu::new()
+                    .filter(|gpu| {
+                        // Other architectures run on shared ops, which fall back to the
+                        // CPU per op; Qwen4's own GPU path needs a kernel for every matrix.
+                        cfg.arch != Arch::Qwen4
+                            || g.tensors.iter().all(|(n, t)| {
+                                t.dims.len() < 2
+                                    || ["conv1d", "ple_", "token_embd"]
+                                        .iter()
+                                        .any(|s| n.contains(s))
+                                    || gpu.fits(t.ty, t.dims[0] as usize)
+                            })
+                    })
+                    .map(Arc::new)
             } else {
                 None
             },
@@ -892,6 +894,22 @@ impl Model {
     pub fn unmap_files(&mut self) -> io::Result<bool> {
         let experts = &self.experts;
         self.g.unmap(|n| experts.streams(n))
+    }
+
+    /// Read every expert in the background (`ExpertCache::prefetch_all`). On
+    /// Metal, then keep them resident, if they and the `trunk` bytes of the
+    /// other weights fit the GPU (ADR 35).
+    pub fn prefetch_all(&mut self, trunk: u64) {
+        #[cfg(target_os = "macos")]
+        if let Some(g) = self.gpu.clone() {
+            let bytes = trunk + self.experts.total_bytes() as u64;
+            self.experts.prefetch_all(move |experts| {
+                g.keep_resident(experts, bytes);
+            });
+            return;
+        }
+        let _ = trunk;
+        self.experts.prefetch_all(|_| {});
     }
 
     /// What a request takes besides the experts, by its length.

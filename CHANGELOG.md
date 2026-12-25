@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows
 ### Changed
 
 - `--cpu` no longer starts a GPU backend first.
+- On Metal (macOS 15 or later), when all experts stay in RAM, they are kept resident on the GPU once loaded, for faster replies (ADR 35).
 - On Metal, gpt-oss-20b shares key and value loads across eight query heads during generation (ADR 32).
 - With `--mtp`, Qwen updates the draft cache after a prompt or verification without loading or running the draft block's experts for those updates (ADR 31).
 - CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23, except gpt-oss on macOS, ADR 29), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).

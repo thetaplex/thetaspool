@@ -664,7 +664,7 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
         String::new()
     };
     if budget >= total {
-        m.experts.prefetch_all();
+        m.prefetch_all(trunk);
         eprintln!(
             "backend: {backend}{gpu_note}, all experts in RAM ({:.1} GB, loading in background)",
             total as f64 / 1e9,

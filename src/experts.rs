@@ -581,7 +581,9 @@ impl ExpertCache {
     /// Size the cache for every expert and start reading them all, without
     /// waiting: a token waits only for experts not read yet. Each expert is
     /// locked in RAM once read (ADR 5); a failed read is retried on first use.
-    pub fn prefetch_all(&mut self) {
+    /// `then` gets them all, on the loading thread, if every one is read and
+    /// locked.
+    pub fn prefetch_all(&mut self, then: impl FnOnce(Vec<Arc<Expert>>) + Send + 'static) {
         let layers: Vec<usize> = (0..self.store.layers.len())
             .filter(|&l| self.store.has_experts(l))
             .collect();
@@ -594,12 +596,18 @@ impl ExpertCache {
             .flat_map(|&l| self.request(l, &all, false).0)
             .collect();
         std::thread::spawn(move || {
+            let n = cells.len();
+            let mut pinned = Vec::with_capacity(n);
             for c in cells {
-                if let Ok(e) = c.wait() {
-                    e.parts.iter().for_each(|p| {
-                        p.lock();
-                    });
+                if let Ok(e) = c.wait()
+                    // Every part is locked, also after one that cannot be.
+                    && e.parts.iter().map(|p| p.lock()).filter(|ok| !ok).count() == 0
+                {
+                    pinned.push(e.clone());
                 }
+            }
+            if pinned.len() == n {
+                then(pinned);
             }
         });
     }

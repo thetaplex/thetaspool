@@ -390,7 +390,7 @@ fn measure(path: &Path, passes: usize) -> io::Result<()> {
     m.g.copy_trunk()?;
     let total = m.experts.total_bytes();
     m.experts.set_budget(total);
-    m.experts.prefetch_all();
+    m.prefetch_all(0);
     // Let every expert arrive.
     for l in 0..LAYERS as usize {
         m.experts

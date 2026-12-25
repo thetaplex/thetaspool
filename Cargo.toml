@@ -40,6 +40,14 @@ debug = 1
 name = "matvec"
 harness = false
 
+[[example]]
+name = "vkbench"
+required-features = ["vulkan"]
+
+[[example]]
+name = "vkdiag"
+required-features = ["vulkan"]
+
 [lints.clippy]
 # Byte-block parsing reads clearer with chunks_exact than as_chunks.
 chunks_exact_to_as_chunks = "allow"

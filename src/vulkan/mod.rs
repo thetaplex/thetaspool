@@ -228,26 +228,6 @@ impl Vulkan {
             ));
         }
 
-        // Host-visible, coherent memory; on an integrated GPU also device-local.
-        let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
-        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let types = &mp.memory_types[..mp.memory_type_count as usize];
-        let pick = |extra: vk::MemoryPropertyFlags| {
-            types
-                .iter()
-                .position(|t| t.property_flags.contains(want | extra))
-        };
-        let mem_type = pick(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| pick(vk::MemoryPropertyFlags::empty()))
-            .ok_or("no host-visible memory")? as u32;
-        let heap = mp.memory_heaps[types[mem_type as usize].heap_index as usize].size as usize;
-        // Trunk weights take at most THETASPOOL_VULKAN_GB, else a quarter of
-        // the heap: on an integrated GPU that heap is the system RAM the
-        // expert cache also needs.
-        let budget = env_flag("THETASPOOL_VULKAN_GB")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map_or(heap / 4, |gb| (gb * 1e9) as usize);
-
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qf)
@@ -261,6 +241,50 @@ impl Vulkan {
         }
         .map_err(err("create device"))?;
         let queue = unsafe { device.get_device_queue(qf, 0) };
+
+        // Drivers may refuse storage buffers in some memory types (Adreno takes
+        // only one of its host-visible ones), so ask with a small buffer: the
+        // answer is the same for every buffer of this usage.
+        let usable = unsafe {
+            device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(4)
+                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
+                    None,
+                )
+                .map(|b| {
+                    let bits = device.get_buffer_memory_requirements(b).memory_type_bits;
+                    device.destroy_buffer(b, None);
+                    bits
+                })
+                .unwrap_or(0)
+        };
+        // Host-visible, coherent memory; on an integrated GPU also device-local.
+        let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let types = &mp.memory_types[..mp.memory_type_count as usize];
+        let pick = |extra: vk::MemoryPropertyFlags| {
+            types.iter().enumerate().position(|(i, t)| {
+                usable & (1 << i) != 0 && t.property_flags.contains(want | extra)
+            })
+        };
+        let Some(mem_type) = pick(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|| pick(vk::MemoryPropertyFlags::empty()))
+        else {
+            unsafe { device.destroy_device(None) };
+            return Err(format!(
+                "{name}: no host-visible memory for storage buffers"
+            ));
+        };
+        let mem_type = mem_type as u32;
+        let heap = mp.memory_heaps[types[mem_type as usize].heap_index as usize].size as usize;
+        // Trunk weights take at most THETASPOOL_VULKAN_GB, else a quarter of
+        // the heap: on an integrated GPU that heap is the system RAM the
+        // expert cache also needs.
+        let budget = env_flag("THETASPOOL_VULKAN_GB")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(heap / 4, |gb| (gb * 1e9) as usize);
 
         // Everything below belongs to `device`; on error, destroying the
         // device and instance is enough for a process that then runs on the CPU.
@@ -759,6 +783,10 @@ mod tests {
         };
         eprintln!("vulkan device: {}", v.name());
         for ntok in [1, 3, 8, 13] {
+            // Integrated GPUs leave one-token products to the CPU.
+            if !use_vulkan(v.integrated, ntok) {
+                continue;
+            }
             check(&v, GgmlType::Q8_0, 37, 96, ntok);
             check(&v, GgmlType::Q8_0, 64, 2048, ntok);
             check(&v, GgmlType::Q4K, 37, 256, ntok);

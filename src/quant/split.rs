@@ -411,6 +411,10 @@ fn coarse_kernel() -> Coarse {
             // SAFETY: the features were detected above.
             return |rows, xs| unsafe { x86::coarse_vnni(rows, xs) };
         }
+        if super::simd::has_vnni512() {
+            // SAFETY: likewise.
+            return |rows, xs| unsafe { x86::coarse_vnni512(rows, xs) };
+        }
         // SAFETY: likewise.
         return |rows, xs| unsafe { x86::coarse_avx2(rows, xs) };
     }
@@ -475,8 +479,13 @@ mod x86 {
         }
     }
 
+    /// Which instructions `coarse` takes for its dot products.
+    const AVX2: u8 = 0;
+    const VNNI: u8 = 1;
+    const VNNI512: u8 = 2;
+
     #[inline(always)]
-    unsafe fn coarse<const VNNI: bool, const N: usize>(
+    unsafe fn coarse<const DOT: u8, const N: usize>(
         rows: [&[u8]; 4],
         xs: &[Q8],
     ) -> [[f32; 4]; TOKENS] {
@@ -518,10 +527,12 @@ mod x86 {
                     let vx = _mm256_loadu_si256(x.q.as_ptr().add(32 * b) as *const __m256i);
                     let dot = |w: __m256i| {
                         let (u, s) = (_mm256_sign_epi8(w, w), _mm256_sign_epi8(vx, w));
-                        if VNNI {
-                            _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s)
-                        } else {
-                            _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1))
+                        match DOT {
+                            VNNI => _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s),
+                            VNNI512 => _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s),
+                            _ => {
+                                _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1))
+                            }
                         }
                     };
                     let (i0, i1, i2, i3) = (dot(w[0]), dot(w[1]), dot(w[2]), dot(w[3]));
@@ -544,22 +555,27 @@ mod x86 {
     }
 
     macro_rules! coarse_with {
-        ($name:ident, $vnni:literal, $features:literal) => {
+        ($name:ident, $dot:ident, $features:literal) => {
             #[target_feature(enable = $features)]
             pub unsafe fn $name(rows: [&[u8]; 4], xs: &[Q8]) -> [[f32; 4]; TOKENS] {
                 unsafe {
                     match xs.len() {
-                        1 => coarse::<$vnni, 1>(rows, xs),
-                        2 => coarse::<$vnni, 2>(rows, xs),
-                        3 => coarse::<$vnni, 3>(rows, xs),
-                        _ => coarse::<$vnni, 4>(rows, xs),
+                        1 => coarse::<$dot, 1>(rows, xs),
+                        2 => coarse::<$dot, 2>(rows, xs),
+                        3 => coarse::<$dot, 3>(rows, xs),
+                        _ => coarse::<$dot, 4>(rows, xs),
                     }
                 }
             }
         };
     }
-    coarse_with!(coarse_avx2, false, "avx2,fma,f16c");
-    coarse_with!(coarse_vnni, true, "avx2,fma,f16c,avxvnni");
+    coarse_with!(coarse_avx2, AVX2, "avx2,fma,f16c");
+    coarse_with!(coarse_vnni, VNNI, "avx2,fma,f16c,avxvnni");
+    coarse_with!(
+        coarse_vnni512,
+        VNNI512,
+        "avx2,fma,f16c,avx512f,avx512vl,avx512vnni"
+    );
 }
 
 #[cfg(test)]

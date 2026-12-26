@@ -1710,7 +1710,8 @@ mod simd {
 
         // SAFETY (this module): all functions are `#[inline(always)]` without
         // their own `#[target_feature]` and are called only from `rows_avx2`
-        // (`avx2,fma,f16c`) or `rows_vnni` (`avx2,fma,f16c,avxvnni`).
+        // (`avx2,fma,f16c`), `rows_vnni` (and `avxvnni`) or `rows_vnni512` (and
+        // `avx512f,avx512vl,avx512vnni`).
         pub trait Dot: Copy {
             unsafe fn dot_u8(u: __m256i, s: __m256i) -> __m256i;
             #[inline(always)]
@@ -1739,6 +1740,17 @@ mod simd {
                 // `_mm256_dpbusd_avx_epi32` is the VEX-encoded `avxvnni` instruction
                 // (`_mm256_dpbusd_epi32` is EVEX `avx512vnni,avx512vl`).
                 unsafe { _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, s) }
+            }
+        }
+
+        /// The same instruction on CPUs that have it only as a part of AVX-512
+        /// (Cascade Lake, Ice Lake, Zen 4).
+        #[derive(Clone, Copy)]
+        pub struct Vnni512Dot;
+        impl Dot for Vnni512Dot {
+            #[inline(always)]
+            unsafe fn dot_u8(u: __m256i, s: __m256i) -> __m256i {
+                unsafe { _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s) }
             }
         }
 
@@ -2313,6 +2325,20 @@ mod simd {
         avx2::rows::<avx2::VnniDot>(m, r0, xs, y)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl,avx512vnni")]
+    pub(super) unsafe fn rows_vnni512(m: &QMatrix, r0: usize, xs: &[Q8], y: &mut [f32]) {
+        avx2::rows::<avx2::Vnni512Dot>(m, r0, xs, y)
+    }
+
+    /// Whether this CPU can run `rows_vnni512` (with AVX2, FMA and F16C).
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn has_vnni512() -> bool {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+
     /// Generic `Avx2` kernel, for tests comparing against `rows_avx2`'s
     /// dedicated single-token paths.
     #[cfg(all(test, target_arch = "x86_64"))]
@@ -2628,6 +2654,9 @@ mod simd {
         {
             if std::arch::is_x86_feature_detected!("avxvnni") {
                 return |m, r0, xs, y| unsafe { rows_vnni(m, r0, xs, y) };
+            }
+            if has_vnni512() {
+                return |m, r0, xs, y| unsafe { rows_vnni512(m, r0, xs, y) };
             }
             return |m, r0, xs, y| unsafe { rows_avx2(m, r0, xs, y) };
         }
@@ -3071,17 +3100,20 @@ mod tests {
                                 "{ty:?} rows={rows} cols={cols} row={r}: {p} vs {q}"
                             );
                         }
-                        if vnni {
+                        type Kernel = unsafe fn(&QMatrix, usize, &[Q8], &mut [f32]);
+                        let kernels: [(bool, &str, Kernel); 2] = [
+                            (vnni, "vnni", simd::rows_vnni),
+                            (simd::has_vnni512(), "vnni512", simd::rows_vnni512),
+                        ];
+                        for (_, name, kernel) in kernels.iter().filter(|k| k.0) {
                             let mut c = vec![0.0; rows];
-                            // SAFETY: `avxvnni` detected above.
-                            unsafe {
-                                simd::rows_vnni(&m, 0, std::slice::from_ref(&xq), &mut c);
-                            }
+                            // SAFETY: the kernel's features were detected.
+                            unsafe { kernel(&m, 0, std::slice::from_ref(&xq), &mut c) };
                             for (r, (p, q)) in c.iter().zip(&a).enumerate() {
                                 assert_eq!(
                                     p.to_bits(),
                                     q.to_bits(),
-                                    "vnni {ty:?} rows={rows} cols={cols} row={r}: {p} vs {q}"
+                                    "{name} {ty:?} rows={rows} cols={cols} row={r}: {p} vs {q}"
                                 );
                             }
                         }

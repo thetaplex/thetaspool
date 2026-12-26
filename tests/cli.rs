@@ -131,6 +131,10 @@ fn list_writes_the_config_file_and_run_does_not() {
     assert!(stderr.contains("is not downloaded"), "{stderr}");
     assert!(!config.exists(), "run wrote the config");
 
+    // A name that is not in the config points at `list`.
+    let (ok, _, stderr) = run_in(&home, &["run", "gpt-oss-20b"]);
+    assert!(!ok && stderr.contains("`thetaspool list`"), "{stderr}");
+
     let (ok, _, stderr) = run_in(&home, &["list"]);
     assert!(ok && stderr.is_empty(), "{stderr}");
     assert!(config.is_file());

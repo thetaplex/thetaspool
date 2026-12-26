@@ -415,7 +415,9 @@ pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
             .split_once('/')
             .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
         else {
-            return Err(bad(format!("{s}: no such file or folder")));
+            return Err(bad(format!(
+                "{s}: no such file, folder or short name (`thetaspool list` shows the names)"
+            )));
         };
         let snap = hf_snapshot(owner, name)?.ok_or_else(|| {
             bad(format!(

@@ -1528,7 +1528,9 @@ fn every_draft_setting_writes_the_same_text() {
     let dir = tmpdir("drafting");
     let mut models = drafting_models(&dir);
     // EAGLE-3 drafts on Metal too, from the streams its passes copy out.
-    let (oss, eagle) = (build_oss(&dir), build_eagle(&dir, "eagle3-gpu.gguf", OSS));
+    // Its own directory: Windows cannot rewrite a file that `models` still maps.
+    let gpu = tmpdir("drafting-gpu");
+    let (oss, eagle) = (build_oss(&gpu), build_eagle(&gpu, "eagle3-gpu.gguf", OSS));
     if let Ok(m) = Model::open(&oss, Some(&eagle), 1 << 30, 2) {
         models.push(("gpt-oss eagle3, gpu", m));
     }

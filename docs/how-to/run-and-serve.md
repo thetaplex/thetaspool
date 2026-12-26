@@ -230,11 +230,14 @@ the file. If your `~/.thetaspool/config.yaml` is older, add
 `mtp: eagle3-gpt-oss-20b-Q8_0.gguf` to `gpt`, then run `pull gpt` again.
 
 ```sh
-./target/release/thetaspool run gpt --cpu --mtp -p "Explain SSD wear levelling in two sentences."
+./target/release/thetaspool run gpt --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
-EAGLE-3 drafts run on the CPU only for now. With a GPU, use `--cpu` or leave
-out `--mtp`. `--draft N` works as for Qwen4.
+EAGLE-3 drafts run on the CPU and on Metal. With CUDA or Vulkan, use `--cpu` or
+leave out `--mtp`. `--draft N` works as for Qwen4.
+
+On Metal the gain depends on the prompt. On an M3 Pro, 400-token replies with
+code were 13% faster. Replies with plain text had about the same speed.
 
 ## Serve an agent
 

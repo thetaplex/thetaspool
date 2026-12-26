@@ -32,7 +32,7 @@ or a short name from ~/.thetaspool/config.yaml (by default qwen4,
 flash, gpt) in ~/.thetaspool/models/<name>
 ($THETASPOOL_MODELS) or the Hugging Face cache. MTP is off unless you pass
 --mtp (or --mtp FILE): an MTP block for Qwen, an EAGLE-3 model for gpt-oss
-(on the CPU only). --ignore-eos is for benchmarks: run writes exactly -n
+(on the CPU or Metal). --ignore-eos is for benchmarks: run writes exactly -n
 tokens and never picks an end token.";
 
 struct Args {

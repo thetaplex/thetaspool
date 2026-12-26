@@ -793,8 +793,16 @@ fn verify_keeps_only_accepted_drafts() {
     let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
     let wrong = |t: u32| (t + 1) % VOCAB as u32;
     let (oss, side) = (build_oss(&dir), build_eagle(&dir, "eagle3-oss.gguf", OSS));
+    // (model, whether its draft cache is filled by two backends)
+    let mut models = vec![(cpu, false), (gpu, false), (small, false)];
     let eagle = Model::open_cpu(&oss, Some(&side), 1 << 30, 2).unwrap();
-    for model in [&cpu, &gpu, &small, &eagle] {
+    models.push((eagle, false));
+    // The GPU runs EAGLE-3 on Metal only; CUDA and Vulkan refuse it.
+    if let Ok(m) = Model::open(&oss, Some(&side), 1 << 30, 2) {
+        let mixed = m.backend() != "cpu";
+        models.push((m, mixed));
+    }
+    for (model, mixed) in &models {
         // Exact on the CPU; on the GPU a batch sums in another order.
         let exact = model.backend() == "cpu";
         let same = |x: &[f32], y: &[f32]| {
@@ -806,6 +814,15 @@ fn verify_keeps_only_accepted_drafts() {
             }
         };
         let want = run(model, &tokens);
+        // EAGLE-3 on Metal fills its cache on the GPU for prompt batches and
+        // on the CPU for single tokens, which round differently (the CPU
+        // rounds a product's input to Q8). So its drafts may differ with the
+        // path taken; the CPU model above compares them exactly.
+        let same_drafts = |a: &[Vec<u32>], b: &[Vec<u32>]| {
+            if !*mixed {
+                assert_eq!(a, b);
+            }
+        };
         // The drafts that would follow each possible next token: what the MTP
         // cache and its pending output say.
         let probe = |st: &thetaspool::model::State| -> Vec<Vec<u32>> {
@@ -828,7 +845,9 @@ fn verify_keeps_only_accepted_drafts() {
         model
             .forward_batch(&mut halves, &tokens[9..], None)
             .unwrap();
-        assert_eq!(fresh(tokens.len()), (probe(&halves), halves.bytes()));
+        let (long, bytes) = fresh(tokens.len());
+        same_drafts(&long, &probe(&halves));
+        assert_eq!(bytes, halves.bytes());
         let mut drafted = 0;
         // (drafts after tokens[9], how many the "trunk" agrees with)
         for (drafts, ok) in [
@@ -863,11 +882,11 @@ fn verify_keeps_only_accepted_drafts() {
                 let (next, bytes) = fresh(n);
                 assert_eq!(st.bytes(), bytes);
                 drafted += next.iter().map(Vec::len).sum::<usize>();
-                assert_eq!(probe(&st), next);
+                same_drafts(&probe(&st), &next);
                 // Twice: the second draft replaces the first one's entry.
                 for _ in 0..2 {
                     let d = model.draft(&mut st, tokens[n], 3).unwrap();
-                    assert_eq!(d, next[tokens[n] as usize]);
+                    same_drafts(&[d], &next[tokens[n] as usize..][..1]);
                 }
                 same(&model.forward(&mut st, tokens[n], None).unwrap(), &want[n]);
                 // A token other than the drafted one follows: the entry goes.
@@ -878,7 +897,7 @@ fn verify_keeps_only_accepted_drafts() {
                 );
                 let (next, bytes) = fresh(n + 2);
                 assert_eq!(st.bytes(), bytes);
-                assert_eq!(probe(&st), next);
+                same_drafts(&probe(&st), &next);
             }
         }
         assert!(drafted > 0, "no drafts: the MTP state was not compared");
@@ -1388,7 +1407,8 @@ fn build_eagle(dir: &Path, name: &str, t: Target) -> PathBuf {
     path
 }
 
-/// A draft file for another model or architecture is refused, and so is a GPU.
+/// A draft file for another model or architecture is refused, and so are
+/// CUDA and Vulkan.
 #[test]
 fn a_wrong_draft_file_is_refused() {
     let dir = tmpdir("wrongdraft");
@@ -1435,7 +1455,7 @@ fn a_wrong_draft_file_is_refused() {
     }
     // On a GPU: a message, not wrong text.
     match Model::open(&oss, Some(&good), 1 << 30, 2) {
-        Ok(m) => assert_eq!(m.backend(), "cpu"),
+        Ok(m) => assert!(["cpu", "metal"].contains(&m.backend())),
         Err(e) => assert!(e.to_string().contains("--cpu"), "{e}"),
     }
     std::fs::remove_dir_all(dir).ok();
@@ -1506,7 +1526,13 @@ fn drafted(
 #[test]
 fn every_draft_setting_writes_the_same_text() {
     let dir = tmpdir("drafting");
-    for (name, model) in &drafting_models(&dir) {
+    let mut models = drafting_models(&dir);
+    // EAGLE-3 drafts on Metal too, from the streams its passes copy out.
+    let (oss, eagle) = (build_oss(&dir), build_eagle(&dir, "eagle3-gpu.gguf", OSS));
+    if let Ok(m) = Model::open(&oss, Some(&eagle), 1 << 30, 2) {
+        models.push(("gpt-oss eagle3, gpu", m));
+    }
+    for (name, model) in &models {
         // Past the window, so that a rewind crosses it.
         let n = 40;
         let want = greedy(model, &[], n);

@@ -780,7 +780,7 @@ pub struct Model {
 
 impl Model {
     /// `mtp`: the separate GGUF holding the draft model, if any: an MTP block
-    /// (Qwen4) or an EAGLE-3 model (gpt-oss, on the CPU only).
+    /// (Qwen4) or an EAGLE-3 model (gpt-oss, on the CPU or Metal).
     pub fn open(
         path: &Path,
         mtp: Option<&Path>,
@@ -904,8 +904,9 @@ impl Model {
             eagle,
             split: None,
         };
-        // ponytail: the GPU passes do not hand out the streams EAGLE-3 reads.
-        if model.eagle.is_some() && model.backend() != "cpu" {
+        // ponytail: the CUDA and Vulkan passes do not copy out the streams
+        // EAGLE-3 reads without a wait at each tapped layer.
+        if model.eagle.is_some() && matches!(model.backend(), "cuda" | "vulkan") {
             return Err(bad(format!(
                 "EAGLE-3 drafts do not run on {} yet: add --cpu, or leave out --mtp",
                 model.backend()

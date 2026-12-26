@@ -4,7 +4,7 @@
 //! before it. It drafts the token after, over its own small vocabulary.
 
 use super::attend::{Heads, Keys, attend};
-use super::{Arch, Config, LayerState, Model, MtpOut, bad, rms_norm, silu};
+use super::{Arch, Config, LayerState, Model, MtpOut, SMALL_PASS, bad, rms_norm, silu};
 use crate::gguf::{GgmlType, Gguf};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -149,6 +149,17 @@ fn rope_pairs(x: &mut [f32], theta: f32, pos: f32) {
 }
 
 impl Model {
+    /// A product of the draft model. Those of a draft step are small: one GPU
+    /// submission and wait for each costs more than the CPU, so only a
+    /// prompt's batches go to the GPU.
+    fn eagle_mm(&self, name: &str, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        if x.len() > SMALL_PASS {
+            self.mm(name, x)
+        } else {
+            self.m(name).matmul(x)
+        }
+    }
+
     /// `g` of each row of `taps` (the three target streams side by side).
     pub(super) fn eagle_project(&self, e: &Eagle, taps: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let w = self.vec(&format!("{P}enc.output_norm.weight"));
@@ -156,7 +167,7 @@ impl Model {
             .iter()
             .map(|t| rms_norm(t, &w, t.len(), e.eps))
             .collect();
-        self.mm(&format!("{P}fc.weight"), &x)
+        self.eagle_mm(&format!("{P}fc.weight"), &x)
     }
 
     /// [`Self::mtp_block`] for EAGLE-3: each `g` of `gs` with the token after
@@ -198,15 +209,15 @@ impl Model {
             }
             rows
         };
-        let k = rope(self.mm(&name("blk.0.attn_k"), &x));
-        for (k, v) in k.iter().zip(self.mm(&name("blk.0.attn_v"), &x)) {
+        let k = rope(self.eagle_mm(&name("blk.0.attn_k"), &x));
+        for (k, v) in k.iter().zip(self.eagle_mm(&name("blk.0.attn_v"), &x)) {
             kc.extend_from_slice(k);
             vc.extend_from_slice(&v);
         }
         if !head {
             return Ok((vec![], None));
         }
-        let q = rope(self.mm(&name("blk.0.attn_q"), &x));
+        let q = rope(self.eagle_mm(&name("blk.0.attn_q"), &x));
         let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
         let keys: Vec<Keys> = (0..q.len()).map(|t| Keys::Span(0, pos + t + 1)).collect();
         let heads = Heads {
@@ -223,17 +234,20 @@ impl Model {
             x
         };
         // The residual is the normed `g`.
-        let h = add(self.mm(&name("blk.0.attn_output"), &a), &gs);
+        let h = add(self.eagle_mm(&name("blk.0.attn_output"), &a), &gs);
         let w = self.vec(&name("blk.0.ffn_norm"));
         let y: Vec<Vec<f32>> = h.iter().map(|h| norm(h, &w)).collect();
-        let mut gate = self.mm(&name("blk.0.ffn_gate"), &y);
-        for (g, u) in gate.iter_mut().zip(self.mm(&name("blk.0.ffn_up"), &y)) {
+        let mut gate = self.eagle_mm(&name("blk.0.ffn_gate"), &y);
+        for (g, u) in gate
+            .iter_mut()
+            .zip(self.eagle_mm(&name("blk.0.ffn_up"), &y))
+        {
             g.iter_mut().zip(u).for_each(|(g, u)| *g = silu(*g) * u);
         }
-        let out = add(self.mm(&name("blk.0.ffn_down"), &gate), &h);
+        let out = add(self.eagle_mm(&name("blk.0.ffn_down"), &gate), &h);
         let w = self.vec(&name("output_norm"));
         let y: Vec<Vec<f32>> = out.iter().map(|o| norm(o, &w)).collect();
-        let logits = self.mm(&name("output"), &y);
+        let logits = self.eagle_mm(&name("output"), &y);
         Ok((out, Some(logits)))
     }
 }

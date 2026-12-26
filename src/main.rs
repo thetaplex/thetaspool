@@ -764,6 +764,21 @@ impl Decoded {
     }
 }
 
+/// The stderr line before the statistics: when the first token was known and
+/// when the first visible text came, with the tokens hidden before it.
+fn first_line(token: f64, text: Option<(f64, usize)>) -> String {
+    match text {
+        None => format!("first token {token:.1}s"),
+        Some((secs, 0)) => format!("first token {token:.1}s, first text {secs:.1}s"),
+        Some((secs, 1)) => {
+            format!("first token {token:.1}s, first text {secs:.1}s (1 hidden token before it)")
+        }
+        Some((secs, n)) => {
+            format!("first token {token:.1}s, first text {secs:.1}s ({n} hidden tokens before it)")
+        }
+    }
+}
+
 fn run(path: &Path, a: &Args) {
     let t0 = Instant::now();
     let model = open_model(path, a, true).unwrap_or_else(|e| die(e));
@@ -825,6 +840,8 @@ fn run(path: &Path, a: &Args) {
             }
         }
         let t1 = Instant::now();
+        // Rep 0 counts from the start of the command, model load included.
+        let base = if rep == 0 { t0 } else { t1 };
         let logits = prefill(&model, &mut st, &ids, a);
         let prefill = t1.elapsed().as_secs_f64();
         let prompt_profile = if profiling {
@@ -840,6 +857,8 @@ fn run(path: &Path, a: &Args) {
         let mut decoded = Decoded::default();
         let mut limit = Limit::new(n, &text);
         let ignore_eos = a.has("ignore-eos");
+        // Seconds to the first visible text, and the tokens before it.
+        let mut first_text: Option<(f64, usize)> = None;
         // Takes each token in turn; true when the reply must stop.
         let mut emit = |out: &[u32]| {
             // Print only whole UTF-8: decode all, emit the new tail.
@@ -856,12 +875,16 @@ fn run(path: &Path, a: &Args) {
                 print!("{}", s.get(printed..).unwrap_or_default());
                 std::io::stdout().flush().ok();
                 printed = s.len();
+                if first_text.is_none() && s.chars().any(|c| !c.is_whitespace()) {
+                    first_text = Some((base.elapsed().as_secs_f64(), out.len() - 1));
+                }
             }
             full
         };
         let (mut drafted, mut accepted, mut passes) = (0, 0, 0);
         let mut drafter = auto.then(|| Auto::new(&ids));
         let mut next = pick(&logits, banned);
+        let first_token = base.elapsed().as_secs_f64();
         let mut full = n == 0;
         while !full && !is_stop(next) {
             out.push(next);
@@ -925,6 +948,7 @@ fn run(path: &Path, a: &Args) {
         };
         let s = model.experts.stats();
         let (hits, misses) = (s.hits - s0.hits, s.misses - s0.misses);
+        eprintln!("{}", first_line(first_token, first_text));
         eprintln!(
             "prefill {:.2} tok/s ({} tokens), decode {:.2} tok/s ({} tokens); expert hit rate {:.1}% ({} hits, {} misses); state {:.1} MB; peak RSS {}; experts read {:.2} GB prompt, {:.2} GB reply",
             ids.len() as f64 / prefill,
@@ -1260,6 +1284,23 @@ mod tests {
         assert_eq!(run_output(Arch::GptOss, text, false), "Answer.");
         assert_eq!(run_output(Arch::GptOss, text, true), text);
         assert_eq!(run_output(Arch::Qwen4, text, false), text);
+    }
+
+    #[test]
+    fn first_line_has_three_forms() {
+        assert_eq!(first_line(1.9, None), "first token 1.9s");
+        assert_eq!(
+            first_line(1.9, Some((1.9, 0))),
+            "first token 1.9s, first text 1.9s"
+        );
+        assert_eq!(
+            first_line(1.9, Some((13.2, 440))),
+            "first token 1.9s, first text 13.2s (440 hidden tokens before it)"
+        );
+        assert_eq!(
+            first_line(1.9, Some((2.0, 1))),
+            "first token 1.9s, first text 2.0s (1 hidden token before it)"
+        );
     }
 
     #[test]

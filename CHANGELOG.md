@@ -9,6 +9,7 @@ All notable changes are recorded here. The format follows
 ### Added
 
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
+- `run` prints a `first token` line on stderr, before the statistics, with the time to the first token and to the first visible text.
 - `--draft auto` for `run` and `serve`, on with `--mtp` and off without it: greedy replies draft only while it is measured to pay, from the MTP block with `--mtp`, else from text the prompt and reply already hold. The text does not change.
 
 ### Changed

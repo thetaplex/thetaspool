@@ -62,6 +62,10 @@ and are skipped. The cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 ```
 
 The reply goes to stdout; the backend, cache size and speed go to stderr.
+The `first token` line gives the time to the first token. It counts from the
+start of the command, so it includes the model load. `first text` is the time
+to the first visible text. It is later when gpt-oss reasons first, because
+the reasoning is hidden.
 `-n` caps the answer length (default 1024 tokens). Reasoning is not counted.
 `--think` lets Qwen4 reason before answering. For gpt-oss, `run` prints the user-facing content and hides
 the Harmony `analysis` channel by default. Pass `--raw-output` to print the

@@ -10,10 +10,11 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::io::{DirectFile, KeepAwake, Region, drain_pool, read_parts};
 use crate::quant::QMatrix;
 use rayon::prelude::*;
+use std::collections::hash_map::Entry::Vacant;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PROJ: [&str; 3] = ["gate", "up", "down"];
@@ -52,9 +53,37 @@ pub struct Expert {
     pub key: Key,
     parts: Vec<Region>,
     slices: [Slice; 3],
+    /// Whether `parts` are pinned in RAM; set by the first [`Self::lock`].
+    locked: OnceLock<bool>,
+}
+
+// On macOS a mapped expert is pinned once read: its pages are clean file pages
+// that the GPU's use does not mark as used, so the OS would drop them. Wiring
+// nests per map entry there, so a page shared with a neighbour at a slice's
+// edge stays pinned until both are dropped.
+#[cfg(target_os = "macos")]
+impl Drop for Expert {
+    fn drop(&mut self) {
+        if self.locked.get() == Some(&true) {
+            self.parts.iter().for_each(Region::unlock);
+        }
+    }
 }
 
 impl Expert {
+    /// Pin the parts in RAM, once however often it is called. False if the OS
+    /// refused, and then none is pinned.
+    fn lock(&self) -> bool {
+        *self.locked.get_or_init(|| {
+            let n = self.parts.iter().take_while(|p| p.lock()).count();
+            let all = n == self.parts.len();
+            if !all {
+                self.parts[..n].iter().for_each(Region::unlock);
+            }
+            all
+        })
+    }
+
     /// 0 = gate, 1 = up, 2 = down.
     pub fn proj(&self, i: usize) -> QMatrix<'_> {
         let s = self.slices[i];
@@ -171,14 +200,25 @@ impl ExpertStore {
             })
     }
 
-    pub fn load(&self, (layer, e): Key) -> io::Result<Expert> {
-        let s = self.layers[layer as usize]
-            .ok_or_else(|| io::Error::other(format!("layer {layer} has no experts")))?;
-        // ponytail: 3 ranges per expert (gate, up, down), read at once by `read_parts`.
+    fn slices(&self, layer: u16) -> io::Result<[Slice; 3]> {
+        self.layers[layer as usize]
+            .ok_or_else(|| io::Error::other(format!("layer {layer} has no experts")))
+    }
+
+    /// Where part `p` of expert `key` is: (shard, offset, bytes). `key`'s
+    /// layer has experts.
+    fn range(&self, (layer, e): Key, p: usize) -> (usize, u64, usize) {
+        let s = self.layers[layer as usize].expect("a layer with experts")[p];
+        (s.shard, s.base + s.stride * e as u64, s.stride as usize)
+    }
+
+    pub fn load(&self, key: Key) -> io::Result<Expert> {
+        let s = self.slices(key.0)?;
+        // ponytail: 3 ranges per expert (gate, up, down), read in turn when mapped.
         // Repacking experts contiguously would make it one.
-        let ranges = s.map(|s| {
-            let off = s.base + s.stride * e as u64;
-            (&self.files[s.shard], off, s.stride as usize)
+        let ranges = [0, 1, 2].map(|p| {
+            let (shard, off, len) = self.range(key, p);
+            (&self.files[shard], off, len)
         });
         let parts = if self.direct {
             read_parts(&ranges)?
@@ -188,14 +228,92 @@ impl ExpertStore {
                 .map(|&(f, off, len)| f.map(off, len))
                 .collect::<io::Result<_>>()?
         };
-        Ok(Expert {
+        Ok(self.expert(key, parts, s))
+    }
+
+    /// The expert of `key`, just read into `parts`.
+    fn expert(&self, key: Key, parts: Vec<Region>, slices: [Slice; 3]) -> Expert {
+        let e = Expert {
             #[cfg(target_os = "macos")]
             gpu: OnceLock::new(),
-            key: (layer, e),
+            key,
             parts,
-            slices: s,
-        })
+            slices,
+            locked: OnceLock::new(),
+        };
+        if cfg!(target_os = "macos") && !self.direct {
+            e.lock();
+        }
+        e
     }
+
+    /// The reads of the experts `keys`, in file order (all their gates by
+    /// expert, then ups, then downs): each a run of (index in `keys`, part)
+    /// whose parts touch in the file, of at most `join` bytes, or one part.
+    fn jobs(&self, keys: &[Key], join: usize) -> Vec<Vec<(usize, usize)>> {
+        let mut parts: Vec<_> = (keys.iter().enumerate())
+            .flat_map(|(i, &k)| (0..3).map(move |p| (self.range(k, p), i, p)))
+            .collect();
+        parts.sort_unstable();
+        let mut jobs: Vec<Vec<(usize, usize)>> = vec![];
+        // The last job's shard, start and end.
+        let mut run = (usize::MAX, 0, 0);
+        for ((shard, off, len), i, p) in parts {
+            let end = off + len as u64;
+            match jobs.last_mut() {
+                Some(job) if (shard, off) == (run.0, run.2) && end - run.1 <= join as u64 => {
+                    job.push((i, p));
+                    run.2 = end;
+                }
+                _ => {
+                    jobs.push(vec![(i, p)]);
+                    run = (shard, off, end);
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Map the parts of one of the `jobs` of `reading`, reading a run of them
+    /// at once; `done` is called for each expert this completes.
+    fn run_job(&self, job: &[(usize, usize)], reading: &[Reading], done: impl Fn(&Reading)) {
+        let at = |&(i, p): &(usize, usize)| self.range(reading[i].key, p);
+        // A panic must still fill the cells, or their waiters hang.
+        let map = |shard: usize, off, len| {
+            std::panic::catch_unwind(|| self.files[shard].map(off, len))
+                .unwrap_or_else(|_| Err(io::Error::other("expert load panicked")))
+        };
+        if let [first, .., last] = job {
+            let ((shard, start, _), (_, off, len)) = (at(first), at(last));
+            // Into the page cache; an error shows again in the part it is in.
+            let _ = map(shard, start, (off - start) as usize + len);
+        }
+        for &(i, p) in job {
+            let (shard, off, len) = at(&(i, p));
+            let r = &reading[i];
+            let part = map(shard, off, len).map_err(|e| e.to_string());
+            let mut parts = r.parts.lock().unwrap();
+            parts[p] = Some(part);
+            if parts.iter().any(Option::is_none) {
+                continue;
+            }
+            let all: Result<Vec<Region>, String> =
+                parts.iter_mut().map(|p| p.take().unwrap()).collect();
+            let _ = r.cell.set(all.and_then(|parts| {
+                let slices = self.slices(r.key.0).map_err(|e| e.to_string())?;
+                Ok(Arc::new(self.expert(r.key, parts, slices)))
+            }));
+            drop(parts);
+            done(r);
+        }
+    }
+}
+
+/// An expert that `ExpertStore::run_job` reads, part by part.
+struct Reading {
+    key: Key,
+    cell: Cell,
+    parts: Mutex<[Option<Result<Region, String>>; 3]>,
 }
 
 fn io_pool(threads: usize, name: &'static str) -> rayon::ThreadPool {
@@ -215,6 +333,88 @@ fn fill(store: &ExpertStore, key: Key, cell: &Cell) {
 }
 
 type Cell = Arc<OnceLock<Result<Arc<Expert>, String>>>;
+
+/// Parts that touch in the file are read together up to this much.
+const JOIN: usize = 4 << 20;
+
+/// Threads of the background load: the drive is at full speed with two reads,
+/// and each one more is a longer wait for a requested read.
+const BACKGROUND: usize = 4;
+/// Neighbouring experts that one of them claims at a time, at most.
+const RUN: usize = 8;
+
+/// Requested reads queued or running. The background load and a prompt's
+/// guesses start nothing while there are any.
+#[derive(Default)]
+struct Requested {
+    reads: Mutex<usize>,
+    /// Signalled when there are none, and by `wake`.
+    idle: Condvar,
+}
+
+impl Requested {
+    fn add(&self, n: usize) {
+        *self.reads.lock().unwrap() += n;
+    }
+
+    fn done(&self) {
+        let mut reads = self.reads.lock().unwrap();
+        *reads -= 1;
+        if *reads == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Wait until none is under way, or `stop`.
+    fn wait(&self, stop: impl Fn() -> bool) {
+        let reads = self.reads.lock().unwrap();
+        drop(self.idle.wait_while(reads, |&mut n| n > 0 && !stop()));
+    }
+
+    /// Make waiters look at their `stop` again, after `set`.
+    fn wake(&self, set: impl FnOnce()) {
+        // Under the lock, or a thread about to wait would miss the signal.
+        let _reads = self.reads.lock().unwrap();
+        set();
+        self.idle.notify_all();
+    }
+}
+
+/// The background load of `prefetch_all`, which gives way to requested reads.
+struct Loading {
+    requested: Arc<Requested>,
+    /// Experts of each layer not read yet.
+    left: Vec<AtomicUsize>,
+    /// Set once not every expert is to stay: nothing more is loaded or locked.
+    stop: AtomicBool,
+}
+
+impl Loading {
+    /// Lock the expert of `key` in RAM and count it, if its read succeeded.
+    fn read(&self, key: Key, cell: &Cell) {
+        if let Some(Ok(e)) = cell.get()
+            && !self.stop.load(Ordering::Relaxed)
+        {
+            e.lock();
+            // Read again after `forget`, it is counted again: hence checked.
+            let _ =
+                self.left[key.0 as usize]
+                    .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1));
+        }
+    }
+
+    /// Wait until no requested read is under way; false once stopped.
+    fn wait_idle(&self) -> bool {
+        let stopped = || self.stop.load(Ordering::Relaxed);
+        self.requested.wait(stopped);
+        !stopped()
+    }
+
+    fn stop(&self) {
+        self.requested
+            .wake(|| self.stop.store(true, Ordering::Relaxed));
+    }
+}
 
 /// How an entry read before the router asked for it (`read_ahead`) stands.
 ///
@@ -275,6 +475,7 @@ impl Expert {
             #[cfg(target_os = "macos")]
             gpu: OnceLock::new(),
             key: (0, 0),
+            locked: OnceLock::new(),
             slices: shapes.map(|(rows, cols)| Slice {
                 shard: 0,
                 base: 0,
@@ -332,8 +533,6 @@ struct Entry {
     sweep: u64,
     /// Tokens of sweeps that chose it.
     uses: u32,
-    /// Loaded ahead by a prefetch during a sweep and not used yet.
-    waiting: bool,
     ahead: Ahead,
 }
 
@@ -385,17 +584,12 @@ pub struct Sweep<'a>(&'a ExpertCache);
 
 impl Drop for Sweep<'_> {
     fn drop(&mut self) {
-        let mut inner = self.0.inner.lock().unwrap();
-        inner.sweep = 0;
-        // A sweep that ends early (error path) must not leave entries protected forever.
-        for e in inner.map.values_mut() {
-            e.waiting = false;
-        }
+        self.0.inner.lock().unwrap().sweep = 0;
     }
 }
 
 /// LRU cache of experts with a byte budget. Loads run on a dedicated I/O pool so
-/// `prefetch` overlaps disk reads with compute.
+/// disk reads overlap compute.
 pub struct ExpertCache {
     store: Arc<ExpertStore>,
     /// Bytes the cache may hold now.
@@ -408,11 +602,29 @@ pub struct ExpertCache {
     /// Threads of their own for reads ahead of the router, so that a requested
     /// read never queues behind one; made at the first such read.
     ahead_pool: OnceLock<rayon::ThreadPool>,
+    /// Threads of `read_rows`, so that a row never queues behind experts; made
+    /// at the first call.
+    rows_pool: OnceLock<rayon::ThreadPool>,
     io_threads: usize,
     /// `Inner::ahead.len()`, so that `get_routed` costs nothing extra with none.
     unsettled: AtomicUsize,
     /// Windows only, and only used for direct reads.
     keep_awake: Option<KeepAwake>,
+    requested: Arc<Requested>,
+    /// Set by `prefetch_all`.
+    loading: Option<Arc<Loading>>,
+    /// Where removed entries are dropped, made at the first: unlocking an
+    /// expert takes too long to do under `inner` on the compute thread.
+    #[cfg(target_os = "macos")]
+    dropper: OnceLock<std::sync::mpsc::Sender<Cell>>,
+}
+
+impl Drop for ExpertCache {
+    fn drop(&mut self) {
+        if let Some(l) = &self.loading {
+            l.stop();
+        }
+    }
 }
 
 /// Free memory in bytes, where the OS says.
@@ -452,9 +664,14 @@ impl ExpertCache {
             inner: Arc::default(),
             pool,
             ahead_pool: OnceLock::new(),
+            rows_pool: OnceLock::new(),
             io_threads,
             unsettled: AtomicUsize::new(0),
             keep_awake,
+            requested: Arc::default(),
+            loading: None,
+            #[cfg(target_os = "macos")]
+            dropper: OnceLock::new(),
         }
     }
 
@@ -516,6 +733,11 @@ impl ExpertCache {
     /// fits. Reads in flight and experts in use stay until a later request.
     fn apply(&self, a: &Adaptive) {
         let limit = budget::limit(a.base, a.need, a.pressure.cap, a.floor);
+        if let Some(l) = &self.loading
+            && limit < self.store.total_bytes() as u64
+        {
+            l.stop();
+        }
         if limit < self.budget.swap(limit, Ordering::Relaxed) {
             let mut inner = self.inner.lock().unwrap();
             let (tick, held) = (inner.tick, inner.bytes);
@@ -579,29 +801,103 @@ impl ExpertCache {
     }
 
     /// Size the cache for every expert and start reading them all, without
-    /// waiting: a token waits only for experts not read yet. Each expert is
-    /// locked in RAM once read (ADR 5); a failed read is retried on first use.
+    /// waiting: a token waits only for experts not read yet, and its reads go
+    /// before the rest. Each expert is locked in RAM once read (ADR 5); a
+    /// failed read is retried on first use.
     pub fn prefetch_all(&mut self) {
-        let layers: Vec<usize> = (0..self.store.layers.len())
-            .filter(|&l| self.store.has_experts(l))
-            .collect();
         let total = self.store.total_bytes() as u64;
         let budget = self.budget.get_mut();
         *budget = total.max(*budget);
-        let all: Vec<usize> = (0..self.store.num_experts).collect();
-        let cells: Vec<Cell> = layers
-            .iter()
-            .flat_map(|&l| self.request(l, &all, false).0)
-            .collect();
-        std::thread::spawn(move || {
-            for c in cells {
-                if let Ok(e) = c.wait() {
-                    e.parts.iter().for_each(|p| {
-                        p.lock();
-                    });
-                }
-            }
+        let n = self.store.num_experts;
+        let loading = Arc::new(Loading {
+            requested: self.requested.clone(),
+            left: (0..self.store.layers.len())
+                .map(|l| AtomicUsize::new(if self.store.has_experts(l) { n } else { 0 }))
+                .collect(),
+            stop: AtomicBool::new(false),
         });
+        self.loading = Some(loading.clone());
+        // Runs of neighbours of one layer, so that the reads stream: up to
+        // `RUN` experts, or as many as have `JOIN` bytes a part.
+        let part = (self.store.expert_bytes / 3).max(1);
+        let run = (JOIN / part).clamp(1, RUN);
+        let runs: Arc<Vec<Vec<Key>>> = Arc::new(
+            (0..self.store.layers.len())
+                .filter(|&l| self.store.has_experts(l))
+                .flat_map(|l| {
+                    (0..n)
+                        .step_by(run)
+                        .map(move |a| (a..n.min(a + run)).map(move |e| (l as u16, e as u16)))
+                        .map(Iterator::collect)
+                })
+                .collect(),
+        );
+        let next = Arc::new(AtomicUsize::new(0));
+        for _ in 0..self.io_threads.clamp(1, BACKGROUND) {
+            let (runs, next, loading) = (runs.clone(), next.clone(), loading.clone());
+            let (store, shared) = (self.store.clone(), self.inner.clone());
+            let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+            std::thread::spawn(move || {
+                while loading.wait_idle() {
+                    let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let reading: Vec<Reading> = {
+                        let inner = &mut *shared.lock().unwrap();
+                        run.iter()
+                            .filter_map(|&key| {
+                                // Held: its own read locks and counts it.
+                                let Vacant(slot) = inner.map.entry(key) else {
+                                    return None;
+                                };
+                                let cell: Cell = Arc::default();
+                                slot.insert(Entry {
+                                    cell: cell.clone(),
+                                    last_used: inner.tick,
+                                    sweep: 0,
+                                    uses: 0,
+                                    ahead: Ahead::No,
+                                });
+                                let bytes = store.layer_expert_bytes(key.0 as usize);
+                                inner.bytes += bytes;
+                                inner.loaded_bytes += bytes;
+                                Some(Reading {
+                                    key,
+                                    cell,
+                                    parts: Default::default(),
+                                })
+                            })
+                            .collect()
+                    };
+                    let read_now = || activity.iter().for_each(|a| a.read_now());
+                    let done = |r: &Reading| loading.read(r.key, &r.cell);
+                    read_now();
+                    if store.direct {
+                        for r in &reading {
+                            fill(&store, r.key, &r.cell);
+                            done(r);
+                            read_now();
+                        }
+                    } else {
+                        let keys: Vec<Key> = reading.iter().map(|r| r.key).collect();
+                        for job in store.jobs(&keys, JOIN) {
+                            store.run_job(&job, &reading, done);
+                        }
+                        read_now();
+                    }
+                }
+            });
+        }
+    }
+
+    /// Whether the background load has yet to read some of `layer`'s experts.
+    pub fn loading(&self, layer: usize) -> bool {
+        self.loading.as_ref().is_some_and(|l| {
+            !l.stop.load(Ordering::Relaxed)
+                && l.left
+                    .get(layer)
+                    .is_some_and(|n| n.load(Ordering::Acquire) > 0)
+        })
     }
 
     /// Hold every expert in memory, read now, so decoding never waits on the SSD.
@@ -621,7 +917,7 @@ impl ExpertCache {
         let mut locked = true;
         for c in cells {
             let e = c.wait().clone().map_err(io::Error::other)?;
-            locked &= e.parts.iter().all(|p| p.lock());
+            locked &= e.lock();
         }
         Ok(locked)
     }
@@ -674,6 +970,7 @@ impl ExpertCache {
         // The file of an expert that has to be read.
         let mut miss = None;
         let mut slow = 0;
+        let mut reads = vec![];
         let cells = ids
             .iter()
             .map(|&e| {
@@ -683,9 +980,6 @@ impl ExpertCache {
                     && !ent.failed()
                 {
                     ent.last_used = tick;
-                    if count {
-                        ent.waiting = false;
-                    }
                     if ent.sweep != 0 && ent.sweep != cur {
                         ent.sweep = 0;
                     }
@@ -700,7 +994,7 @@ impl ExpertCache {
                         if count {
                             inner.misses += 1;
                         }
-                        self.spawn_read(key, cell.clone());
+                        reads.push((key, cell.clone()));
                     } else if count {
                         inner.hits += 1;
                         inner.early.used += u64::from(ahead == Ahead::Read);
@@ -722,29 +1016,65 @@ impl ExpertCache {
                         last_used: tick,
                         sweep: cur,
                         uses: 0,
-                        waiting: cur != 0 && !count,
                         ahead: Ahead::No,
                     },
                 );
-                self.spawn_read(key, cell.clone());
+                reads.push((key, cell.clone()));
                 cell
             })
             .collect();
+        self.spawn_reads(reads);
         self.evict(&mut inner, tick);
         drop(inner);
         self.keep_awake_requested(miss);
         (cells, slow)
     }
 
-    fn spawn_read(&self, key: Key, cell: Cell) {
-        let store = self.store.clone();
-        let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
-        self.pool.spawn(move || {
-            let read_now = || activity.iter().for_each(|a| a.read_now());
-            read_now();
-            fill(&store, key, &cell);
-            read_now();
-        });
+    /// Start the requested `reads` on the request threads. Mapped ones go in
+    /// file order, the three parts of each expert apart, so that a few are read
+    /// at once and many stream from the drive; uncached ones an expert a task.
+    fn spawn_reads(&self, reads: Vec<(Key, Cell)>) {
+        if reads.is_empty() {
+            return;
+        }
+        self.requested.add(reads.len());
+        let (loading, requested) = (self.loading.clone(), self.requested.clone());
+        let done = move |key: Key, cell: &Cell| {
+            if let Some(l) = &loading {
+                l.read(key, cell);
+            }
+            requested.done();
+        };
+        if self.store.direct {
+            for (key, cell) in reads {
+                let (store, done) = (self.store.clone(), done.clone());
+                let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+                self.pool.spawn(move || {
+                    let read_now = || activity.iter().for_each(|a| a.read_now());
+                    read_now();
+                    fill(&store, key, &cell);
+                    read_now();
+                    done(key, &cell);
+                });
+            }
+            return;
+        }
+        let keys: Vec<Key> = reads.iter().map(|r| r.0).collect();
+        let jobs = self.store.jobs(&keys, JOIN);
+        let reading: Arc<Vec<Reading>> = Arc::new(
+            (reads.into_iter())
+                .map(|(key, cell)| Reading {
+                    key,
+                    cell,
+                    parts: Default::default(),
+                })
+                .collect(),
+        );
+        for job in jobs {
+            let (store, reading, done) = (self.store.clone(), reading.clone(), done.clone());
+            self.pool
+                .spawn(move || store.run_job(&job, &reading, |r| done(r.key, &r.cell)));
+        }
     }
 
     fn keep_awake_requested(&self, miss: Option<usize>) {
@@ -765,9 +1095,22 @@ impl ExpertCache {
     /// `layer` will choose; `get_routed` ends the guess. At most `cap` such reads
     /// are queued or running. It takes only free room, or that of unneeded
     /// guesses and of experts not used in this pass or the one before; else it
-    /// reads nothing. An expert already held is left as it is.
+    /// reads nothing. An expert already held is left as it is. Nothing for a
+    /// layer still loading: the background load reads it.
     pub fn read_ahead(&self, layer: usize, ids: &[usize], cap: usize) {
-        if !self.store.has_experts(layer) {
+        self.guess(layer, ids, cap, usize::MAX, false);
+    }
+
+    /// `read_ahead` in a prompt pass: up to `most` of `ids`, in their order,
+    /// each read once no requested read is under way.
+    pub fn read_ahead_prompt(&self, layer: usize, ids: &[usize], most: usize) {
+        // Those of the layer before may still be read.
+        self.guess(layer, ids, 2 * most, most, true);
+    }
+
+    fn guess(&self, layer: usize, ids: &[usize], cap: usize, most: usize, behind: bool) {
+        // A guess dropped here would be skipped by the background load for good.
+        if !self.store.has_experts(layer) || self.loading(layer) {
             return;
         }
         let keys: Vec<Key> = ids.iter().map(|&e| (layer as u16, e as u16)).collect();
@@ -777,7 +1120,7 @@ impl ExpertCache {
         let free = cap.saturating_sub(inner.ahead_out);
         let held = |k: &Key| inner.map.get(k).is_some_and(|e| !e.failed());
         let mut wanted: Vec<Key> = keys.iter().filter(|k| !held(k)).copied().collect();
-        wanted.truncate(free);
+        wanted.truncate(free.min(most));
         if wanted.is_empty() {
             return;
         }
@@ -785,20 +1128,21 @@ impl ExpertCache {
         for &key in &wanted {
             self.remove(&mut inner, key);
         }
-        let fit = self.make_room(&mut inner, bytes, wanted.len(), &keys);
+        let fit = self.make_room(&mut inner, layer, bytes, wanted.len(), &keys);
         for &key in &wanted[..fit] {
             inner.tick += 1;
             let tick = inner.tick;
             let cell: Cell = Arc::default();
+            let sweep = inner.sweep;
             self.insert(
                 &mut inner,
                 key,
                 Entry {
                     cell: cell.clone(),
                     last_used: tick,
-                    sweep: 0,
+                    // A sweep's guess is a load of the sweep.
+                    sweep,
                     uses: 0,
-                    waiting: false,
                     ahead: Ahead::Queued,
                 },
             );
@@ -808,7 +1152,12 @@ impl ExpertCache {
             miss = self.store.layers[layer].map(|s| s[0].shard);
             let (store, shared) = (self.store.clone(), self.inner.clone());
             let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
+            let after = behind.then(|| self.requested.clone());
             self.ahead_pool().spawn(move || {
+                // Before the claim: a request takes the entry over meanwhile.
+                if let Some(r) = after {
+                    r.wait(|| false);
+                }
                 {
                     let mut inner = shared.lock().unwrap();
                     let inner = &mut *inner;
@@ -888,8 +1237,17 @@ impl ExpertCache {
 
     /// Room for up to `want` experts of `bytes` each without going over the
     /// budget, as `read_ahead` may take it: how many fit, after evicting just
-    /// enough for them, the same victims as one at a time.
-    fn make_room(&self, inner: &mut Inner, bytes: u64, want: usize, spare: &[Key]) -> usize {
+    /// enough for them, the same victims as one at a time. In a sweep only its
+    /// loads of other layers than the one before `layer` may go, never what was
+    /// in use before it.
+    fn make_room(
+        &self,
+        inner: &mut Inner,
+        layer: usize,
+        bytes: u64,
+        want: usize,
+        spare: &[Key],
+    ) -> usize {
         let used = inner.bytes;
         let budget = self.limit();
         let over = |n: usize| (used + n as u64 * bytes).saturating_sub(budget);
@@ -897,7 +1255,7 @@ impl ExpertCache {
         if need == 0 {
             return want;
         }
-        let old = inner.pass[0];
+        let (old, sweeping) = (inner.pass[0], inner.sweep != 0);
         // One scan for the first victims in eviction order that cover `need`:
         // a max-heap gives up its last while the others still cover it.
         let mut victims = BinaryHeap::new();
@@ -912,9 +1270,13 @@ impl ExpertCache {
         };
         for (&key, e) in &inner.map {
             let evictable = e.cell.get().is_some()
-                && !e.waiting
                 && !spare.contains(&key)
-                && (e.ahead == Ahead::Unneeded || (e.ahead == Ahead::No && e.last_used < old));
+                && match e.ahead {
+                    Ahead::Unneeded => true,
+                    Ahead::No if sweeping => e.sweep != 0 && key.0 as usize + 1 != layer,
+                    Ahead::No => e.last_used < old,
+                    _ => false,
+                };
             if evictable {
                 let size = self.store.layer_expert_bytes(key.0 as usize);
                 victims.push((e.rank(), key, size));
@@ -946,20 +1308,31 @@ impl ExpertCache {
     }
 
     fn remove(&self, inner: &mut Inner, key: Key) {
-        if inner.map.remove(&key).is_some() {
+        if let Some(_entry) = inner.map.remove(&key) {
             inner.bytes -= self.store.layer_expert_bytes(key.0 as usize);
+            #[cfg(target_os = "macos")]
+            let _ = self.dropper().send(_entry.cell);
         }
+    }
+
+    /// The thread that drops what it is sent; it ends with the cache.
+    #[cfg(target_os = "macos")]
+    fn dropper(&self) -> &std::sync::mpsc::Sender<Cell> {
+        self.dropper.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || rx.into_iter().for_each(drop));
+            tx
+        })
     }
 
     /// Evict finished entries not used at `tick`, unneeded reads ahead first.
     /// Its loads go next, in the order of [`Entry::rank`], so the older working
-    /// set survives a sweep; entries prefetched but not yet used are kept so a
-    /// prefetched layer is not evicted before use. With no sweep and no unneeded
-    /// guess this is plain LRU.
+    /// set survives a sweep. With no sweep and no unneeded guess this is plain
+    /// LRU.
     // ponytail: O(n) scan per eviction over ~2k entries; a linked LRU if profiles show it.
     fn evict(&self, inner: &mut Inner, tick: u64) {
         while inner.bytes > self.limit() {
-            let ok = |e: &Entry| e.last_used < tick && e.cell.get().is_some() && !e.waiting;
+            let ok = |e: &Entry| e.last_used < tick && e.cell.get().is_some();
             let victim = inner
                 .map
                 .iter()
@@ -1004,6 +1377,7 @@ impl ExpertCache {
             key,
             parts,
             slices: s,
+            locked: OnceLock::new(),
         };
         let cell: Cell = Arc::default();
         let _ = cell.set(Ok(Arc::new(e)));
@@ -1018,23 +1392,15 @@ impl ExpertCache {
                 last_used: tick,
                 sweep: 0,
                 uses: 0,
-                waiting: false,
                 ahead: Ahead::No,
             },
         );
         self.evict(&mut inner, tick);
     }
 
-    /// Warm the cache without waiting (e.g. the next layer's predicted experts).
-    pub fn prefetch(&self, layer: usize, ids: &[usize]) {
-        if self.store.has_experts(layer) {
-            self.request(layer, ids, false);
-        }
-    }
-
     /// `f` of each of `rows` (`row_bytes` each, from `base` in file `shard`),
-    /// read uncached in parallel on the I/O pool. For big tables outside the
-    /// experts, which through mmap would fill the page cache.
+    /// read uncached in parallel on I/O threads of their own. For big tables
+    /// outside the experts, which through mmap would fill the page cache.
     pub fn read_rows<T: Send>(
         &self,
         shard: usize,
@@ -1044,7 +1410,10 @@ impl ExpertCache {
         f: impl Fn(&[u8]) -> T + Sync,
     ) -> io::Result<Vec<T>> {
         let file = &self.store.files[shard];
-        self.pool.install(|| {
+        let pool = self
+            .rows_pool
+            .get_or_init(|| io_pool(self.io_threads, "ts-rows"));
+        pool.install(|| {
             rows.par_iter()
                 .map(|&r| Ok(f(&file.read(base + (r * row_bytes) as u64, row_bytes)?)))
                 .collect()
@@ -1426,6 +1795,45 @@ mod tests {
         ExpertCache::new(Arc::new(store), budget, threads)
     }
 
+    /// `cache` reading through the mapping.
+    fn mapped(mut cache: ExpertCache) -> ExpertCache {
+        Arc::get_mut(&mut cache.store).unwrap().direct = false;
+        cache
+    }
+
+    #[test]
+    fn jobs_are_in_file_order_and_join_what_touches() {
+        let cache = small_cache("jobs", 1, 4, 1 << 20, 1);
+        let keys = [(0, 2), (0, 0), (0, 3)];
+        // Gates, ups, downs; expert 1 is a gap, and each stack's experts 2
+        // and 3 touch, as does expert 3 with the next stack's expert 0.
+        let want: Vec<Vec<(usize, usize)>> = vec![
+            vec![(1, 0)],
+            vec![(0, 0), (2, 0), (1, 1)],
+            vec![(0, 1), (2, 1), (1, 2)],
+            vec![(0, 2), (2, 2)],
+        ];
+        assert_eq!(cache.store.jobs(&keys, 1 << 20), want);
+        let lens: Vec<usize> = cache.store.jobs(&keys, 64).iter().map(Vec::len).collect();
+        assert_eq!(lens, [1, 2, 1, 2, 1, 2]);
+        assert!(cache.store.jobs(&keys, 0).iter().all(|j| j.len() == 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_reads_join_and_fail_by_expert() {
+        let cache = mapped(small_cache("joined", 1, 8, 1 << 20, 3));
+        get_soon(&cache, 0, &[5, 0, 1, 2, 7]);
+        // Layer 1 lies past the end of the file; again: a retry.
+        for misses in [3, 6] {
+            for p in cache.get_pending(1, &[0, 1, 2]) {
+                assert!(p.wait().is_err());
+            }
+            assert_eq!(cache.stats().misses, 5 + misses);
+        }
+        assert_eq!(cache.stats().loaded_bytes, 11 * 96);
+    }
+
     /// Occupy the only read-ahead thread until the sender is dropped.
     fn hold(cache: &ExpertCache) -> std::sync::mpsc::Sender<()> {
         assert_eq!(cache.io_threads, 1);
@@ -1618,14 +2026,17 @@ mod tests {
     fn random_reads_and_guesses_from_two_threads() {
         const SIZE: u64 = 96;
         const CAP: usize = 4;
-        for (budget, threads) in [(1, 1), (5 * 96, 2), (12 * 96, 4), (1 << 20, 2)] {
-            let cache = Arc::new(small_cache(
-                &format!("random{budget}"),
-                3,
-                8,
-                budget,
-                threads,
-            ));
+        for (budget, threads, direct) in [
+            (1, 1, true),
+            (5 * 96, 2, false),
+            (12 * 96, 4, true),
+            (1 << 20, 2, false),
+        ] {
+            let mut cache = small_cache(&format!("random{budget}"), 3, 8, budget, threads);
+            if cfg!(unix) && !direct {
+                cache = mapped(cache);
+            }
+            let cache = Arc::new(cache);
             let (done, finished) = std::sync::mpsc::channel();
             for t in 0..2u64 {
                 let (cache, done) = (cache.clone(), done.clone());
@@ -1808,6 +2219,133 @@ mod tests {
         // Shrunk to what was held less a step: here, the floor.
         assert_eq!(cache.budget(), 1);
         assert!(cache.stats().resident <= 1);
+    }
+
+    #[test]
+    fn rows_do_not_queue_behind_experts() {
+        let cache = small_cache("rows", 1, 4, 1 << 20, 1);
+        let (held, rx) = std::sync::mpsc::channel::<()>();
+        cache.pool.spawn(move || {
+            rx.recv_timeout(Duration::from_secs(20)).ok();
+        });
+        let start = Instant::now();
+        let got = cache.read_rows(0, 0, 32, &[1], |b| b[0]).unwrap();
+        assert!(start.elapsed().as_secs() < 10, "waited for the experts");
+        assert_eq!(got, [7]);
+        drop(held);
+    }
+
+    fn loaded(cache: &ExpertCache, layer: usize) {
+        let start = Instant::now();
+        while cache.loading(layer) {
+            assert!(start.elapsed().as_secs() < 20, "never loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Requests from two threads during `prefetch_all`: every expert is read
+    /// once, and a layer whose reads fail stays loading.
+    #[test]
+    fn background_load_reads_every_expert_once() {
+        // Room for nothing at first: `prefetch_all` sizes the cache.
+        let mut cache = small_cache("background", 2, 32, 1, 2);
+        if cfg!(unix) {
+            cache = mapped(cache);
+        }
+        cache.prefetch_all();
+        std::thread::scope(|s| {
+            for t in 0..2 {
+                let cache = &cache;
+                s.spawn(move || {
+                    for e in (t..32).step_by(3) {
+                        get_soon(cache, 1, &[e, 31 - e]);
+                        get_soon(cache, 0, &[e]);
+                    }
+                });
+            }
+        });
+        loaded(&cache, 0);
+        loaded(&cache, 1);
+        assert!(cache.get(2, &[0]).is_err());
+        assert!(cache.loading(2));
+        // Layer 2's failed reads: one each, and one retry.
+        let start = Instant::now();
+        while cache.stats().resident < 96 {
+            assert!(start.elapsed().as_secs() < 20, "not all claimed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let s = cache.stats();
+        assert!((96 * 96..=97 * 96).contains(&s.loaded_bytes), "{s:?}");
+        assert_eq!(cache.inner.lock().unwrap().bytes, 96 * 96);
+    }
+
+    #[test]
+    fn background_load_waits_for_requested_reads() {
+        let mut cache = small_cache("yield", 1, 32, 1 << 20, 1);
+        let shared = cache.inner.clone();
+        // Holds the background thread before its first claim.
+        let inner = shared.lock().unwrap();
+        cache.prefetch_all();
+        // A requested read under way.
+        cache.requested.add(1);
+        drop(inner);
+        // It does not wait for the load.
+        get_soon(&cache, 0, &[31]);
+        std::thread::sleep(Duration::from_millis(50));
+        // At most the run claimed before the request, and the request's.
+        assert!(cache.stats().resident <= RUN + 1);
+        assert!(cache.loading(0));
+        cache.requested.done();
+        loaded(&cache, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mapped_experts_are_locked_and_evicted_ones_dropped() {
+        // Room for one.
+        let cache = mapped(small_cache("locked", 1, 4, 96, 1));
+        let first = cache.get(0, &[0]).unwrap().remove(0);
+        assert_eq!(first.locked.get(), Some(&true));
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        get_soon(&cache, 0, &[1]);
+        let start = Instant::now();
+        while gone.strong_count() > 0 {
+            assert!(start.elapsed().as_secs() < 20, "never dropped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A sweep's guesses make room from its loads of earlier layers only, and
+    /// wait for requested reads.
+    #[test]
+    fn a_sweeps_guesses_spare_the_working_set() {
+        // Room for three; expert 0 of layer 0 was in use before the sweep.
+        let cache = small_cache("guessroom", 3, 8, 288, 1);
+        cache.mark_pass();
+        get_soon(&cache, 0, &[0]);
+        cache.mark_pass();
+        cache.mark_pass();
+        let _sweep = cache.sweep();
+        get_soon(&cache, 0, &[1]);
+        get_soon(&cache, 1, &[0]);
+        cache.requested.add(1);
+        // Room only from layer 0's sweep load: not the current layer's (1).
+        cache.read_ahead_prompt(2, &[0, 1], 8);
+        assert_eq!(state(&cache, 0, 0), Some(Ahead::No));
+        assert_eq!(state(&cache, 0, 1), None);
+        assert_eq!(state(&cache, 1, 0), Some(Ahead::No));
+        assert_eq!(state(&cache, 2, 0), Some(Ahead::Queued));
+        assert_eq!(state(&cache, 2, 1), None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cache.stats().early.started, 0, "did not wait");
+        cache.requested.done();
+        idle(&cache);
+        assert_eq!(cache.stats().early.started, 1);
+        assert_ne!(cache.inner.lock().unwrap().map[&(2, 0)].sweep, 0);
+        // No more than asked for.
+        cache.read_ahead_prompt(2, &[2, 3], 0);
+        assert_eq!(cache.stats().early.issued, 1);
     }
 
     #[test]

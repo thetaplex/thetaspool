@@ -973,6 +973,15 @@ impl Model {
         self.backend() == "cpu" && !(cfg!(target_os = "macos") && self.cfg.arch == Arch::GptOss)
     }
 
+    /// What Metal recommends the GPU keeps resident, in bytes.
+    pub fn gpu_working_set(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return Some(g.recommended_working_set());
+        }
+        None
+    }
+
     /// Maximum Vulkan weight-cache allocation backed by shared host RAM.
     pub fn shared_gpu_memory_budget(&self) -> usize {
         #[cfg(feature = "vulkan")]
@@ -1241,8 +1250,15 @@ impl Model {
         // so it does not push out the experts that replies use. It does not
         // read the next layer ahead: on 8 and 16 GB that read 29-39 % unused
         // experts and made agent turns 19-30 % slower (ADR 0018).
+        // On Metal every prompt pass is one, while not every expert stays: in a
+        // replay of three traces that missed 6-16 % less in replies than LRU. A
+        // pass with `undo` verifies drafts: a reply's.
         // Not on CUDA, where experts in VRAM are not read from RAM.
-        let sweep = tokens.len() * c.top_k >= 4 * c.n_experts && self.backend() == "cpu";
+        let sweep = match self.backend() {
+            "cpu" => tokens.len() * c.top_k >= 4 * c.n_experts,
+            "metal" => tokens.len() > SMALL_PASS && undo.is_none() && !self.experts.holds_all(),
+            _ => false,
+        };
         let _sweep = sweep.then(|| self.experts.sweep());
         if c.arch == Arch::GptOss {
             return self.oss_layers(st, tokens, undo);
@@ -2336,13 +2352,7 @@ impl Model {
         routes: &[Route],
     ) -> io::Result<(Vec<Arc<crate::experts::Expert>>, Vec<Vec<(usize, usize)>>)> {
         let (pending, users) = self.route_experts_pending(layer, routes);
-        let experts = timed("expert io wait", || {
-            pending
-                .into_iter()
-                .map(|p| p.wait())
-                .collect::<io::Result<Vec<_>>>()
-        })?;
-        Ok((experts, users))
+        Ok((wait_experts(pending)?, users))
     }
 
     /// Like `route_experts`, without waiting for the loads to finish.
@@ -2540,6 +2550,15 @@ fn route(lg: &[f32], k: usize) -> (Vec<usize>, Vec<f32>, f32) {
     let ws: Vec<f32> = ids.iter().map(|&i| (lg[i] - m).exp()).collect();
     let wsum = ws.iter().sum();
     (ids, ws, wsum)
+}
+
+/// The experts of `pending`, once all are loaded.
+fn wait_experts(
+    pending: Vec<crate::experts::Pending>,
+) -> io::Result<Vec<Arc<crate::experts::Expert>>> {
+    timed("expert io wait", || {
+        pending.into_iter().map(|p| p.wait()).collect()
+    })
 }
 
 /// The expert ids `routes` use, ascending, and for each its (token, slot) users.

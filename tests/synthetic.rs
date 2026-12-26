@@ -906,9 +906,7 @@ fn copy_trunk_keeps_output() {
 /// One prompt pass over `ids` of every layer, as `forward_batch` does it.
 fn run_sweep(m: &Model, ids: &[usize]) {
     let _s = m.experts.sweep();
-    m.experts.prefetch(0, ids);
     for l in 0..4 {
-        m.experts.prefetch(l + 1, ids);
         m.experts.get(l, ids).unwrap();
     }
 }
@@ -1086,6 +1084,40 @@ fn early_reads_change_no_logits() {
             }
         }
     }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The same on the default backend, whose routed path reads ahead too.
+#[test]
+fn early_reads_change_no_logits_on_the_gpu() {
+    let dir = tmpdir("early-gpu");
+    let path = build_model(&dir, false);
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    // About ten experts of the 32.
+    let budget = (10 * 3 * D * FF * 4) as usize;
+    let run = |on| {
+        let mut m = Model::open(&path, None, budget, 2).unwrap();
+        m.early.on = on;
+        (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
+        let mut st = m.new_state();
+        // A prompt pass, then one token at a time.
+        let first = m.forward_batch(&mut st, &tokens[..12], None).unwrap();
+        let prompt = m.experts.stats().early.issued;
+        if m.backend() == "metal" {
+            assert_eq!(prompt > 0, on, "{prompt} guesses in the prompt");
+        }
+        let mut logits: Vec<Vec<f32>> = tokens[12..]
+            .iter()
+            .map(|&t| m.forward(&mut st, t, None).unwrap())
+            .collect();
+        logits.push(first);
+        let guessed = m.experts.stats().early.issued - prompt;
+        if m.backend() != "cuda" {
+            assert_eq!(guessed > 0, on, "{guessed} guesses");
+        }
+        logits
+    };
+    assert_eq!(run(true), run(false));
     std::fs::remove_dir_all(dir).ok();
 }
 

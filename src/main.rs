@@ -8,6 +8,7 @@ use std::time::Instant;
 use thetaspool::experts::{ExpertCache, ExpertStore};
 use thetaspool::gguf::Gguf;
 use thetaspool::model::{Arch, Model, pick};
+use thetaspool::server::Limit;
 use thetaspool::spec::Auto;
 use thetaspool::tokenizer::Tokenizer;
 
@@ -333,6 +334,26 @@ fn prefill(model: &Model, st: &mut thetaspool::model::State, ids: &[u32], a: &Ar
     logits
 }
 
+/// The share of Metal's `recommendedMaxWorkingSetSize` that the default cache
+/// and the trunk may take while experts stream. Nearer to it the driver maps
+/// experts again and again: with Qwen3.8-Flash-Next on a 36 GB M3 Pro (30.15
+/// GB recommended, 3.5 GB trunk), replies ran at 2.26, 2.46, 2.63, 2.78 and
+/// 2.75 tok/s with `--budget-gb` 26, 24.5, 23, 21.5 and 20.
+const METAL_SHARE: f64 = 0.83;
+
+/// The default budget on Metal, in bytes: `budget`, capped by `METAL_SHARE` of
+/// `recommended` less the whole `trunk` (at least 1 GB) when it cannot hold all
+/// `total` bytes of experts.
+fn metal_budget(budget: usize, total: usize, recommended: u64, trunk: u64) -> usize {
+    if budget >= total {
+        return budget;
+    }
+    let cap = ((recommended as f64 * METAL_SHARE) as u64)
+        .saturating_sub(trunk)
+        .max(1_000_000_000);
+    budget.min(cap as usize)
+}
+
 /// The expert cache budget in bytes: `--budget-gb`, or the default for a
 /// model whose trunk (see `trunk_bytes`) takes `trunk` bytes.
 fn gb(a: &Args, trunk: u64, trunk_copied: bool, shared_gpu_budget: usize, cpu: bool) -> usize {
@@ -608,6 +629,16 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
             Ok(_) => eprintln!("trunk not kept in RAM: it does not fit in free memory"),
         }
     }
+    // Metal wraps the mapped pages without a copy, so locking them keeps the
+    // OS from evicting them under the experts' reads. No copy if refused.
+    if m.backend() == "metal"
+        && !a.has("no-lock")
+        && let Ok(n) = m.g.lock_trunk()
+        && n > 0
+    {
+        trunk = trunk.saturating_sub(n);
+        trunk_note += &format!(", trunk locked ({:.1} GB)", n as f64 / 1e9);
+    }
     // Experts are read many at once only while no shard is mapped (Windows).
     // The GPU backends still read weights through the maps.
     if trunk_copied
@@ -627,6 +658,13 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
         shared_gpu_budget,
         m.backend() == "cpu",
     );
+    let budget = match m.gpu_working_set() {
+        Some(recommended) if !a.has("budget-gb") => {
+            let total = m.experts.total_bytes();
+            metal_budget(budget, total, recommended, trunk_bytes(&m.g))
+        }
+        _ => budget,
+    };
     m.experts.set_budget(budget);
     // A budget given by hand stays; the default makes room as requests and
     // the rest of the machine need it.
@@ -753,7 +791,7 @@ fn run(path: &Path, a: &Args) {
         model.experts.budget() as f64 / 1e9
     );
 
-    let n: usize = a.get("n", 128);
+    let n: usize = a.get("n", 1024);
     // `--draft auto` drafts while it pays, with or without an MTP block.
     let auto = a.flags.get("draft").is_some_and(|d| d == "auto");
     let drafts: usize = if model.mtp { a.get("draft", 3) } else { 0 };
@@ -794,12 +832,18 @@ fn run(path: &Path, a: &Args) {
         let mut out = Vec::new();
         let mut printed = 0;
         let mut decoded = Decoded::default();
+        let mut limit = Limit::new(n, &text);
+        let ignore_eos = a.has("ignore-eos");
+        // Takes each token in turn; true when the reply must stop.
         let mut emit = |out: &[u32]| {
-            if rep > 0 {
-                return;
-            }
             // Print only whole UTF-8: decode all, emit the new tail.
             let text = decoded.of(out, |ids| tok.decode(ids));
+            // --ignore-eos counts every token.
+            let full = limit.push(&text);
+            let full = if ignore_eos { out.len() >= n } else { full };
+            if rep > 0 {
+                return full;
+            }
             let s = run_output(model.cfg.arch, &text, a.has("raw-output"));
             if !s.ends_with('\u{fffd}') {
                 // Past an end token (--ignore-eos) GPT-OSS content may shrink.
@@ -807,14 +851,16 @@ fn run(path: &Path, a: &Args) {
                 std::io::stdout().flush().ok();
                 printed = s.len();
             }
+            full
         };
         let (mut drafted, mut accepted, mut passes) = (0, 0, 0);
         let mut drafter = auto.then(|| Auto::new(&ids));
         let mut next = pick(&logits, banned);
-        while out.len() < n && !is_stop(next) {
+        let mut full = n == 0;
+        while !full && !is_stop(next) {
             out.push(next);
-            emit(&out);
-            if out.len() == n {
+            full = emit(&out);
+            if full {
                 break;
             }
             let got = if let Some(drafter) = &mut drafter {
@@ -840,15 +886,21 @@ fn run(path: &Path, a: &Args) {
                 got
             };
             let (&last, kept) = got.split_last().unwrap();
-            for &t in kept.iter().take(n - out.len()) {
+            for &t in kept {
+                if full {
+                    break;
+                }
                 out.push(t);
-                emit(&out);
+                full = emit(&out);
             }
             next = last;
         }
         // End the reply's line first, so the stats on stderr start on a new line.
         if rep == 0 {
             println!();
+            if let Some(hidden) = limit.no_answer().filter(|_| !ignore_eos) {
+                eprintln!("no answer: reasoning reached {hidden} tokens (raise -n)");
+            }
         }
         if let Some(d) = &drafter {
             (drafted, accepted, passes) = (d.drafted, d.accepted, d.passes);
@@ -1220,6 +1272,21 @@ mod tests {
             parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"],
             "auto"
         );
+    }
+
+    #[test]
+    fn metal_budget_leaves_the_gpu_room_only_when_experts_stream() {
+        const G: u64 = 1_000_000_000;
+        let budget = |budget: u64, total: u64, recommended, trunk| {
+            metal_budget(budget as usize, total as usize, recommended, trunk) as u64
+        };
+        // Streaming: 0.83 of 30 GB, less the trunk.
+        assert_eq!(budget(26 * G, 80 * G, 30 * G, 4 * G), 20_900_000_000);
+        // Already under the cap, and all experts fit: untouched.
+        assert_eq!(budget(12 * G, 80 * G, 30 * G, 4 * G), 12 * G);
+        assert_eq!(budget(26 * G, 18 * G, 30 * G, 4 * G), 26 * G);
+        // A trunk that takes it all leaves 1 GB.
+        assert_eq!(budget(5 * G, 80 * G, 4 * G, 8 * G), G);
     }
 
     #[test]

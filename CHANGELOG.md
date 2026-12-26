@@ -14,6 +14,11 @@ All notable changes are recorded here. The format follows
 ### Changed
 
 - `--cpu` no longer starts a GPU backend first.
+- Metal: cold starts from a slow drive are faster. A layer waits only for the experts it uses while the rest load, n-gram rows no longer wait behind them, and the background load reads in file order (ADR 34, [measurements](docs/reference/benchmarks/2026-12-26-usb-ssd-m3-pro.md)).
+- Metal: replies and prompts are faster when experts stream from the drive. The next layer's experts are read ahead, prompts read only routed and guessed experts, and reads go in file order (ADR 34).
+- macOS: ThetaSpool locks cached experts in memory, and on Metal the trunk too, so the OS does not drop them and read them again (ADR 34).
+- Metal: while experts stream, the default expert cache is smaller, to stay within what the GPU keeps resident (ADR 34). `--budget-gb` is unchanged.
+- The default token limit of `run` is 1024 (was 128).
 - On Metal, gpt-oss-20b shares key and value loads across eight query heads during generation (ADR 32).
 - CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23, except gpt-oss on macOS, ADR 29), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).
 - CPU on x86-64: `run` and `serve` hold a Q8_0 output head in private memory, split in two, so that a greedy pick reads about half of it (ADR 24). The backend line says `head split (N GB)`; `--no-lock` turns it off.
@@ -31,6 +36,8 @@ All notable changes are recorded here. The format follows
 
 - Vulkan on Adreno chose a memory type the driver refuses, so all products silently ran on the CPU.
 - Q8_0 products were wrong on Vulkan on Adreno.
+- Metal: a rare panic, `cannot wrap N bytes of weights`, while experts were locked in the background.
+- `run` with gpt-oss could print nothing when the reasoning used all `-n` tokens. `-n` and the `serve` limits `max_tokens` and `max_completion_tokens` now count only answer tokens (ADR 36).
 
 ## [0.1.4] - 2026-12-22
 

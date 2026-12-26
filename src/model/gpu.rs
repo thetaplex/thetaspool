@@ -395,7 +395,8 @@ impl Model {
     ) -> io::Result<Option<(Buf, Buf, Buf)>> {
         let c = &self.cfg;
         let (e_n, k) = (c.n_experts, c.top_k);
-        if k > 16 || e_n > 512 || !self.experts.holds_all() {
+        // While `layer` loads, the routed path waits only for the experts chosen.
+        if k > 16 || e_n > 512 || !self.experts.holds_all() || self.experts.loading(layer) {
             return Ok(None);
         }
         let all: Vec<usize> = (0..e_n).collect();
@@ -660,7 +661,7 @@ impl Model {
             b.keep(Box::new(pend));
         } else {
             b.sync();
-            self.block_b(g, &mut b, l, &p, pend, kv, &h, None)?;
+            self.block_b(g, &mut b, l, &p, pend, kv, &h, None, None, false)?;
         }
         let y = rows.map(|rows| {
             let names = ["norm", "down", "up"].map(|n| format!("{p}.nextn.hc_head_{n}.weight"));
@@ -696,8 +697,21 @@ impl Model {
         let pos = st.pos;
         let mut h = g.upload(&hs);
         drop(hs);
-        let all: Vec<usize> = (0..c.n_experts).collect();
-        let prefetch = t * c.top_k >= 4 * c.n_experts;
+        // Experts are read ahead of the router in one-token and prompt passes,
+        // when not all stay. Every such pass keeps its last token's router
+        // inputs.
+        let early = self.early.on && probe.is_none() && !self.experts.holds_all();
+        let mut inputs: &mut [Vec<f32>] = &mut [];
+        if early {
+            self.experts.mark_pass();
+            if t == 1 {
+                // Its thread count is for the CPU path only.
+                self.early.begin_pass();
+            }
+            inputs = st.routed.begin(pos, c.layers);
+        }
+        // A prompt's, not a pass that verifies drafts.
+        let prompt = early && t > SMALL_PASS && undo.is_none();
         let mut b = g.batch();
         let (mut late, mut late_keys) = (vec![], vec![]);
         // The next block's normed streams, when the last step made them.
@@ -717,12 +731,6 @@ impl Model {
                 .collect();
             for l in 0..c.layers {
                 let p = format!("blk.{l}");
-                if prefetch {
-                    if l == 0 {
-                        self.experts.prefetch(l, &all);
-                    }
-                    self.experts.prefetch(l + 1, &all);
-                }
                 if let Some(ple) = st.ple[l].as_mut() {
                     pre = None;
                     let (hist, embs) = timed("ple join", || {
@@ -795,7 +803,9 @@ impl Model {
                     .filter(|_| c.is_linear[l])
                     .map(|u| u.lin[l].insert(Default::default()));
                 timed("block_b (cpu)", || {
-                    self.block_b(g, &mut b, l, &p, pend, &mut st.layers[l], &h, lin)
+                    let inputs = early.then_some(&mut *inputs);
+                    let ls = &mut st.layers[l];
+                    self.block_b(g, &mut b, l, &p, pend, ls, &h, lin, inputs, prompt)
                 })?;
                 // Let the GPU start on the experts while the next layer is recorded.
                 b.flush();
@@ -817,6 +827,9 @@ impl Model {
         }
         let hs: Vec<Vec<f32>> = h.f32s()[..t * w].chunks(w).map(<[f32]>::to_vec).collect();
         st.pos += t;
+        if early {
+            st.routed.end(st.pos);
+        }
         Ok(hs)
     }
 
@@ -900,7 +913,9 @@ impl Model {
     }
 
     /// After `block_a`'s work has run: route, load the experts, and record
-    /// them and the sum into the streams `h`.
+    /// them and the sum into the streams `h`. `inputs` (router inputs per
+    /// layer, see `early::Inputs`): in a pass that may read ahead. `prompt`: a
+    /// prompt's, which guesses the next layer's experts from this one's inputs.
     #[allow(clippy::too_many_arguments)]
     fn block_b(
         &self,
@@ -912,6 +927,8 @@ impl Model {
         ls: &mut LayerState,
         h: &Buf,
         lin: Option<&mut LinUndo>,
+        inputs: Option<&mut [Vec<f32>]>,
+        prompt: bool,
     ) -> io::Result<()> {
         let c = &self.cfg;
         let (d, hc, lr, t) = (c.hidden, c.hc, c.lowrank, pend.t);
@@ -926,8 +943,34 @@ impl Model {
         self.shared_down(g, b, p, &pend);
         let ne = c.n_experts;
         let routes = self.routes(pend.lg.f32s()[..t * ne].chunks(ne));
-        let (experts, users) = self.route_experts(l, &routes)?;
         let xs = &pend.xf.f32s()[..t * d];
+        let (experts, users) = match inputs {
+            Some(inputs) if t == 1 || prompt => {
+                let (uniq, users) = route_users(&routes);
+                let (pending, slow) = self.experts.get_routed(l, &uniq);
+                self.experts.chosen(l, &uniq, &users);
+                // After the requested reads, the guess for the next layer.
+                if prompt {
+                    if l + 1 < c.layers {
+                        self.guess_prompt(l + 1, xs);
+                    }
+                } else {
+                    self.early.note(slow);
+                }
+                if t == 1 && l + 1 < c.layers && self.early.active() {
+                    self.read_ahead(l + 1, || early::drift(inputs, l, xs));
+                }
+                // Only now: the guess read the previous token's input here.
+                inputs[l] = xs[(t - 1) * d..].to_vec();
+                (wait_experts(pending)?, users)
+            }
+            inputs => {
+                if let Some(inputs) = inputs {
+                    inputs[l] = xs[(t - 1) * d..].to_vec();
+                }
+                self.route_experts(l, &routes)?
+            }
+        };
         let sgw = self.vec(&format!("{p}.ffn_gate_inp_shexp.weight"));
         let mut sg = g.buf(t * 4);
         for (o, x) in sg.f32s_mut().iter_mut().zip(xs.chunks(d)) {

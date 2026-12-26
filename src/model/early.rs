@@ -1,4 +1,5 @@
-//! Expert reads ahead of the router, in one-token CPU passes of the Qwen path.
+//! Expert reads ahead of the router, in one-token CPU and Metal passes of the
+//! Qwen path, and in its Metal prompt passes (`guess_prompt`).
 //!
 //! A layer's experts are read once its router has run, and the layer waits for
 //! them. A guess lets the read start earlier: after the router of the layer
@@ -27,6 +28,15 @@ const THREADS_ON_ABOVE: f32 = 1.0;
 const OFF: f32 = 0.75;
 /// The weight of one layer pass in that average: it spans about 32 of them.
 const WEIGHT: f32 = 1.0 / 32.0;
+
+/// A prompt pass guesses up to this many experts of a layer,
+const GUESS_CAP: usize = 64;
+/// from the router inputs of at most this many of its tokens, evenly spaced:
+const GUESS_SAMPLE: usize = 256;
+/// those that at least this many of them choose, or one in a pass of fewer
+/// than `GUESS_FEW` tokens.
+const GUESS_MIN_VOTES: usize = 2;
+const GUESS_FEW: usize = 64;
 
 /// Whether to guess, or to use fewer threads, from here on: `on` says whether
 /// it does now.
@@ -151,7 +161,13 @@ impl Model {
         let k = self.cfg.top_k;
         let ids = timed(". predict math", || {
             let gate = format!("blk.{layer}.ffn_gate_inp.weight");
-            let lg = self.mm(&gate, &[x()?]).remove(0);
+            let x = x()?;
+            // On the CPU on Metal too: `mm` would submit GPU work.
+            let lg = match self.backend() {
+                "metal" => self.m(&gate).matmul(&[&x]),
+                _ => self.mm(&gate, &[x]),
+            }
+            .remove(0);
             let mut ids = route(&lg, k).0;
             ids.sort_unstable_by(|&a, &b| lg[b].total_cmp(&lg[a]));
             ids.truncate((k / 2).max(1));
@@ -163,6 +179,38 @@ impl Model {
             });
         }
     }
+
+    /// Read ahead, behind the requested reads, the experts of `layer` that many
+    /// tokens of a prompt pass are likely to choose: its router on `xs`, the
+    /// router inputs of the layer before, a row a token.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn guess_prompt(&self, layer: usize, xs: &[f32]) {
+        let (d, k, n_experts) = (self.cfg.hidden, self.cfg.top_k, self.cfg.n_experts);
+        let t = xs.len() / d;
+        let n = t.min(GUESS_SAMPLE);
+        let ids = timed(". predict math", || {
+            let sample: Vec<&[f32]> = (0..n).map(|i| &xs[i * t / n * d..][..d]).collect();
+            let gate = format!("blk.{layer}.ffn_gate_inp.weight");
+            // On the CPU: the GPU has the layer's experts to run.
+            let lg = self.m(&gate).matmul(&sample);
+            let min = if t < GUESS_FEW { 1 } else { GUESS_MIN_VOTES };
+            popular(lg.iter().map(|lg| route(lg, k).0), n_experts, min)
+        });
+        timed(". predict cache", || {
+            self.experts.read_ahead_prompt(layer, &ids, GUESS_CAP)
+        });
+    }
+}
+
+/// The experts that at least `min` of `picks` name, out of `n`, the most
+/// named first.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn popular(picks: impl Iterator<Item = Vec<usize>>, n: usize, min: usize) -> Vec<usize> {
+    let mut votes = vec![0usize; n];
+    picks.flatten().for_each(|e| votes[e] += 1);
+    let mut ids: Vec<usize> = (0..n).filter(|&e| votes[e] >= min).collect();
+    ids.sort_by_key(|&e| std::cmp::Reverse(votes[e]));
+    ids
 }
 
 #[cfg(test)]
@@ -194,6 +242,13 @@ mod tests {
         assert_eq!(pass(1.2), (true, 3));
         assert_eq!(pass(0.5), (true, usize::MAX));
         assert_eq!(pass(0.1), (false, usize::MAX));
+    }
+
+    #[test]
+    fn popular_experts_come_first() {
+        let picks = || [vec![3, 1], vec![3, 2], vec![3, 2]].into_iter();
+        assert_eq!(popular(picks(), 4, 2), [3, 2]);
+        assert_eq!(popular(picks(), 4, 1), [3, 2, 1]);
     }
 
     #[test]

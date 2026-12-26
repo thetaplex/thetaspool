@@ -195,6 +195,80 @@ pub fn parse_reply(text: &str, tools: &Value, thinking: bool) -> Reply {
     }
 }
 
+/// Hidden tokens stop a reply at this many, or at the limit when it is higher.
+const HIDDEN_CAP: usize = 4096;
+
+/// The token limit of a reply. Only answer tokens count: not gpt-oss
+/// `analysis` messages or message headers, and not Qwen thinking.
+pub struct Limit {
+    max: usize,
+    answer: usize,
+    hidden: usize,
+    harmony: bool,
+    thinking: bool,
+    /// Whether the next token is part of the answer.
+    body: bool,
+}
+
+impl Limit {
+    pub fn new(max: usize, prompt: &str) -> Self {
+        let harmony = prompt.ends_with("<|start|>assistant");
+        let thinking = opens_thinking(prompt);
+        Self {
+            max,
+            answer: 0,
+            hidden: 0,
+            harmony,
+            thinking,
+            body: !harmony && !thinking,
+        }
+    }
+
+    /// Count one generated token; `text` is the whole reply including it.
+    /// True when the reply must stop.
+    pub fn push(&mut self, text: &str) -> bool {
+        if self.body {
+            self.answer += 1;
+        } else {
+            self.hidden += 1;
+        }
+        self.harmony = self.harmony || is_harmony(text);
+        if self.harmony {
+            let tail = text.rsplit("<|start|>").next().unwrap_or(text);
+            self.body = tail
+                .split_once("<|message|>")
+                .is_some_and(|(header, body)| {
+                    let (to, channel) = harmony_header(header);
+                    !body.contains("<|end|>") && (to.is_some() || channel != "analysis")
+                });
+        } else if self.thinking {
+            self.body = self.body || text.contains("</think>");
+        }
+        self.done()
+    }
+
+    pub fn done(&self) -> bool {
+        self.answer >= self.max || self.hidden >= self.max.max(HIDDEN_CAP)
+    }
+
+    /// The hidden tokens generated, if they stopped the reply with no answer.
+    pub fn no_answer(&self) -> Option<usize> {
+        (self.answer == 0 && self.hidden >= self.max.max(HIDDEN_CAP)).then_some(self.hidden)
+    }
+}
+
+/// The `functions.NAME` recipient and the channel of a harmony message header.
+fn harmony_header(header: &str) -> (Option<&str>, &str) {
+    let channel = header
+        .split_once("<|channel|>")
+        .map_or("", |c| c.1.split([' ', '<']).next().unwrap_or(""));
+    let to = header
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("to=functions."))
+        .map(|w| w.split('<').next().unwrap_or(w));
+    (to, channel)
+}
+
 /// gpt-oss replies use the harmony format: messages of
 /// `[<|start|>assistant][ to=functions.NAME]<|channel|>CHANNEL[ ...]<|message|>BODY[<|end|>]`.
 fn is_harmony(text: &str) -> bool {
@@ -215,13 +289,7 @@ fn parse_harmony(text: &str, done: bool) -> Reply {
             continue;
         };
         let body = body.split("<|end|>").next().unwrap_or("").trim();
-        let channel = header
-            .split_once("<|channel|>")
-            .map_or("", |c| c.1.split([' ', '<']).next().unwrap_or(""));
-        let to = header
-            .split_whitespace()
-            .find_map(|w| w.strip_prefix("to=functions."))
-            .map(|w| w.split('<').next().unwrap_or(w));
+        let (to, channel) = harmony_header(header);
         let push = |s: &mut String| {
             if !body.is_empty() {
                 if !s.is_empty() {
@@ -499,7 +567,8 @@ impl Engine {
         let mut queue = vec![sampler.sample(&logits)];
         let mut q = 0;
         let mut drafter = (self.auto && sampler.temperature <= 0.0).then(|| Auto::new(&ids));
-        while out.len() < max_tokens {
+        let mut limit = Limit::new(max_tokens, prompt);
+        while !limit.done() {
             let next = queue[q];
             q += 1;
             if self.stop.contains(&next) {
@@ -525,7 +594,7 @@ impl Engine {
                 s.finish = "stop";
                 break;
             }
-            if !on_text(&text) || out.len() == max_tokens {
+            if !on_text(&text) || limit.push(&text) {
                 break;
             }
             if q < queue.len() {
@@ -1469,6 +1538,73 @@ mod tests {
         assert_eq!(
             streamable("<|channel|>final<|message|>Hel", false),
             (String::new(), "Hel".into())
+        );
+    }
+
+    /// Feed `tokens` to a limit; the number of tokens at which it stopped.
+    fn stops_at<'a>(limit: &mut Limit, tokens: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+        let mut text = String::new();
+        tokens.into_iter().enumerate().find_map(|(i, t)| {
+            text.push_str(t);
+            limit.push(&text).then_some(i + 1)
+        })
+    }
+
+    #[test]
+    fn limit_skips_harmony_reasoning_and_headers() {
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        let head = ["<|channel|>", "analysis", "<|message|>"];
+        let analysis = head.into_iter().chain(std::iter::repeat_n("a", 5000));
+        let mut limit = Limit::new(2, prompt);
+        assert_eq!(stops_at(&mut limit, analysis), Some(4096));
+        assert_eq!(limit.no_answer(), Some(4096));
+
+        let tokens = [
+            "<|channel|>",
+            "analysis",
+            "<|message|>",
+            "a",
+            "b",
+            "<|end|>",
+            "<|start|>",
+            "assistant",
+            "<|channel|>",
+            "final",
+            "<|message|>",
+            "1",
+            "2",
+            "3",
+            "4",
+        ];
+        let mut limit = Limit::new(3, prompt);
+        assert_eq!(stops_at(&mut limit, tokens), Some(14));
+        assert_eq!(limit.no_answer(), None);
+
+        // A tool call counts whatever its channel, also with a raw prompt.
+        let call = [
+            "<|channel|>",
+            "analysis to=functions.f",
+            "<|message|>",
+            "{",
+            "}",
+        ];
+        assert_eq!(stops_at(&mut Limit::new(2, prompt), call), Some(5));
+        assert_eq!(stops_at(&mut Limit::new(1, ""), ["x"]), Some(1));
+        assert!(Limit::new(0, prompt).done());
+    }
+
+    #[test]
+    fn limit_counts_after_thinking() {
+        let tokens = ["a", "b", "</think>", "c", "d", "e"];
+        let mut limit = Limit::new(2, "<think>\n");
+        assert_eq!(stops_at(&mut limit, tokens), Some(5));
+        let mut limit = Limit::new(2, "<think>\n\n</think>\n\n");
+        assert_eq!(stops_at(&mut limit, tokens), Some(2));
+        // A limit above 4096 raises the safety stop.
+        let mut limit = Limit::new(5000, "<think>\n");
+        assert_eq!(
+            stops_at(&mut limit, std::iter::repeat_n("a", 6000)),
+            Some(5000)
         );
     }
 

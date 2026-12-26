@@ -201,12 +201,21 @@ and the page is in the job summary and the artifacts.
 
 The workflow file must be on `main`.
 
+Without a version, each machine builds the newest commit of `main`. It needs no tag and no release:
+
 ```bash
-gh workflow run release-benchmark.yml -f version=0.2.0-rc.1
+gh workflow run release-benchmark.yml
 gh run watch
 ```
 
-A candidate gets no pull request. After a run, check that EC2 shows no running `release-bench-*` machine.
+To use the files of a release or a candidate, name it:
+
+```bash
+gh workflow run release-benchmark.yml -f version=0.2.0-rc.1
+```
+
+A run on `main` or on a candidate opens no pull request. The page is in the job summary.
+After a run, check that EC2 shows no running `release-bench-*` machine.
 
 ## Run it by hand
 

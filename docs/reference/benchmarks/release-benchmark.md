@@ -7,12 +7,13 @@ To set it up or run it, see [the how-to](../../how-to/set-up-release-benchmarks.
 
 - Automatically after each release `vX.Y.0`.
 - By hand for a release candidate or any other release.
+- By hand for the newest commit of `main`, without a tag. The page shows it as `main-<commit>`.
 
 ## Engines
 
 | Engine | Version |
 |---|---|
-| New ThetaSpool | The benchmarked release, from its GitHub release archive |
+| New ThetaSpool | The benchmarked release, from its GitHub release archive, or built on the machine from `main` |
 | Previous ThetaSpool | The highest final release of an earlier minor or major version |
 | llama.cpp | The newest llama.cpp release at the start of the run |
 
@@ -51,6 +52,7 @@ Each model runs without and with its draft file. The `MODELS` table in
 
 - The text comes from the repository at the benchmarked tag.
 - The version number selects the question and the parts. A candidate and its final release get the same text.
+- All runs on `main` get the same parts. A part can change when its file changes.
 - Parts that are mostly tables or constants, or that hold control tokens, are not used.
 - The script puts each model's own chat format around the text, with Qwen thinking off and a fixed gpt-oss date.
 - Every engine gets these same bytes as a raw prompt. No engine adds its own template or a start token.

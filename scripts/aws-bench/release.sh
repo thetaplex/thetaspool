@@ -51,10 +51,17 @@ fi
 # Keeps partial results when the shutdown timer ends the run.
 while sleep 120; do upload; done &
 
-# The script from the workflow's commit, the prompts from the benchmarked tag.
+# The script from the workflow's commit, the prompts from the benchmarked tag or commit.
 git clone -q "https://github.com/$REPO" "$work/bench"
 git -C "$work/bench" checkout -q "$SHA"
-git clone -q --depth 1 --branch "v$VERSION" "https://github.com/$REPO" "$work/tag"
+case "$VERSION" in
+  main-*) # no release files: release_bench.py builds this commit
+    ln -s bench "$work/tag"
+    "${apt[@]}" install -yq build-essential
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+    export PATH="$HOME/.cargo/bin:$PATH" ;;
+  *) git clone -q --depth 1 --branch "v$VERSION" "https://github.com/$REPO" "$work/tag" ;;
+esac
 bench="$work/bench/scripts/release_bench.py"
 
 python3 "$bench" fetch --backend "$BACKEND" --version "$VERSION" --previous "$PREVIOUS" \

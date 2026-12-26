@@ -1,0 +1,117 @@
+# Release benchmark: definition
+
+What the release benchmark measures, and how. Each result page follows this definition.
+To set it up or run it, see [the how-to](../../how-to/set-up-release-benchmarks.md).
+
+## When it runs
+
+- Automatically after each release `vX.Y.0`.
+- By hand for a release candidate or any other release.
+
+## Engines
+
+| Engine | Version |
+|---|---|
+| New ThetaSpool | The benchmarked release, from its GitHub release archive |
+| Previous ThetaSpool | The highest final release of an earlier minor or major version |
+| llama.cpp | The newest llama.cpp release at the start of the run |
+
+- The script checks each ThetaSpool archive against `SHA256SUMS`.
+- A release candidate is never the previous release.
+- llama.cpp comes from its official release archive. If no archive suits the machine, the script builds the release tag.
+
+## Machines
+
+All machines are in `us-east-1`.
+
+| Backend | Machine | RAM | GPU |
+|---|---|---|---|
+| CPU | `c7gd.2xlarge` (Graviton3) | 16 GB | None |
+| CUDA | `g4dn.2xlarge` | 32 GB | NVIDIA T4, 16 GB |
+| Vulkan | `g4dn.2xlarge` | 32 GB | NVIDIA T4, 16 GB |
+
+## Models
+
+| Name | Model | Draft file | Prompts | Reply tokens |
+|---|---|---|---|---:|
+| `qwen4` | Qwen4-35B-A3B Q4_K_M | `mtp-Qwen4-35B-A3B-Q8_0.gguf` | short, medium, long | 128 |
+| `gpt` | gpt-oss-20b MXFP4 | `eagle3-gpt-oss-20b-Q8_0.gguf` | short, medium, long | 128 |
+| `flash` | Qwen3.8-Flash-Next Q4_K_M | `mtp-Qwen3.8-Flash-Next-Q4_0.gguf` | short | 64 |
+
+Each model runs without and with its draft file. The `MODELS` table in
+[`release_bench.py`](../../../scripts/release_bench.py) is the only place that names the draft files.
+
+## Prompts
+
+| Name | Tokens | Content | Task |
+|---|---:|---|---|
+| short | About 40 | One of 8 fixed questions | Explain in detail |
+| medium | About 1,000 | About 4,000 characters of a docs page | Summarize in detail |
+| long | About 4,000 | About 14,000 characters of a Rust source file | Explain and review the code |
+
+- The text comes from the repository at the benchmarked tag.
+- The version number selects the question and the parts. A candidate and its final release get the same text.
+- Parts that are mostly tables or constants, or that hold control tokens, are not used.
+- The script puts each model's own chat format around the text, with Qwen thinking off and a fixed gpt-oss date.
+- Every engine gets these same bytes as a raw prompt. No engine adds its own template or a start token.
+- Token counts differ between models. The result page shows each count.
+- The raw JSON holds the exact prompt texts.
+
+## Runs
+
+- Each case runs 3 times with each engine. A case is a model, with or without drafts, and a prompt.
+- The order of the engines rotates between rounds.
+- Each run is a new process. It decodes greedily.
+- A run stops after 10 minutes.
+- Engines use their own defaults for threads, memory and GPU offload.
+- llama.cpp on the CPU runs with `-ngl 0 --no-repack`, because repacking does not fit the larger models in 16 GB.
+- ThetaSpool 0.1.x has no `--ignore-eos`, so its reply can be shorter. The page shows the real token count.
+
+Without drafts, llama.cpp runs `llama-completion`. With drafts, it runs `llama-server`,
+because `llama-completion` has no speculative decoding.
+
+## Cold and warm
+
+| Row | Before each run |
+|---|---|
+| `cold` (short prompt) | `sync`, then drop the file cache |
+| `warm` (medium and long prompts) | Read the model files into the file cache |
+| `partly cached` (medium and long prompts) | Nothing. The files were read once at the start of the case |
+
+- `cache not emptied` marks a short run where the script could not drop the file cache.
+- `qwen4` is larger than the file cache on all machines, so reading it before each run would not cache more.
+- Never compare a cold row with a warm row.
+
+## What is measured
+
+| Metric | Method |
+|---|---|
+| Prompt and reply speed | The engine's own timing line or response |
+| Time to first token | Wall clock from the start of the process to the first byte of generated text |
+| Peak memory | Maximum resident set size from the operating system (`wait4`), for all engines |
+| Peak GPU memory | The highest `nvidia-smi` sample during the run, 5 samples a second |
+
+- Time to first token includes the model load. All engines print special tokens, so hidden reasoning does not delay it.
+- For `llama-server`, the clock also starts at the server process. The text arrives through HTTP on the same machine.
+- Resident set size includes mapped model file pages that are in memory.
+- ThetaSpool reply speed is corrected for the first token, as in `scripts/cpu_compare.py`.
+
+## Rules
+
+- Each cell shows the median, the lowest and the highest run.
+- A difference below 3% is a tie.
+- A speed or time to first token more than 5% worse than the previous release is a regression.
+- The prompt speed of a short prompt never counts as a regression, because it can include a part of the model load. Time to first token covers both.
+- Regressions are first on the page. They do not fail the job.
+
+## Cells without a number
+
+| Text | Meaning |
+|---|---|
+| `failed` | The engine stopped with an error |
+| `failed: wrong backend` | The output does not confirm the wanted backend |
+| `timed out` | The run took more than 10 minutes |
+| `not supported` | The engine cannot use the draft file |
+| `not run` | The benchmark stopped before this run |
+
+ThetaSpool supports a draft file when the run loads and prints a `drafts accepted` line.

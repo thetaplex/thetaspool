@@ -1,5 +1,7 @@
 # Benchmarks: summary
 
+For each minor release, see the [release benchmark definition](release-benchmark.md) and its dated result pages.
+
 One fresh run of every Qwen4-35B-A3B configuration on 2026-12-10 (the T4 on 2026-12-13), same prompt,
 default settings. Tokens per second, greedy decoding. gpt-oss results are in
 the dated pages ([Graviton3](2026-12-09-aws-graviton3.md),

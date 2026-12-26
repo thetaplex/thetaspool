@@ -157,6 +157,10 @@ powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z -Model gp
 
    The ThetaSpool PR for `X.Y.Z` must show `MERGED`. If it stays open, check its checks with `gh pr checks <number> --repo thetaplex/homebrew-tap`.
 
+The release `vX.Y.0` also starts the [release benchmark](../reference/benchmarks/release-benchmark.md).
+It opens a pull request with the results. Before that, you can run it on a candidate:
+[set up and run the release benchmark](set-up-release-benchmarks.md).
+
 ## 6. After release
 
 1. On the Mac, check the Homebrew install:

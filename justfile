@@ -24,6 +24,7 @@ check:
     cargo check --target x86_64-pc-windows-msvc
     cargo check --features cuda,vulkan --target x86_64-pc-windows-msvc
     cargo check --features vulkan --target aarch64-pc-windows-msvc
+    python3 -B scripts/release_bench.py --self-test
 
 # Compile the Vulkan shaders to the checked-in SPIR-V (needs glslangValidator)
 shaders:
@@ -41,3 +42,7 @@ bench:
 # Expert streaming throughput with random routing (no compute)
 bench-io model budget="3":
     cargo run --release -- bench-io {{model}} --budget-gb {{budget}}
+
+# Release benchmark by hand (docs/how-to/set-up-release-benchmarks.md): just bench-release run --backend cpu ...
+bench-release *args:
+    python3 -B scripts/release_bench.py {{args}}

@@ -22,6 +22,7 @@ ALLOW=(
   "trunk lock failed "      # src/main.rs:592 open_model
   "trunk not kept in RAM"   # src/main.rs:595 open_model
   "loaded in "              # src/main.rs:677 run
+  "first token "            # src/main.rs first_line, run
   "prefill "                # src/main.rs:755 run
   "drafts accepted "        # src/main.rs:747 run (only with MTP)
   "cuda: "                  # src/cuda/mod.rs:354, 425 (builds with --features cuda)

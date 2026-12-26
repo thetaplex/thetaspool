@@ -36,7 +36,7 @@ on:
 permissions:
   contents: read
 
-# One run at a time, so that a run never waits for the GPU quota of the account.
+# One run at a time: its two GPU machines need 8 vCPUs, the GPU quota of the account.
 concurrency:
   group: release-benchmark
   cancel-in-progress: false
@@ -149,7 +149,6 @@ jobs:
       id-token: write
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         backend: [cuda, vulkan]
     env: *bench-env

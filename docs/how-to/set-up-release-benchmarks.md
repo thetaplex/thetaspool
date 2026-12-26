@@ -6,7 +6,7 @@ and how to run it. Replace each `<PLACEHOLDER>`. Do not commit the real values.
 ## Prerequisites
 
 - An AWS account with administrator rights, in `us-east-1`.
-- Quota for 4 vCPUs of G instances and 8 vCPUs of standard instances.
+- Quota for 8 vCPUs of G instances (CUDA and Vulkan run at the same time) and 8 vCPUs of standard instances.
 - Admin rights on the GitHub repository.
 
 ## 1. S3 bucket

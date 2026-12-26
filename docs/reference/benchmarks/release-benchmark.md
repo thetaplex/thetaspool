@@ -34,7 +34,7 @@ All machines are in `us-east-1`.
 
 | Name | Model | Draft file | Prompts | Reply tokens |
 |---|---|---|---|---:|
-| `qwen4` | Qwen4-35B-A3B Q4_K_M | `mtp-Qwen4-35B-A3B-Q4_0.gguf` | short, medium, long | 128 |
+| `qwen4` | Qwen4-35B-A3B Q4_K_M | `mtp-Qwen4-35B-A3B-Q8_0.gguf` | short, medium, long | 128 |
 | `gpt` | gpt-oss-20b MXFP4 | `eagle3-gpt-oss-20b-Q8_0.gguf` | short, medium, long | 128 |
 | `flash` | Qwen3.8-Flash-Next Q4_K_M | `mtp-Qwen3.8-Flash-Next-Q4_0.gguf` | short | 64 |
 

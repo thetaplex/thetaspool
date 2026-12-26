@@ -61,7 +61,7 @@ GPT_CHAT = ("<|start|>system<|message|>You are ChatGPT, a large language model t
 # s3: folder in the bucket. draft: (kind, file); kind is "mtp" or "eagle3".
 MODELS = {
     "qwen4": {"s3": "qwen4", "gguf": "Qwen4-35B-A3B-Q4_K_M*.gguf",
-              "draft": ("mtp", "mtp-Qwen4-35B-A3B-Q4_0.gguf"),
+              "draft": ("mtp", "mtp-Qwen4-35B-A3B-Q8_0.gguf"),
               "sizes": ("short", "medium", "long"), "reply": 128, "chat": QWEN4_CHAT},
     "gpt": {"s3": "oss20", "gguf": "gpt-oss-20b-MXFP4*.gguf",
             "draft": ("eagle3", "eagle3-gpt-oss-20b-Q8_0.gguf"),

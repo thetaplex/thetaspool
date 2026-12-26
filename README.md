@@ -55,11 +55,7 @@ Windows (PowerShell):
 irm https://github.com/thetaplex/thetaspool/releases/latest/download/install.ps1 | iex
 ```
 
-Windows (winget):
-
-```powershell
-winget install ThetaPlex.ThetaSpool
-```
+Windows (winget): planned, not available yet.
 
 Build from source: see [CONTRIBUTING.md](CONTRIBUTING.md).
 

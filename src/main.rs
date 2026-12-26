@@ -31,7 +31,8 @@ const USAGE: &str = "usage:
 or a short name from ~/.thetaspool/config.yaml (by default qwen4,
 flash, gpt) in ~/.thetaspool/models/<name>
 ($THETASPOOL_MODELS) or the Hugging Face cache. MTP is off unless you pass
---mtp (or --mtp FILE). --ignore-eos is for benchmarks: run writes exactly -n
+--mtp (or --mtp FILE): an MTP block for Qwen, an EAGLE-3 model for gpt-oss
+(on the CPU or Metal). --ignore-eos is for benchmarks: run writes exactly -n
 tokens and never picks an end token.";
 
 struct Args {
@@ -589,13 +590,18 @@ fn peak_rss() -> Option<u64> {
 
 /// `greedy`: the command picks top tokens, so a split head pays.
 fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
-    // A bare `--mtp`: the mtp-*.gguf next to the model's files.
+    // A bare `--mtp`: the draft file next to the model's files.
     let mtp = match a.flags.get("mtp").map(String::as_str) {
         None => None,
-        Some("") => Some(
-            thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?)
-                .ok_or_else(|| std::io::Error::other("--mtp: no mtp-*.gguf next to the model"))?,
-        ),
+        Some("") => {
+            let shards = thetaspool::gguf::resolve(path)?;
+            let first = shards
+                .first()
+                .ok_or_else(|| std::io::Error::other("no model .gguf"))?;
+            let (meta, _) = thetaspool::gguf::read_header(first, 0)?;
+            let arch = meta.get("general.architecture").and_then(|v| v.as_str());
+            Some(thetaspool::gguf::find_mtp(&shards, arch.unwrap_or(""))?)
+        }
         Some(f) => Some(PathBuf::from(f)),
     };
     let (mtp, io) = (mtp.as_deref(), a.get("io-threads", 16));

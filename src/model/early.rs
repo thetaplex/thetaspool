@@ -1,5 +1,5 @@
-//! Expert reads ahead of the router, in one-token CPU and Metal passes of the
-//! Qwen path, and in its Metal prompt passes (`guess_prompt`).
+//! Expert reads ahead of the router, in one-token CPU passes and all Metal
+//! passes of the Qwen path (a prompt's: `guess_prompt`).
 //!
 //! A layer's experts are read once its router has run, and the layer waits for
 //! them. A guess lets the read start earlier: after the router of the layer
@@ -85,7 +85,7 @@ impl Default for Early {
 }
 
 impl Early {
-    /// A one-token CPU pass begins: decide whether it guesses, and return the
+    /// A reply pass begins: decide whether it guesses, and return the
     /// threads it computes on (`usize::MAX`: all).
     pub(super) fn begin_pass(&self) -> usize {
         if !self.on {
@@ -156,26 +156,33 @@ pub(super) fn drift(last: &[Vec<f32>], l: usize, x: &[f32]) -> Option<Vec<f32>> 
 
 impl Model {
     /// Read ahead the experts that the router of `layer` chooses for the
-    /// input that `x` makes, if it makes one.
-    pub(super) fn read_ahead(&self, layer: usize, x: impl FnOnce() -> Option<Vec<f32>>) {
+    /// inputs that `xs` makes, one a token, if it makes them.
+    pub(super) fn read_ahead(&self, layer: usize, xs: impl FnOnce() -> Option<Vec<Vec<f32>>>) {
         let k = self.cfg.top_k;
         let ids = timed(". predict math", || {
             let gate = format!("blk.{layer}.ffn_gate_inp.weight");
-            let x = x()?;
+            let xs = xs()?;
             // On the CPU on Metal too: `mm` would submit GPU work.
             let lg = match self.backend() {
-                "metal" => self.m(&gate).matmul(&[&x]),
-                _ => self.mm(&gate, &[x]),
+                "metal" => self
+                    .m(&gate)
+                    .matmul(&xs.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+                _ => self.mm(&gate, &xs),
+            };
+            let mut all = vec![];
+            for lg in &lg {
+                let mut ids = route(lg, k).0;
+                ids.sort_unstable_by(|&a, &b| lg[b].total_cmp(&lg[a]));
+                ids.truncate((k / 2).max(1));
+                all.extend(ids);
             }
-            .remove(0);
-            let mut ids = route(&lg, k).0;
-            ids.sort_unstable_by(|&a, &b| lg[b].total_cmp(&lg[a]));
-            ids.truncate((k / 2).max(1));
-            Some(ids)
+            all.sort_unstable();
+            all.dedup();
+            Some((all, 2 * k * xs.len()))
         });
-        if let Some(ids) = ids {
+        if let Some((ids, cap)) = ids {
             timed(". predict cache", || {
-                self.experts.read_ahead(layer, &ids, 2 * k)
+                self.experts.read_ahead(layer, &ids, cap)
             });
         }
     }

@@ -28,8 +28,8 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
 | `--think` | off | Let the model think (default: empty think block) |
 | `--ignore-eos` | off | Meant for benchmarks: never pick an end token, so the reply has exactly `-n` tokens |
-| `--mtp [FILE]` | off | Turn on MTP drafting with the model's draft block: alone, it finds the `mtp-*.gguf` next to the model; with FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`). |
-| `--draft N` | 3 with `--mtp`, else 0 | The maximum number of tokens drafted per step. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right. `--draft 0` turns drafting off. Output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
+| `--mtp [FILE]` | off | Turn on drafting with the model's draft model. Alone, it finds the file next to the model: `mtp-*.gguf` for Qwen4, `eagle3-*.gguf` for gpt-oss. With FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`, for gpt-oss-20b: `eagle3-gpt-oss-20b-Q8_0.gguf`). gpt-oss drafts run on the CPU and on Metal. With CUDA or Vulkan, add `--cpu`. |
+| `--draft N` | 3 with `--mtp`, else 0 | The maximum number of tokens drafted per step. A step drafts fewer tokens when the draft model is not sure, below 60% that all of them are right. `--draft 0` turns drafting off. On Metal, 4 or more is much slower than 3. Output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
 
 Writes the generated text to stdout and statistics to stderr.
 
@@ -82,7 +82,7 @@ Print the token ids of `TEXT` and their decoding.
 
 ## `thetaspool pull <name>`
 
-Download a model by short name from the [config file](#config-file), including its MTP file if it has one.
+Download a model by short name from the [config file](#config-file), including its draft model file if it has one.
 Files are saved as plain GGUF files in `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to store models in another folder.
 
@@ -119,7 +119,7 @@ models:
 | name (the key) | yes | A free label that you can change. It is what you type, and the model folder name |
 | `repo` | yes | Hugging Face repo, `owner/name` |
 | `quant` | yes | Text in the file names of the quantization. Case does not matter |
-| `mtp` | no | MTP draft file: a file name or a path in the repo, ending in `.gguf` |
+| `mtp` | no | Draft model file (MTP for Qwen4, EAGLE-3 for gpt-oss): a file name or a path in the repo, ending in `.gguf` |
 | `size_gb` | no | Download size that `list` shows |
 
 - A name and each half of `repo` use letters, digits, `.`, `_` and `-`. They do not start with `.` or `-`.

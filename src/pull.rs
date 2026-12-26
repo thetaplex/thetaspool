@@ -204,8 +204,22 @@ pub fn check_space(need: u64, free: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// The entry to download: without its draft model file unless `mtp` asks for it.
+fn wanted(entry: &Entry, mtp: bool) -> io::Result<Entry> {
+    if mtp && entry.mtp.is_none() {
+        return Err(err(format!(
+            "{0}: no draft model file; add `mtp:` to {0} in the config file",
+            entry.name
+        )));
+    }
+    let mut e = entry.clone();
+    e.mtp = e.mtp.filter(|_| mtp);
+    Ok(e)
+}
+
 /// Pull a tested model by short name into `~/.thetaspool/models/<name>` (`$THETASPOOL_MODELS`).
-pub fn pull(name: &str) -> io::Result<()> {
+/// `mtp` adds its draft model file.
+pub fn pull(name: &str, mtp: bool) -> io::Result<()> {
     let models = registry::load_or_create()?;
     let entry = registry::find(&models, name).ok_or_else(|| {
         let known = models
@@ -216,6 +230,7 @@ pub fn pull(name: &str) -> io::Result<()> {
         let file = registry::config_path().map_or(String::new(), |p| p.display().to_string());
         err(format!("unknown model {name}; known: {known} (see {file})"))
     })?;
+    let entry = &wanted(entry, mtp)?;
     // From here on, the name as the config writes it, not as typed.
     let name = entry.name.as_str();
     if !curl_available() {
@@ -236,6 +251,11 @@ pub fn pull(name: &str) -> io::Result<()> {
             "no files in {} match {} ({})",
             entry.repo, entry.name, entry.quant
         )));
+    }
+    if let Some(m) = &entry.mtp
+        && !selected.iter().any(|f| f.name == *m || local_name(f) == m)
+    {
+        return Err(err(format!("no file {m} in {}", entry.repo)));
     }
 
     if let Some((owner, repo_name)) = entry.repo.split_once('/')
@@ -647,7 +667,7 @@ mod tests {
         let saved = ["HOME", "USERPROFILE"].map(|k| (k, std::env::var_os(k)));
         // Safety: guarded by ENV_LOCK.
         unsafe { saved.iter().for_each(|(k, _)| std::env::set_var(k, &home)) };
-        let msg = pull("llama-9").unwrap_err().to_string();
+        let msg = pull("llama-9", false).unwrap_err().to_string();
         // Safety: restore the variables saved above.
         unsafe {
             for (k, v) in saved {
@@ -881,7 +901,7 @@ mod tests {
         let part_a = part_path(&final_a);
 
         // (a) Fresh pull downloads the file, into the folder the config names.
-        pull("GPT").unwrap();
+        pull("GPT", false).unwrap();
         let folders: Vec<_> = std::fs::read_dir(&models_a)
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -895,20 +915,20 @@ mod tests {
         std::fs::remove_file(&final_a).unwrap();
         std::fs::write(&part_a, &payload[..payload.len() / 2]).unwrap();
         saw_range.store(false, Ordering::SeqCst);
-        pull("gpt").unwrap();
+        pull("gpt", false).unwrap();
         assert!(saw_range.load(Ordering::SeqCst), "expected Range request");
         assert_eq!(std::fs::read(&final_a).unwrap(), payload);
         assert!(!part_a.exists());
         assert_eq!(file_reqs.load(Ordering::SeqCst), 2);
 
         // (c) Second pull makes no file request (only metadata).
-        pull("gpt").unwrap();
+        pull("gpt", false).unwrap();
         assert_eq!(file_reqs.load(Ordering::SeqCst), 2);
 
         // (d) Corrupt bytes trigger checksum mismatch and delete .part without leaving final file.
         corrupt.store(true, Ordering::SeqCst);
         env.set("THETASPOOL_MODELS", &models_d);
-        let msg = pull("gpt").unwrap_err().to_string();
+        let msg = pull("gpt", false).unwrap_err().to_string();
         assert!(msg.contains("checksum mismatch"), "unexpected error: {msg}");
         let final_d = models_d.join("gpt").join("gpt-oss-20b-MXFP4.gguf");
         assert!(!final_d.exists());
@@ -924,15 +944,36 @@ mod tests {
         std::fs::write(snap_dir.join("gpt-oss-20b-MXFP4.gguf"), &payload).unwrap();
         env.set("THETASPOOL_MODELS", &models_e);
         let reqs_before = file_reqs.load(Ordering::SeqCst);
-        pull("gpt").unwrap();
+        pull("gpt", false).unwrap();
         assert_eq!(file_reqs.load(Ordering::SeqCst), reqs_before);
         assert!(!models_e.join("gpt").exists());
 
         // (f) Non-200 metadata response reports HTTP status and URL.
         fail_meta.store(true, Ordering::SeqCst);
-        let msg = pull("gpt").unwrap_err().to_string();
+        let msg = pull("gpt", false).unwrap_err().to_string();
         assert!(msg.contains("HTTP 404"), "unexpected error: {msg}");
         assert!(msg.contains(&endpoint), "missing URL in error: {msg}");
+    }
+
+    #[test]
+    fn pull_gets_the_draft_file_only_with_mtp() {
+        let models = registry::defaults();
+        let mut e = registry::find(&models, "gpt").unwrap().clone();
+        let file = |name: &str| RemoteFile {
+            name: name.into(),
+            size: 1,
+            sha256: None,
+        };
+        let files = [
+            file("gpt-oss-20b-MXFP4.gguf"),
+            file("eagle3-gpt-oss-20b-Q8_0.gguf"),
+        ];
+        assert_eq!(select(&wanted(&e, false).unwrap(), &files), files[..1]);
+        assert_eq!(select(&wanted(&e, true).unwrap(), &files), files);
+        e.mtp = None;
+        assert!(wanted(&e, false).is_ok());
+        let msg = wanted(&e, true).unwrap_err().to_string();
+        assert!(msg.contains("gpt") && msg.contains("`mtp:`"), "{msg}");
     }
 
     #[test]

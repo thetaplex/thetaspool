@@ -80,9 +80,11 @@ partial download, since it reads only headers.
 
 Print the token ids of `TEXT` and their decoding.
 
-## `thetaspool pull <name>`
+## `thetaspool pull <name> [--mtp]`
 
-Download a model by short name from the [config file](#config-file), including its draft model file if it has one.
+Download a model by short name from the [config file](#config-file).
+`--mtp` also downloads its draft model file. If the model is already in the models folder, only the draft file is downloaded.
+Without `--mtp`, `pull` neither downloads nor deletes a draft file.
 Files are saved as plain GGUF files in `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to store models in another folder.
 
@@ -97,7 +99,7 @@ Before renaming `.part` to the final name, `pull` checks the file's size and SHA
 ## `thetaspool list`
 
 Print one line for each short name in the [config file](#config-file), in file order.
-Each line shows the short name, the Hugging Face repo, the download size in GB, and the local path if present.
+Each line shows the short name, the Hugging Face repo, the download size in GB without the draft file, and the local path if present.
 An unknown size shows as `-`.
 
 ## Config file
@@ -111,7 +113,7 @@ models:
     repo: ggml-org/Qwen4-35B-A3B-GGUF
     quant: Q4_K_M
     mtp: mtp-Qwen4-35B-A3B-Q8_0.gguf
-    size_gb: 34.9
+    size_gb: 32.9
 ```
 
 | Field | Required | Meaning |
@@ -120,7 +122,7 @@ models:
 | `repo` | yes | Hugging Face repo, `owner/name` |
 | `quant` | yes | Text in the file names of the quantization. Case does not matter |
 | `mtp` | no | Draft model file (MTP for Qwen4, EAGLE-3 for gpt-oss): a file name or a path in the repo, ending in `.gguf` |
-| `size_gb` | no | Download size that `list` shows |
+| `size_gb` | no | Download size that `list` shows, without the draft model file |
 
 - A name and each half of `repo` use letters, digits, `.`, `_` and `-`. They do not start with `.` or `-`.
 - A typed name matches in any case. The folder uses the name as the file writes it.

@@ -6,20 +6,22 @@
 #   repo:     Hugging Face repo, `owner/name` (required)
 #   quant:    text in the file names of the quantization to use (required)
 #   mtp:      draft model file in the repo (optional): MTP for Qwen,
-#             EAGLE-3 for gpt-oss
-#   size_gb:  download size that `list` shows (optional)
+#             EAGLE-3 for gpt-oss. `pull <name> --mtp` gets it
+#   size_gb:  download size that `list` shows, without the draft model
+#             file (optional)
 models:
   qwen4:
     repo: ggml-org/Qwen4-35B-A3B-GGUF
     quant: Q4_K_M
     mtp: mtp-Qwen4-35B-A3B-Q8_0.gguf
-    size_gb: 34.9
+    size_gb: 32.9
   flash:
     repo: bartowski/Qwen3.8-Flash-Next-GGUF
     quant: Q4_K_M
+    mtp: mtp-Qwen3.8-Flash-Next-Q4_0.gguf
     size_gb: 119.6
   gpt:
     repo: ggml-org/gpt-oss-20b-GGUF
     quant: MXFP4
     mtp: eagle3-gpt-oss-20b-Q8_0.gguf
-    size_gb: 13.0
+    size_gb: 12.1

@@ -8,7 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
-- `--mtp` drafts for gpt-oss with an EAGLE-3 model (`eagle3-*.gguf`), on the CPU and Metal. Greedy text is unchanged. On Metal (M3 Pro), the gain depends on the prompt and is often zero. `pull gpt` gets the file (0.9 GB). An existing `config.yaml` needs the new `mtp` line (ADR 38).
+- `--mtp` drafts for gpt-oss with an EAGLE-3 model (`eagle3-*.gguf`), on the CPU and Metal. Greedy text is unchanged. On Metal (M3 Pro), the gain depends on the prompt and is often zero. `pull gpt --mtp` gets the file (0.9 GB). An existing `config.yaml` needs the new `mtp` line (ADR 38).
 - The short names and their details are in `~/.thetaspool/config.yaml`. You can add, change or remove models. `pull` and `list` write this file when it is absent. See the [config file](docs/reference/cli.md#config-file) and ADR 37.
 - A release benchmark compares each `vX.Y.0` with the previous release and llama.cpp on AWS. See the [definition](docs/reference/benchmarks/release-benchmark.md).
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
@@ -17,6 +17,7 @@ All notable changes are recorded here. The format follows
 ### Changed
 
 - `--mtp` on Metal is about 10% faster when experts stream from the SSD. It reads experts ahead of the router and no longer computes unused rows.
+- **Breaking:** `pull` downloads the draft model file only with `--mtp`. Before, `pull qwen4` always got the MTP file. `pull flash --mtp` now gets one too.
 - **Breaking:** the default short name `flash` replaces `qwen3.8-flash-next`. The old name no longer works unless you put it in `config.yaml`.
   - Rename the folder `~/.thetaspool/models/qwen3.8-flash-next` to `flash`, or use the old name in `config.yaml`. If you do neither, `pull` downloads the model again.
   - If the service used the old name, run `thetaspool service install flash` again.

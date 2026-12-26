@@ -91,7 +91,7 @@ CONTROL_RE = re.compile(r"<\||</?think>|</?tool_")
 UNSUPPORTED_RE = re.compile(
     r"no MTP block|unsupported (model )?architecture|unknown (model )?architecture|"
     r"speculative decoding (is |was )?not (initialized|supported)|failed to initialize speculative|"
-    r"failed to load draft|unknown speculative|drafts do not run on", re.I)
+    r"failed to load draft|unknown speculative|drafts do not run on|unsupported ggml type", re.I)
 DRAFTS_RE = re.compile(r"drafts accepted (\d+)/(\d+)")
 BACKEND_RE = re.compile(r"^backend: (\w+)", re.M)
 BUFFER_RE = re.compile(r"\b(CUDA|Vulkan|Metal)\d*\s+(?:\w+\s+)?model buffer size")
@@ -605,7 +605,10 @@ def render(results):
                 new = values(g.get("new", []), key)
                 worse, vs_previous = compare(new, values(g.get("previous", []), key), lower)
                 _, vs_llama = compare(new, values(g.get("llama", []), key), lower)
-                if counts and worse is not None and worse > REGRESSION:
+                # A short prompt's speed depends on how much of the model load runs during the prompt:
+                # time to first token covers both.
+                loads = key == "prompt_tps" and case[2] == "short"
+                if counts and not loads and worse is not None and worse > REGRESSION:
                     regressions.append(f"- {backend}, {case_label(*case)} ({cache}): {title.split(' (')[0].lower()} "
                                        f"is {vs_previous} than {previous}.")
                 body.append(f"| {case_label(*case)} | {cache} | "
@@ -823,6 +826,8 @@ def self_test():
     assert judge_run("cpu", "new", {**done, "exit": 1, "stderr": "out of memory"}, ("mtp", "f"))["status"] == "failed"
     no_eagle = {**done, "exit": 1, "stderr": "EAGLE-3 drafts do not run on cuda yet: add --cpu, or leave out --mtp"}
     assert judge_run("cuda", "new", no_eagle, ("eagle3", "f"))["status"] == "not supported"
+    old_eagle = {**done, "exit": 1, "stderr": "error: d2t: unsupported ggml type Other(27)"}  # 0.1.4
+    assert judge_run("cpu", "previous", old_eagle, ("eagle3", "f"))["status"] == "not supported"
     assert judge_run("cpu", "new", {**done, "timed_out": True}, None)["status"] == "timed out"
     host_only = "CUDA_Host model buffer size = 1 MiB"
     assert not BUFFER_RE.findall(host_only) and BUFFER_RE.findall("Vulkan0 model buffer size = 1") == ["Vulkan"]
@@ -888,9 +893,11 @@ def self_test():
         results[0]["runs"] = [r for r in results[0]["runs"] if r["model"] != "flash"]
         for r in results[0]["runs"]:
             if r["engine"] == "previous" and r["model"] == "qwen4" and r["draft"] is None:
-                r.update(status="ok", reply_tps=20.0, prompt_tps=100.0, ttft_s=None)
+                r.update(status="ok", reply_tps=20.0, prompt_tps=1e6, ttft_s=None)
         page = render(results[:1])
         assert "not run" in page and "reply speed is 50% worse than 0.1.4" in page, page[:600]
+        slow = [line for line in page.splitlines() if "prompt speed is" in line]
+        assert any("medium" in line for line in slow) and not any("short" in line for line in slow), slow
 
 
 def main(argv=None):

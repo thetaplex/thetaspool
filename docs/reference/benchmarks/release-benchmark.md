@@ -101,6 +101,7 @@ because `llama-completion` has no speculative decoding.
 - Each cell shows the median, the lowest and the highest run.
 - A difference below 3% is a tie.
 - A speed or time to first token more than 5% worse than the previous release is a regression.
+- The prompt speed of a short prompt never counts as a regression, because it can include a part of the model load. Time to first token covers both.
 - Regressions are first on the page. They do not fail the job.
 
 ## Cells without a number

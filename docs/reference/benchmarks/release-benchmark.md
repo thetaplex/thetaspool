@@ -28,8 +28,11 @@ All machines are in `us-east-1`.
 | Backend | Machine | RAM | GPU |
 |---|---|---|---|
 | CPU | `c7gd.2xlarge` (Graviton3) | 16 GB | None |
-| CUDA | `g4dn.2xlarge` | 32 GB | NVIDIA T4, 16 GB |
-| Vulkan | `g4dn.2xlarge` | 32 GB | NVIDIA T4, 16 GB |
+| CUDA | `g4dn.xlarge` | 16 GB | NVIDIA T4, 16 GB |
+| Vulkan | `g4dn.xlarge` | 16 GB | NVIDIA T4, 16 GB |
+
+- All machines have 16 GB of RAM, because ThetaSpool is made for models that are larger than the RAM.
+- The models are on the machine's own SSD. The script copies one model from S3, runs all its cases, and deletes it before the next model.
 
 ## Models
 

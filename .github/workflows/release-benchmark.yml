@@ -36,7 +36,7 @@ on:
 permissions:
   contents: read
 
-# One run at a time: the account allows one T4.
+# One run at a time, so that a run never waits for the GPU quota of the account.
 concurrency:
   group: release-benchmark
   cancel-in-progress: false

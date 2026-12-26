@@ -6,7 +6,8 @@ use std::process::Command;
 
 const PROMPT: &str = "Explain SSD wear levelling in two sentences.";
 
-fn check(model: &str, expected: &str) {
+/// `prompt`: the prompt options of `run`.
+fn check(model: &str, prompt: &[&str], expected: &str) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/models/");
     let path = format!("{dir}{model}");
     assert!(
@@ -16,7 +17,8 @@ fn check(model: &str, expected: &str) {
     for backend in [&["--cpu"][..], &[]] {
         let out = Command::new(env!("CARGO_BIN_EXE_thetaspool"))
             // The gpt-oss reference includes channel markers hidden by default.
-            .args(["run", &path, "-p", PROMPT, "-n", "16", "--raw-output"])
+            .args(["run", &path, "-n", "16", "--raw-output"])
+            .args(prompt)
             .args(backend)
             .output()
             .unwrap();
@@ -36,6 +38,7 @@ fn qwen4_matches_reference() {
     // from the reference continuation; compare up to that point.
     check(
         "qwen4-35b-a3b",
+        &["-p", PROMPT],
         "SSD wear levelling is a technique used by the SSD",
     );
 }
@@ -43,8 +46,18 @@ fn qwen4_matches_reference() {
 #[test]
 #[ignore = "needs models/gpt-oss-20b"]
 fn gpt_oss_matches_reference() {
+    // The chat template puts today's date in the prompt, and the date changes
+    // the reply. So this is the template's text with a fixed date.
+    let prompt = format!(
+        "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n\
+         Knowledge cutoff: 2024-06\nCurrent date: 2026-12-25\n\nReasoning: medium\n\n\
+         # Valid channels: analysis, commentary, final. \
+         Channel must be included for every message.<|end|>\
+         <|start|>user<|message|>{PROMPT}<|end|><|start|>assistant"
+    );
     check(
         "gpt-oss-20b",
+        &["--raw", "-p", &prompt],
         "<|channel|>analysis<|message|>The user asks: \"Explain SSD wear levelling in two sentences",
     );
 }

@@ -102,7 +102,7 @@ scripts/smoke.sh vX.Y.Z-rc.1 gpt
 powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z-rc.1 -Model gpt
 ```
 
-The `winget` check prints `SKIP` unless the setting is on. Once, in an admin shell, run:
+winget support is planned. The `winget` check tests the manifests locally. It prints `SKIP` unless the setting is on. Once, in an admin shell, run:
 
 ```powershell
 winget settings --enable LocalManifestFiles
@@ -171,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z -Model gp
    thetaspool service status
    ```
 
-3. Winget:
+3. Winget (planned, `winget install` does not work until Microsoft accepts the first PR):
    1. Fill the manifests in `packaging/winget/` with the new version and the hashes from the release's `SHA256SUMS`. See `packaging/README.md`.
    2. Validate: `winget validate <manifest folder>`.
    3. Open the PR to `microsoft/winget-pkgs` from the `thetaplex` fork. `packaging/README.md` covers the submit step.

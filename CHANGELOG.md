@@ -91,7 +91,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
-- Prebuilt binaries for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64 and arm64, with `SHA256SUMS`. Linux and Windows binaries include CUDA and Vulkan. Install with Homebrew, `install.sh`, `install.ps1` or winget ([ADR 21](docs/adr/0021-prebuilt-binaries-registry-and-service.md)).
+- Prebuilt binaries for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64 and arm64, with `SHA256SUMS`. Linux and Windows binaries include CUDA and Vulkan. Install with Homebrew, `install.sh` or `install.ps1`. winget support is planned ([ADR 21](docs/adr/0021-prebuilt-binaries-registry-and-service.md)).
 - Release archives have GitHub build provenance attestations (`gh attestation verify <file> -R thetaplex/thetaspool`).
 - `thetaspool pull <name>` downloads a tested model (`qwen4`, `qwen3.8-flash-next`, `gpt-oss-20b`) into `~/.thetaspool/models/<name>` (`THETASPOOL_MODELS`), with resume and SHA-256 checks. A copy already in the Hugging Face cache is used, not downloaded again.
 - Short model names work in every command; `qwen4` turns on `--mtp auto`. `thetaspool list` shows them.

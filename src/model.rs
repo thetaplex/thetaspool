@@ -2333,7 +2333,9 @@ impl Model {
         });
         // After the requested reads, the guess for the next layer.
         if early && layer + 1 < c.layers && self.early.active() {
-            self.read_ahead(layer + 1, || early::drift(inputs, layer, &xs[0]));
+            self.read_ahead(layer + 1, || {
+                Some(vec![early::drift(inputs, layer, &xs[0])?])
+            });
         }
         // Only now: the guess above read the previous token's input here.
         if let (Some(kept), Some(x)) = (inputs.get_mut(layer), xs.last()) {

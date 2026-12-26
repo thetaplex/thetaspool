@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 
 - `--mtp` drafts for gpt-oss with an EAGLE-3 model (`eagle3-*.gguf`), on the CPU and Metal. Greedy text is unchanged. On Metal (M3 Pro), the gain depends on the prompt and is often zero. `pull gpt --mtp` gets the file (0.9 GB). An existing `config.yaml` needs the new `mtp` line (ADR 38).
@@ -187,7 +189,8 @@ All notable changes are recorded here. The format follows
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
 
-[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/thetaplex/thetaspool/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/thetaplex/thetaspool/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/thetaplex/thetaspool/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/thetaplex/thetaspool/compare/v0.1.1...v0.1.2

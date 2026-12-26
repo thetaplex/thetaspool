@@ -120,7 +120,14 @@ impl Model {
             alpha: ALPHA,
             limit: LIMIT,
         };
+        let tap = self.eagle.as_ref().map(|e| e.layers);
+        let mut tapped: [Vec<Vec<f32>>; 3] = Default::default();
         for l in 0..c.layers {
+            // A layer's input, as llama.cpp's `t_layer_inp`. On a GPU this
+            // read would wait; EAGLE-3 runs on the CPU only.
+            for (k, _) in tap.iter().flatten().enumerate().filter(|x| *x.1 == l) {
+                tapped[k] = o.read(&h);
+            }
             let p = format!("blk.{l}");
             let w = |n: &str| format!("{p}.{n}.weight");
             let b = |n: &str| format!("{p}.{n}.bias");
@@ -158,6 +165,11 @@ impl Model {
             };
             let y = timed("experts", || o.moe(l, &x, &lg, &ffn))?;
             o.add(&mut h, &y);
+        }
+        if tap.is_some() {
+            st.tapped = (0..tokens.len())
+                .map(|t| tapped.each_ref().map(|s| s[t].as_slice()).concat())
+                .collect();
         }
         st.pos += tokens.len();
         Ok(h)

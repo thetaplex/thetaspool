@@ -27,6 +27,7 @@ mod attend;
 mod cuda_layers;
 #[cfg(feature = "cuda")]
 mod cuda_ops;
+mod eagle;
 mod early;
 mod ops;
 mod oss;
@@ -463,8 +464,12 @@ pub struct State {
     pub pos: usize,
     layers: Vec<LayerState>,
     ple: Vec<Option<PleState>>,
-    /// The MTP block's attention cache: one entry per (trunk output, next token) pair.
+    /// The draft block's attention cache (MTP or EAGLE-3): one entry per
+    /// (trunk output, next token) pair.
     mtp: LayerState,
+    /// EAGLE-3: the target streams of each token of the last pass, side by
+    /// side, until the draft cache takes them.
+    tapped: Vec<Vec<f32>>,
     /// The last trunk output, waiting for the token after it to pair with.
     pending: Option<Vec<f32>>,
     /// The token `draft` paired with `pending` in `mtp`, when its first step's
@@ -764,8 +769,9 @@ pub struct Model {
     pub cfg: Config,
     pub g: Gguf,
     pub experts: ExpertCache,
-    /// The MTP draft block (`blk.{layers}`) is loaded.
+    /// A draft model is loaded: the MTP block (`blk.{layers}`), or `eagle`.
     pub mtp: bool,
+    eagle: Option<eagle::Eagle>,
     /// `output.weight` in two planes, for the greedy pick on the CPU.
     split: Option<SplitHead>,
     /// Expert reads ahead of the router (see `early.rs`).
@@ -773,7 +779,8 @@ pub struct Model {
 }
 
 impl Model {
-    /// `mtp`: the separate GGUF holding the MTP draft block, if any.
+    /// `mtp`: the separate GGUF holding the draft model, if any: an MTP block
+    /// (Qwen4) or an EAGLE-3 model (gpt-oss, on the CPU only).
     pub fn open(
         path: &Path,
         mtp: Option<&Path>,
@@ -807,13 +814,23 @@ impl Model {
         let _ = use_gpu;
         let mut g = Gguf::open(path)?;
         let mut cfg = Config::from_gguf(&g)?;
+        let mut eagle = None;
         if let Some(m) = mtp {
             let meta = g.add(m)?;
-            if !g
+            let arch = meta.get("general.architecture").and_then(Value::as_str);
+            let wrong = |e: String| bad(format!("{}: {e}", m.display()));
+            if arch == Some("eagle3") {
+                eagle =
+                    Some(eagle::Eagle::load(&g, &meta, &cfg).map_err(|e| wrong(e.to_string()))?);
+            } else if cfg.arch == Arch::GptOss {
+                return Err(wrong(
+                    "gpt-oss drafts with an EAGLE-3 model (eagle3-*.gguf)".into(),
+                ));
+            } else if !g
                 .tensors
                 .contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.layers))
             {
-                return Err(bad(format!("{}: no MTP block", m.display())));
+                return Err(wrong("no MTP block for this model".into()));
             }
             // The MTP file lists the per-layer arrays for all layers, its own included.
             if let Some(r) = meta
@@ -847,7 +864,7 @@ impl Model {
             (trunk, big)
         };
         let experts = ExpertCache::new(store, expert_budget, io_threads);
-        Ok(Self {
+        let model = Self {
             #[cfg(target_os = "macos")]
             gpu: if use_gpu {
                 crate::metal::Gpu::new()
@@ -884,8 +901,17 @@ impl Model {
             experts,
             early: early::Early::default(),
             mtp: mtp.is_some(),
+            eagle,
             split: None,
-        })
+        };
+        // ponytail: the GPU passes do not hand out the streams EAGLE-3 reads.
+        if model.eagle.is_some() && model.backend() != "cpu" {
+            return Err(bad(format!(
+                "EAGLE-3 drafts do not run on {} yet: add --cpu, or leave out --mtp",
+                model.backend()
+            )));
+        }
+        Ok(model)
     }
 
     /// Drop the model files' maps where they slow expert reads and nothing
@@ -926,7 +952,8 @@ impl Model {
             per_position: attn * self.kvdim() as u64 * 8
                 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
             // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
-            per_batch_token: 80 * c.hidden as u64,
+            // EAGLE-3 keeps 3 streams and `g` besides.
+            per_batch_token: (80 + 4 * self.eagle.is_some() as u64) * c.hidden as u64,
         }
     }
 
@@ -1193,6 +1220,7 @@ impl Model {
             layers,
             ple,
             mtp: LayerState::empty_attn(),
+            tapped: vec![],
             pending: None,
             paired: None,
             high: 0,
@@ -1418,6 +1446,9 @@ impl Model {
         tokens: &[u32],
         rows: Option<usize>,
     ) -> io::Result<MtpOut> {
+        if let Some(e) = &self.eagle {
+            return self.eagle_block(e, kv, hs, tokens, rows.is_some());
+        }
         let c = &self.cfg;
         let (d, hc, l) = (c.hidden, c.hc, c.layers);
         let p = format!("blk.{l}");
@@ -1510,11 +1541,16 @@ impl Model {
             .unwrap_or_else(|| self.mm_q(&self.m("output.weight").head_rows(rows), &x))
     }
 
+    fn draft_kvdim(&self) -> usize {
+        let eagle = self.eagle.as_ref().map(eagle::Eagle::kvdim);
+        eagle.unwrap_or_else(|| self.kvdim())
+    }
+
     /// Keep the first `n` entries of the MTP cache.
     fn mtp_truncate(&self, st: &mut State, n: usize) {
         let l = self.cfg.layers;
         let ratio = self.cfg.idx_ratio.get(l).copied().unwrap_or(0);
-        st.mtp.truncate(n, self.kvdim(), ratio);
+        st.mtp.truncate(n, self.draft_kvdim(), ratio);
     }
 
     /// Feed the MTP cache the pairs these tokens and their trunk outputs `hs`
@@ -1524,6 +1560,18 @@ impl Model {
         if !self.mtp {
             return Ok(());
         }
+        // EAGLE-3 pairs a token with the projection of the streams it taps,
+        // not with the last layer's output.
+        let projected;
+        let hs = match &self.eagle {
+            Some(e) => {
+                let mut taps = std::mem::take(&mut st.tapped);
+                taps.truncate(tokens.len());
+                projected = self.eagle_project(e, &taps);
+                &projected[..]
+            }
+            None => hs,
+        };
         // Fewer rows than tokens: `layers_cuda` ran the block on the rows
         // where it had them, and hands on the last one only.
         if hs.len() < tokens.len() {
@@ -1556,14 +1604,14 @@ impl Model {
                 first = 1;
             } else {
                 // Another token followed: `draft`'s entry is wrong.
-                self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
+                self.mtp_truncate(st, st.mtp.attn_len(self.draft_kvdim()) - 1);
             }
         }
         (lead, from, first)
     }
 
-    /// Up to `n` greedy draft tokens to follow `last` (not yet run), from the MTP
-    /// block; none when it is unsure of the first.
+    /// Up to `n` greedy draft tokens to follow `last` (not yet run), from the
+    /// draft model; none when it is unsure of the first.
     pub fn draft(&self, st: &mut State, last: u32, n: usize) -> io::Result<Vec<u32>> {
         let Some(mut h) = st.pending.clone().filter(|_| self.mtp) else {
             return Ok(vec![]);
@@ -1572,9 +1620,9 @@ impl Model {
         let _team = self.takes_team().then(team::enter);
         // Step 0 of this draft replaces one left by an earlier draft.
         if st.paired.take().is_some() {
-            self.mtp_truncate(st, st.mtp.attn_len(self.kvdim()) - 1);
+            self.mtp_truncate(st, st.mtp.attn_len(self.draft_kvdim()) - 1);
         }
-        let len = st.mtp.attn_len(self.kvdim());
+        let len = st.mtp.attn_len(self.draft_kvdim());
         let mut tok = last;
         let mut out = Vec::with_capacity(n);
         let mut all = 1.0; // probability that the drafts so far are all right
@@ -1582,8 +1630,13 @@ impl Model {
             let rows = Some(self.mtp_rows(st.high));
             let (r, lg) = self.mtp_block(&mut st.mtp, &[h], &[tok], rows)?;
             let lg = &lg.expect("asked for the head")[0];
-            tok = argmax(lg);
-            let top = lg[tok as usize];
+            let best = argmax(lg);
+            let top = lg[best as usize];
+            // EAGLE-3's head has a vocabulary of its own.
+            tok = match &self.eagle {
+                Some(e) => e.d2t[best as usize],
+                None => best,
+            };
             // Softmax probability of `tok`.
             all /= exp_sum(lg, top);
             if all < DRAFT_MIN_P {

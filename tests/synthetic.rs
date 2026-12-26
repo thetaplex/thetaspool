@@ -31,6 +31,7 @@ enum Meta {
     ArrU32(Vec<u32>),
     ArrBool(Vec<bool>),
     ArrU64(Vec<u64>),
+    Bool(bool),
 }
 
 fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, Vec<f32>)]) {
@@ -53,6 +54,10 @@ fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, 
             Meta::F32(x) => {
                 b.extend(6u32.to_le_bytes());
                 b.extend(x.to_le_bytes());
+            }
+            Meta::Bool(x) => {
+                b.extend(7u32.to_le_bytes());
+                b.push(*x as u8);
             }
             Meta::Str(x) => {
                 b.extend(8u32.to_le_bytes());
@@ -79,15 +84,21 @@ fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, 
         }
     }
     let mut off = 0u64;
-    // A tensor named `..#q8` is stored as Q8_0, the others as F32.
+    // A tensor named `..#q8` is stored as Q8_0, `..#i64` as I64, the others as F32.
     let tensors: Vec<(&str, &Vec<u64>, u32, Vec<u8>)> = tensors
         .iter()
         .map(|(name, dims, data)| match name.strip_suffix("#q8") {
             Some(name) => (name, dims, 8, q8(data)),
-            None => {
-                let bytes = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-                (name.as_str(), dims, 0, bytes)
-            }
+            None => match name.strip_suffix("#i64") {
+                Some(name) => {
+                    let bytes = data.iter().flat_map(|&x| (x as i64).to_le_bytes());
+                    (name, dims, 27, bytes.collect())
+                }
+                None => {
+                    let bytes = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    (name.as_str(), dims, 0, bytes)
+                }
+            },
         })
         .collect();
     for (name, dims, ty, data) in &tensors {
@@ -512,9 +523,11 @@ fn runs_and_is_deterministic_across_cache_budgets() {
 fn unmapped_models_give_the_same_logits() {
     let dir = tmpdir("unmap");
     let oss = build_oss(&dir);
+    let eagle = build_eagle(&dir, "eagle3-oss.gguf", OSS);
     let (qwen, mtp) = build_head(&dir, false, true, "output.weight#q8");
     for (name, path, mtp) in [
         ("gpt-oss", &oss, None),
+        ("gpt-oss eagle3", &oss, Some(eagle.as_path())),
         ("qwen4", &qwen, None),
         ("qwen4 mtp", &qwen, mtp.as_deref()),
     ] {
@@ -779,7 +792,9 @@ fn verify_keeps_only_accepted_drafts() {
     cpu.force_cpu();
     let tokens: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
     let wrong = |t: u32| (t + 1) % VOCAB as u32;
-    for model in [&cpu, &gpu, &small] {
+    let (oss, side) = (build_oss(&dir), build_eagle(&dir, "eagle3-oss.gguf", OSS));
+    let eagle = Model::open_cpu(&oss, Some(&side), 1 << 30, 2).unwrap();
+    for model in [&cpu, &gpu, &small, &eagle] {
         // Exact on the CPU; on the GPU a batch sums in another order.
         let exact = model.backend() == "cpu";
         let same = |x: &[f32], y: &[f32]| {
@@ -1300,10 +1315,137 @@ fn build_oss(dir: &Path) -> PathBuf {
 
 const WINDOW: u64 = 7;
 
-/// Both architectures' models on the CPU, the second with an MTP block, each
-/// also with its head split where it can be.
+/// What a tiny EAGLE-3 file says about its target.
+struct Target {
+    hidden: u64,
+    vocab: u64,
+    layers: [u32; 3],
+}
+
+const OSS: Target = Target {
+    hidden: D,
+    vocab: VOCAB,
+    layers: [1, 0, 1],
+};
+
+/// A tiny EAGLE-3 draft model, with a vocabulary of its own that maps to
+/// every other target token.
+fn build_eagle(dir: &Path, name: &str, t: Target) -> PathBuf {
+    let mut seed = 0x0BAD_5EED_1234_5678;
+    let mut out: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    let draft_vocab = VOCAB / 2;
+    let (heads, kv) = (HEADS * HD, KV * HD);
+    for (name, dims) in [
+        ("token_embd", vec![D, t.vocab]),
+        ("output#q8", vec![D, draft_vocab]),
+        ("fc#q8", vec![3 * t.hidden, D]),
+        ("blk.0.attn_q", vec![2 * D, heads]),
+        ("blk.0.attn_k", vec![2 * D, kv]),
+        ("blk.0.attn_v", vec![2 * D, kv]),
+        ("blk.0.attn_output", vec![heads, D]),
+        ("blk.0.ffn_gate", vec![D, FF]),
+        ("blk.0.ffn_up", vec![D, FF]),
+        ("blk.0.ffn_down", vec![FF, D]),
+    ] {
+        let n = dims.iter().product();
+        let data = rand(n, 1.5 / (dims[0] as f32).sqrt(), &mut seed);
+        let name = match name.strip_suffix("#q8") {
+            Some(name) => format!("{name}.weight#q8"),
+            None => format!("{name}.weight"),
+        };
+        out.push((name, dims, data));
+    }
+    for (name, n, w) in [
+        ("enc.output_norm", 3 * t.hidden, 1.0),
+        ("blk.0.attn_norm", D, 1.0),
+        ("blk.0.attn_norm_2", D, 1.0),
+        ("blk.0.ffn_norm", D, 1.0),
+        // Large, so the draft is sure enough of its tokens to keep them.
+        ("output_norm", D, 100.0),
+    ] {
+        out.push((format!("{name}.weight"), vec![n], vec![w; n as usize]));
+    }
+    let map = (0..draft_vocab).map(|i| (2 * i + 1) as f32).collect();
+    out.push(("d2t#i64".into(), vec![draft_vocab], map));
+    let k = |name: &str| -> &'static str { format!("eagle3.{name}").leak() };
+    let meta = vec![
+        ("general.architecture", Meta::Str("eagle3")),
+        (k("target_layers"), Meta::ArrU32(t.layers.to_vec())),
+        (k("target_hidden_size"), Meta::U32(t.hidden as u32)),
+        (k("norm_before_residual"), Meta::Bool(true)),
+        (k("norm_before_fc"), Meta::Bool(true)),
+        (k("block_count"), Meta::U32(1)),
+        (k("embedding_length"), Meta::U32(D as u32)),
+        (k("feed_forward_length"), Meta::U32(FF as u32)),
+        (k("attention.head_count"), Meta::U32(HEADS as u32)),
+        (k("attention.head_count_kv"), Meta::U32(KV as u32)),
+        (k("attention.key_length"), Meta::U32(HD as u32)),
+        (k("attention.layer_norm_rms_epsilon"), Meta::F32(1e-5)),
+        (k("rope.freq_base"), Meta::F32(10000.0)),
+    ];
+    let path = dir.join(name);
+    write_gguf(&path, &meta, &out);
+    path
+}
+
+/// A draft file for another model or architecture is refused, and so is a GPU.
+#[test]
+fn a_wrong_draft_file_is_refused() {
+    let dir = tmpdir("wrongdraft");
+    let oss = build_oss(&dir);
+    let (qwen, mtp) = build(&dir, false, true);
+    let mtp = mtp.unwrap();
+    let good = build_eagle(&dir, "eagle3-good.gguf", OSS);
+    let refused = |model: &Path, side: &Path, why: &str| {
+        let e = Model::open_cpu(model, Some(side), 1 << 30, 2)
+            .err()
+            .unwrap_or_else(|| panic!("opened: {why}"))
+            .to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(&qwen, &good, "for gpt-oss only");
+    refused(&oss, &mtp, "EAGLE-3");
+    for (name, t, why) in [
+        (
+            "h",
+            Target {
+                hidden: D / 2,
+                ..OSS
+            },
+            "hidden size",
+        ),
+        (
+            "v",
+            Target {
+                vocab: VOCAB - 1,
+                ..OSS
+            },
+            "vocabulary",
+        ),
+        (
+            "l",
+            Target {
+                layers: [0, 1, 2],
+                ..OSS
+            },
+            "target_layers",
+        ),
+    ] {
+        refused(&oss, &build_eagle(&dir, name, t), why);
+    }
+    // On a GPU: a message, not wrong text.
+    match Model::open(&oss, Some(&good), 1 << 30, 2) {
+        Ok(m) => assert_eq!(m.backend(), "cpu"),
+        Err(e) => assert!(e.to_string().contains("--cpu"), "{e}"),
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Both architectures' models on the CPU, also each with its draft model, and
+/// each also with its head split where it can be.
 fn drafting_models(dir: &Path) -> Vec<(&'static str, Model)> {
     let oss = build_oss(dir);
+    let eagle = build_eagle(dir, "eagle3-oss.gguf", OSS);
     let (qwen, mtp) = build_head(dir, false, true, "output.weight#q8");
     let open = |path: &Path, mtp: Option<&Path>, split: bool| {
         let mut m = Model::open_cpu(path, mtp, 1 << 30, 2).unwrap();
@@ -1315,6 +1457,7 @@ fn drafting_models(dir: &Path) -> Vec<(&'static str, Model)> {
     let mut models = vec![];
     for split in [false, true] {
         models.push(("gpt-oss", open(&oss, None, split)));
+        models.push(("gpt-oss eagle3", open(&oss, Some(&eagle), split)));
         models.push(("qwen4", open(&qwen, None, split)));
         models.push(("qwen4 mtp", open(&qwen, mtp.as_deref(), split)));
     }
@@ -1395,18 +1538,22 @@ fn every_draft_setting_writes_the_same_text() {
                     assert_eq!(got, want, "{name}: {right} right of {len}");
                 }
             }
-            // Drafts from the MTP block itself.
+            // Drafts from the draft model itself.
             if model.mtp {
-                let mut accepted = 0;
-                let got = drafted(model, &banned, n, &stop, |st, next, _| {
-                    let drafts = model.draft(st, next, 3).unwrap();
-                    let got = model
-                        .verify_top(st, next, &drafts, &banned, &is_stop)
-                        .unwrap();
-                    accepted += got.len() - 1;
-                    got
-                });
-                assert_eq!(got, want, "{name}: MTP drafts, {accepted} accepted");
+                for most in [1, 3, 6] {
+                    let (mut made, mut accepted) = (0, 0);
+                    let got = drafted(model, &banned, n, &stop, |st, next, _| {
+                        let drafts = model.draft(st, next, most).unwrap();
+                        let got = model
+                            .verify_top(st, next, &drafts, &banned, &is_stop)
+                            .unwrap();
+                        made += drafts.len();
+                        accepted += got.len() - 1;
+                        got
+                    });
+                    assert_eq!(got, want, "{name}: {accepted} of {made} drafts");
+                    assert!(made > 0, "{name}: no drafts");
+                }
             }
         }
     }

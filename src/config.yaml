@@ -5,7 +5,8 @@
 # `.`, `_` and `-`. Case does not matter when you type a name.
 #   repo:     Hugging Face repo, `owner/name` (required)
 #   quant:    text in the file names of the quantization to use (required)
-#   mtp:      MTP draft file in the repo (optional)
+#   mtp:      draft model file in the repo (optional): MTP for Qwen,
+#             EAGLE-3 for gpt-oss
 #   size_gb:  download size that `list` shows (optional)
 models:
   qwen4:
@@ -20,4 +21,5 @@ models:
   gpt:
     repo: ggml-org/gpt-oss-20b-GGUF
     quant: MXFP4
-    size_gb: 12.1
+    mtp: eagle3-gpt-oss-20b-Q8_0.gguf
+    size_gb: 13.0

@@ -16,14 +16,14 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | Option | Default | Meaning |
 |---|---|---|
 | `-p TEXT` | `Write a haiku about SSDs.` | Prompt |
-| `-n N` | 128 | Maximum new tokens |
-| `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB (1.5 GB on Windows on the CPU), at least 1 (within a cgroup limit). On the CPU the default also makes room for long requests and, on Windows, follows free memory | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
+| `-n N` | 1024 | Maximum answer tokens; reasoning is not counted, and reasoning alone stops at 4096 tokens or `-n` if higher |
+| `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB (1.5 GB on Windows on the CPU), at least 1 (within a cgroup limit). On the CPU the default also makes room for long requests and, on Windows, follows free memory. On Metal, when not every expert fits, the default is at most 0.83 of the GPU's recommended working set less the trunk, at least 1 | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
 | `--cpu` | off | Run on the CPU even where a Metal GPU is found (macOS) |
 | `--threads N` | performance cores on Apple silicon, else all CPUs | Compute threads (all commands). While a CPU reply of a Qwen model streams many experts from the SSD, its one-token passes use two thirds of them, leaving the rest to the reads |
 | `--batch N` | 2048 on the GPU, 4096 on the CPU | Prompt tokens processed together |
 | `--io-threads N` | 16 | Threads that read experts |
 | `--direct-io` | off | Read experts with uncached reads (skip the OS page cache); always on Windows |
-| `--no-lock` | off | On the CPU, ThetaSpool keeps the trunk weights in memory by default: it locks them, or, if the lock fails (for example, a low memory-lock limit, `ulimit -l`, or on Windows), it copies them into private memory when they fit. `run` and `serve` also hold a Q8_0 output head in private memory, split in two halves, so that a greedy pick (`run`, or temperature 0) reads about half of it; this needs x86-64. This switch turns off all of it. |
+| `--no-lock` | off | On the CPU and on Metal, ThetaSpool keeps the trunk weights in memory by default. It locks them. On the CPU, if the lock fails (for example, a low memory-lock limit, `ulimit -l`, or on Windows), it copies them into private memory when they fit. `run` and `serve` also hold a Q8_0 output head in private memory, split in two halves, so that a greedy pick (`run`, or temperature 0) reads about half of it; this needs x86-64. This switch turns off all of it. It does not turn off the lock of cached experts on macOS. |
 | `--raw` | off | Send the prompt as is, without the chat template |
 | `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
 | `--think` | off | Let the model think (default: empty think block) |
@@ -45,6 +45,12 @@ The prompt is rendered with the GGUF's own chat template. Requests run one at a
 time. The server keeps model states at the start and end of recent replies and
 reuses the longest one that prefixes the next prompt; `usage.prompt_tokens_details.cached_tokens`
 reports how many tokens were reused.
+
+`max_tokens` and `max_completion_tokens` (default 4096) limit the answer tokens
+only. Reasoning is not counted. This differs from the OpenAI and Anthropic APIs,
+where the limit includes reasoning. `usage` still counts all generated tokens.
+As a safety stop, reasoning alone stops at 4096 tokens, or at the limit if it is
+higher, with the finish reason `length`.
 
 | Option | Default | Meaning |
 |---|---|---|

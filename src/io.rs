@@ -178,6 +178,14 @@ impl Drop for FileMap {
     }
 }
 
+/// Held while pinning or unpinning: Metal refuses to wrap a range while
+/// another thread does either to a page of it.
+#[cfg(target_os = "macos")]
+pub(crate) fn wiring() -> std::sync::MutexGuard<'static, ()> {
+    static WIRING: Mutex<()> = Mutex::new(());
+    WIRING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 enum Backing {
     Buf(AlignedBuf),
     #[cfg(unix)]
@@ -221,8 +229,27 @@ impl Region {
         }
     }
 
+    /// Undo one [`Self::lock`].
+    pub fn unlock(&self) {
+        #[cfg(target_os = "macos")]
+        let _wiring = wiring();
+        #[cfg(unix)]
+        match &self.backing {
+            Backing::Buf(b) => unsafe {
+                libc::munlock(b.ptr.cast(), b.len);
+            },
+            Backing::Map { ptr, len, .. } => {
+                if *len > 0 {
+                    unsafe { libc::munlock(ptr.cast(), *len) };
+                }
+            }
+        }
+    }
+
     /// Pin the memory so the OS neither compresses nor swaps it out. False if refused.
     pub fn lock(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        let _wiring = wiring();
         #[cfg(unix)]
         match &self.backing {
             Backing::Buf(b) => unsafe { libc::mlock(b.ptr.cast(), b.len) == 0 },

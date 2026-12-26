@@ -62,8 +62,8 @@ and are skipped. The cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 ```
 
 The reply goes to stdout; the backend, cache size and speed go to stderr.
-`-n` caps the reply length (default 128 tokens). `--think` lets Qwen4 reason
-before answering. For gpt-oss, `run` prints the user-facing content and hides
+`-n` caps the answer length (default 1024 tokens). Reasoning is not counted.
+`--think` lets Qwen4 reason before answering. For gpt-oss, `run` prints the user-facing content and hides
 the Harmony `analysis` channel by default. Pass `--raw-output` to print the
 complete Harmony stream, including its `analysis` and `final` channels. This is
 separate from `--raw`, which sends the prompt without applying the chat template.
@@ -84,7 +84,9 @@ the cache size plus 3.5 GB, plus the saved conversation states of `serve`.
 Without `--budget-gb`, the cache is the memory free at start less the trunk and
 0.5 GB (1.5 GB on Windows when running on the CPU), at least 1 GB; inside a container the memory limit bounds it. On the CPU
 this default cache also gives up room for a long request's state and buffers,
-and on Windows it shrinks while less than 1 GB is free and grows back later; a
+and on Windows it shrinks while less than 1 GB is free and grows back later. On
+Metal, when not every expert fits, the default is at most 0.83 of what the GPU
+keeps resident, less the trunk, because a larger cache makes replies slower. A
 budget given with `--budget-gb` does not move. For `serve`
 on small machines, leave room for the saved states with a smaller budget. When every expert fits
 (18.1 GB for Qwen4, 10.2 GB for gpt-oss), ThetaSpool reads them all at start
@@ -108,6 +110,12 @@ prints one line with the reason.
 Most users need no setup. On an 8 GB Linux machine, a turn took 63.7 s with the
 copy, 63.9 s with the lock and 70.9 s with no lock. The copy is as fast as the
 lock. `--no-lock` turns off both.
+
+On Metal, ThetaSpool locks the trunk too. It does not copy it: if the lock
+fails, it continues without a message, and `--no-lock` turns the lock off. On
+macOS it also locks each cached expert, so that the OS does not drop it and read
+it again. `--no-lock` does not change this. Locked memory is not available to
+other programs.
 
 `run` and `serve` also keep a Q8_0 output head in private memory, split in two
 halves, so that a greedy pick (`run`, or temperature 0) reads about half of it

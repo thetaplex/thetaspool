@@ -545,6 +545,42 @@ impl Gguf {
         }
     }
 
+    /// Bring `ranges` into the page cache with large reads in file order:
+    /// left to `mlock`, the maps advised random fault them in 16 KB at a time.
+    /// A read that fails is left to the fault.
+    #[cfg(target_os = "macos")]
+    fn read_in(&self, ranges: Vec<(usize, usize, usize)>) {
+        use std::os::unix::fs::FileExt;
+        const CHUNK: usize = 4 << 20;
+        let Ok(files) = (self.shards.iter())
+            .map(std::fs::File::open)
+            .collect::<io::Result<Vec<_>>>()
+        else {
+            return;
+        };
+        let chunks: Vec<(usize, usize, usize)> = merged(ranges)
+            .into_iter()
+            .flat_map(|(shard, start, end)| {
+                (start..end)
+                    .step_by(CHUNK)
+                    .map(move |at| (shard, at, CHUNK.min(end - at)))
+            })
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut buf = vec![0u8; CHUNK];
+                    while let Some(&(shard, at, len)) =
+                        chunks.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let _ = files[shard].read_exact_at(&mut buf[..len], at as u64);
+                    }
+                });
+            }
+        });
+    }
+
     /// Lock the trunk tensors in RAM and return the bytes locked. Under memory
     /// pressure the page cache evicts trunk pages and reads them again for
     /// every token; locked pages stay. May need a higher `RLIMIT_MEMLOCK`
@@ -552,7 +588,10 @@ impl Gguf {
     #[cfg(unix)]
     pub fn lock_trunk(&self) -> io::Result<u64> {
         let mut done: Vec<(*const u8, usize)> = Vec::new();
-        for (shard, start, end) in self.trunk_ranges(None) {
+        let ranges = self.trunk_ranges(None);
+        #[cfg(target_os = "macos")]
+        self.read_in(ranges.clone());
+        for (shard, start, end) in ranges {
             let ptr = unsafe { self.maps[shard].as_ptr().add(start) };
             if unsafe { libc::mlock(ptr.cast(), end - start) } != 0 {
                 let e = io::Error::last_os_error();
@@ -800,6 +839,20 @@ impl Gguf {
     }
 }
 
+/// `(shard, start, end)` ranges in file order, those that touch joined.
+#[cfg(target_os = "macos")]
+fn merged(mut ranges: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|b, a| {
+        let touch = a.0 == b.0 && b.1 <= a.2;
+        if touch {
+            a.2 = a.2.max(b.2);
+        }
+        touch
+    });
+    ranges
+}
+
 fn map(path: &Path) -> io::Result<Mmap> {
     // Safety: weight files are treated as read-only for the process lifetime.
     let m = unsafe { Mmap::map(&std::fs::File::open(path)?) }?;
@@ -834,6 +887,13 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn touching_ranges_are_read_as_one() {
+        let ranges = vec![(1, 0, 4), (0, 8, 12), (0, 0, 4), (0, 4, 6), (0, 5, 8)];
+        assert_eq!(merged(ranges), [(0, 0, 12), (1, 0, 4)]);
+    }
 
     #[test]
     fn released_and_copied_weights_read_the_same() {

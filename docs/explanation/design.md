@@ -14,7 +14,7 @@ Qwen4-35B-A3B at Q4_K_M has three parts with different access patterns:
 
 ThetaSpool reads the trunk through mmap. On the CPU, ThetaSpool locks it
 (`mlock`), or copies it to private memory if the lock fails and it fits (ADR 19).
-The OS cannot drop and re-read it. A copy can go to swap, while a locked trunk
+On Metal, ThetaSpool only locks it (ADR 34). The OS cannot drop and re-read it. A copy can go to swap, while a locked trunk
 cannot.
 The n-gram table is also mmapped: a token reads 16 rows, so only those pages load.
 Experts go through the expert cache.
@@ -36,11 +36,16 @@ same expert share one read.
 On Linux and macOS, an expert is a read-only mapping of its bytes in the model
 file. One buffered read fills the page cache first, so compute does not wait
 for the SSD. When the cache evicts an expert, its pages stay in the page cache,
-so a restart finds them there (ADR 13).
+so a restart finds them there (ADR 13). On macOS an expert is locked while the
+cache holds it, so the OS does not drop its pages (ADR 34).
 
 Prompts use many experts in each layer. While a prompt runs, the cache evicts
 the experts that the prompt loaded first, newest first. So the experts that
 were in the cache before the prompt stay there for the reply (ADR 18).
+
+On Metal, the next layer's experts are read ahead of the router, and reads go in
+file order. While all experts load at start, a layer waits only for the experts
+it uses (ADR 34).
 
 With `--direct-io`, and always on Windows, reads skip the page cache:
 

@@ -8,6 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `--mtp` drafts for gpt-oss with an EAGLE-3 model (`eagle3-*.gguf`), on the CPU and Metal. Greedy text is unchanged. On Metal (M3 Pro), the gain depends on the prompt and is often zero. `pull gpt` gets the file (0.9 GB). An existing `config.yaml` needs the new `mtp` line (ADR 38).
 - The short names and their details are in `~/.thetaspool/config.yaml`. You can add, change or remove models. `pull` and `list` write this file when it is absent. See the [config file](docs/reference/cli.md#config-file) and ADR 37.
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
 - `run` prints a `first token` line on stderr, before the statistics, with the time to the first token and to the first visible text.

@@ -266,7 +266,13 @@ mod tests {
                     None,
                     119.6
                 ),
-                row("gpt", "ggml-org/gpt-oss-20b-GGUF", "MXFP4", None, 12.1),
+                row(
+                    "gpt",
+                    "ggml-org/gpt-oss-20b-GGUF",
+                    "MXFP4",
+                    Some("eagle3-gpt-oss-20b-Q8_0.gguf"),
+                    13.0
+                ),
             ]
         );
     }

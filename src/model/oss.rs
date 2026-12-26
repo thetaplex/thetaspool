@@ -120,7 +120,14 @@ impl Model {
             alpha: ALPHA,
             limit: LIMIT,
         };
+        let tap = self.eagle.as_ref().map(|e| e.layers);
+        let mut tapped: [Option<O::A>; 3] = Default::default();
         for l in 0..c.layers {
+            // A layer's input, as llama.cpp's `t_layer_inp`. A copy, so that
+            // a GPU does not wait here.
+            for (k, _) in tap.iter().flatten().enumerate().filter(|x| *x.1 == l) {
+                tapped[k] = Some(o.copy(&h));
+            }
             let p = format!("blk.{l}");
             let w = |n: &str| format!("{p}.{n}.weight");
             let b = |n: &str| format!("{p}.{n}.bias");
@@ -158,6 +165,13 @@ impl Model {
             };
             let y = timed("experts", || o.moe(l, &x, &lg, &ffn))?;
             o.add(&mut h, &y);
+        }
+        if tap.is_some() {
+            // The first read waits for the whole pass; the others do not.
+            let tapped = tapped.map(|x| o.read(&x.expect("a layer of this model")));
+            st.tapped = (0..tokens.len())
+                .map(|t| tapped.each_ref().map(|s| s[t].as_slice()).concat())
+                .collect();
         }
         st.pos += tokens.len();
         Ok(h)

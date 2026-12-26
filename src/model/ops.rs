@@ -61,6 +61,11 @@ pub(super) trait Ops {
     fn load(&mut self, rows: &[Vec<f32>]) -> Self::A;
     /// Rows to the CPU (on the GPU, waits for the work so far).
     fn read(&mut self, x: &Self::A) -> Vec<Vec<f32>>;
+    /// `x` as it is here, whatever later ops write to it.
+    fn copy(&mut self, x: &Self::A) -> Self::A {
+        let rows = self.read(x);
+        self.load(&rows)
+    }
     /// RMSNorm over each row, times tensor `w`.
     fn norm(&mut self, x: &Self::A, w: &str) -> Self::A;
     /// `x` times matrix `w`, plus tensor `bias` if any.
@@ -677,6 +682,13 @@ mod gpu_ops {
                 .chunks(x.n.max(1))
                 .map(<[f32]>::to_vec)
                 .collect()
+        }
+
+        fn copy(&mut self, x: &G) -> G {
+            // `new_act` is zeroed: the sum is a copy, with no wait.
+            let y = self.new_act(x.t, x.n);
+            self.add_rows(y.buf.at(0), x.buf.at(0), None, x.n, x.n, x.t);
+            y
         }
 
         fn norm(&mut self, x: &G, w: &str) -> G {

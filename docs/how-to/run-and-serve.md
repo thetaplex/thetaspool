@@ -19,7 +19,7 @@ thetaspool pull gpt
 | Short name | Model | Size |
 |---|---|---|
 | `qwen4` | Qwen4-35B-A3B Q4_K_M, plus the MTP file for faster replies | 32.9 + 2.0 GB |
-| `gpt` | gpt-oss-20b MXFP4 | 12.1 GB |
+| `gpt` | gpt-oss-20b MXFP4, plus the EAGLE-3 file for drafts | 12.1 + 0.9 GB |
 
 Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to put them in another folder.
@@ -71,7 +71,7 @@ These also work:
 | A `.gguf` file; one part of a split model brings the others | `models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` |
 | A Hugging Face repo already in the cache (`hf download` without `--local-dir`); add `:QUANT` if it holds several | `ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M` |
 
-A folder must hold one model; files named `mtp-*` or `mmproj-*` are companions
+A folder must hold one model; files named `mtp-*`, `eagle3-*` or `mmproj-*` are companions
 and are skipped. The cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 `~/.cache/huggingface/hub`. ThetaSpool never downloads.
 
@@ -221,6 +221,23 @@ against 30.9 GB), and the disk is the limit.
 MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files. `--mtp FILE` names it. With `--mtp`, a step drafts up to 3 tokens. `--draft N` sets another maximum, and `--draft 0` turns drafting off. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right.
 
 `serve` takes the same options.
+
+## Faster replies with EAGLE-3 (gpt-oss)
+
+gpt-oss has no MTP block. A separate EAGLE-3 draft model drafts its tokens, and
+gpt-oss checks them. Greedy text is the same as without drafts. `pull gpt` gets
+the file. If your `~/.thetaspool/config.yaml` is older, add
+`mtp: eagle3-gpt-oss-20b-Q8_0.gguf` to `gpt`, then run `pull gpt` again.
+
+```sh
+./target/release/thetaspool run gpt --mtp -p "Explain SSD wear levelling in two sentences."
+```
+
+EAGLE-3 drafts run on the CPU and on Metal. With CUDA or Vulkan, use `--cpu` or
+leave out `--mtp`. `--draft N` works as for Qwen4.
+
+On Metal the gain depends on the prompt. On an M3 Pro, 400-token replies with
+code were 13% faster. Replies with plain text had about the same speed.
 
 ## Serve an agent
 

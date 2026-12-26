@@ -90,6 +90,8 @@ impl GgmlType {
             Q5K => (256, 176),
             Q6K => (256, 210),
             Q8K => (256, 292),
+            // I64: an EAGLE-3 draft model's token map.
+            Other(27) => (1, 8),
             IQ2XXS => (256, 66),
             IQ2XS => (256, 74),
             IQ3XXS => (256, 98),
@@ -309,9 +311,11 @@ fn split_base(name: &str) -> &str {
     }
 }
 
-/// Companion files in a model repo (MTP block, vision projector) are not models.
+/// Companion files in a model repo (draft model, vision projector) are not models.
 pub(crate) fn is_companion(name: &str) -> bool {
-    name.starts_with("mtp-") || name.starts_with("mmproj-")
+    ["mtp-", "eagle3-", "mmproj-"]
+        .iter()
+        .any(|p| name.starts_with(p))
 }
 
 /// The Hugging Face hub cache: `$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`.
@@ -471,13 +475,20 @@ fn gguf_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(v)
 }
 
-/// The MTP companion file next to a model's files (`mtp-*.gguf`), if any.
-pub fn find_mtp(shards: &[PathBuf]) -> Option<PathBuf> {
-    let dir = shards.first()?.parent()?;
-    gguf_files(dir).ok()?.into_iter().find(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("mtp-"))
-    })
+/// The draft model file next to the files of a model of architecture `arch`:
+/// `eagle3-*.gguf` for gpt-oss, else `mtp-*.gguf`.
+pub fn find_mtp(shards: &[PathBuf], arch: &str) -> io::Result<PathBuf> {
+    let prefix = if arch == "gpt-oss" { "eagle3-" } else { "mtp-" };
+    let dir = shards.first().and_then(|p| p.parent());
+    dir.map(gguf_files)
+        .transpose()?
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+        })
+        .ok_or_else(|| bad(format!("--mtp: no {prefix}*.gguf next to the model")))
 }
 
 impl Gguf {
@@ -503,7 +514,10 @@ impl Gguf {
         self.held.as_deref() != Some(name)
             && !is_expert_weight(name)
             && !name.ends_with("per_layer_token_embd.weight")
-            && (name != "token_embd.weight" || !self.tensors.contains_key("output.weight"))
+            // An input embedding, unless it doubles as the output matrix.
+            && name
+                .strip_suffix("token_embd.weight")
+                .is_none_or(|p| !self.tensors.contains_key(&format!("{p}output.weight")))
     }
 
     /// `name` is held in memory in another form: no longer keep its file
@@ -699,12 +713,17 @@ impl Gguf {
         })
     }
 
-    /// Add the tensors of another file that this model lacks (the separate MTP
-    /// block file). Returns that file's metadata.
+    /// Add the tensors of another file that this model lacks (the separate
+    /// draft model file). An EAGLE-3 file names its tensors as a model does, so
+    /// they get the prefix `eagle3.`. Returns that file's metadata.
     pub fn add(&mut self, path: &Path) -> io::Result<HashMap<String, Value>> {
         let shard = self.shards.len();
         let (meta, tensors) = read_header(path, shard)?;
         let m = map(path)?;
+        let prefix = match meta.get("general.architecture").and_then(Value::as_str) {
+            Some("eagle3") => "eagle3.",
+            _ => "",
+        };
         for (name, t) in tensors {
             if t.offset + t.nbytes > m.len() as u64 {
                 return Err(bad(format!(
@@ -712,7 +731,7 @@ impl Gguf {
                     path.display()
                 )));
             }
-            self.tensors.entry(name).or_insert(t);
+            self.tensors.entry(format!("{prefix}{name}")).or_insert(t);
         }
         self.shards.push(path.to_path_buf());
         self.maps.push(m);
@@ -776,7 +795,6 @@ impl Gguf {
         if !cfg!(windows) || self.trunk_copy.is_none() {
             return Ok(false);
         }
-        let by_rows = ["token_embd.weight", "per_layer_token_embd.weight"];
         let missing = self
             .tensors
             .iter()
@@ -784,7 +802,7 @@ impl Gguf {
                 t.copied.is_none()
                     && t.nbytes > 0
                     && self.held.as_deref() != Some(n)
-                    && !by_rows.contains(&n.as_str())
+                    && !n.ends_with("token_embd.weight")
                     && !streamed(n)
             })
             .map(|(n, _)| n)
@@ -1029,6 +1047,7 @@ mod tests {
             "A-00001-of-00002.gguf",
             "A-00002-of-00002.gguf",
             "._A-00001-of-00002.gguf",
+            "eagle3-A.gguf",
             "mtp-A.gguf",
             "B.gguf",
         ] {
@@ -1049,13 +1068,15 @@ mod tests {
         assert!(resolve(&d).is_err());
         std::fs::remove_file(d.join("B.gguf")).unwrap();
         assert_eq!(names(resolve(&d).unwrap()).len(), 2);
-        assert_eq!(
-            find_mtp(&resolve(&d).unwrap())
-                .unwrap()
-                .file_name()
-                .unwrap(),
-            "mtp-A.gguf"
-        );
+        let shards = resolve(&d).unwrap();
+        for (arch, want) in [("qwen4exp", "mtp-A.gguf"), ("gpt-oss", "eagle3-A.gguf")] {
+            assert!(is_companion(want));
+            let found = find_mtp(&shards, arch).unwrap();
+            assert_eq!(found.file_name().unwrap(), want);
+        }
+        std::fs::remove_file(d.join("eagle3-A.gguf")).unwrap();
+        let e = find_mtp(&shards, "gpt-oss").unwrap_err().to_string();
+        assert!(e.contains("eagle3-*.gguf"), "{e}");
         std::fs::remove_dir_all(d).ok();
     }
 

@@ -734,6 +734,8 @@ impl Cuda {
                         "mm_q8_0_b",
                         "attention_h",
                         "attention_h32",
+                        "attention_oss",
+                        "attention_oss8",
                         "sel_mask",
                     ])
                     .into_iter()
@@ -2745,6 +2747,118 @@ mod tests {
             eprintln!("hd {hd} t {t} pos {pos} select {select}: worst so far {worst:.2e}");
         }
         assert!(worst < 5e-3);
+    }
+
+    #[test]
+    fn half_oss_attention_matches_float64() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        let mut seed = 7u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fff_ffff;
+            (seed % 2001) as f32 / 1000.0 - 1.0
+        };
+        let (nh, nkv) = (16usize, 2usize);
+        let mut worst = 0.0f64;
+        // Contexts of 127, 128 and 129 keys, in one batch and after earlier
+        // ones; then a window that starts many chunks in.
+        for (hd, window) in [(64usize, 0usize), (64, 128), (96, 0), (96, 128)] {
+            for (t, pos) in [
+                (127usize, 0usize),
+                (128, 0),
+                (129, 0),
+                (17, 110),
+                (18, 110),
+                (19, 110),
+                (41, 300),
+            ] {
+                let n = pos + t;
+                let q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * 4.0).collect();
+                let k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
+                // A spike of its own in each key's value, so that one key too
+                // many or too few shows.
+                let v: Vec<f32> = (0..n * nkv * hd)
+                    .map(|i| {
+                        let spike = i % hd == i / (nkv * hd) % hd;
+                        1.0 + 0.5 * rand() + if spike { 100.0 } else { 0.0 }
+                    })
+                    .collect();
+                // About the weight of all the keys together.
+                let sinks: Vec<f32> = (0..nh).map(|h| 5.0 + h as f32 / 16.0).collect();
+                let (qb, kb, vb, sb) = (g.upload(&q), g.upload(&k), g.upload(&v), g.upload(&sinks));
+                let out = g.scratch(t * nh * hd * 4);
+                let scale = 1.0 / (hd as f32).sqrt();
+                g.launch(
+                    if hd == 64 {
+                        "attention_oss8"
+                    } else {
+                        "attention_oss"
+                    },
+                    [nkv, t.div_ceil(16), 1],
+                    256,
+                    &[
+                        (&qb).into(),
+                        (&kb).into(),
+                        (&vb).into(),
+                        (&out).into(),
+                        (&sb).into(),
+                        hd.into(),
+                        nh.into(),
+                        nkv.into(),
+                        pos.into(),
+                        t.into(),
+                        window.into(),
+                        scale.into(),
+                    ],
+                );
+                let out = g.read(out.ptr(), t * nh * hd);
+                for ti in 0..t {
+                    let end = pos + ti + 1;
+                    let lo = if window > 0 {
+                        end.saturating_sub(window)
+                    } else {
+                        0
+                    };
+                    for h in 0..nh {
+                        let kvh = h / (nh / nkv);
+                        let row = |x: &[f32], j: usize| x[(j * nkv + kvh) * hd..][..hd].to_vec();
+                        let qr = &q[(ti * nh + h) * hd..][..hd];
+                        let s: Vec<f64> = (lo..end)
+                            .map(|j| {
+                                let kr = row(&k, j);
+                                let dot: f64 = qr
+                                    .iter()
+                                    .zip(&kr)
+                                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                    .sum();
+                                dot * f64::from(scale)
+                            })
+                            .collect();
+                        let sink = f64::from(sinks[h]);
+                        let top = s.iter().copied().fold(sink, f64::max);
+                        let total: f64 =
+                            (sink - top).exp() + s.iter().map(|s| (s - top).exp()).sum::<f64>();
+                        let mut want = vec![0.0f64; hd];
+                        for (j, s) in (lo..end).zip(&s) {
+                            let p = (s - top).exp() / total;
+                            for (w, v) in want.iter_mut().zip(row(&v, j)) {
+                                *w += p * f64::from(v);
+                            }
+                        }
+                        let size = want.iter().fold(0.0f64, |m, w| m.max(w.abs()));
+                        for (d, want) in want.iter().enumerate() {
+                            let got = f64::from(out[(ti * nh + h) * hd + d]);
+                            worst = worst.max((got - want).abs() / size);
+                        }
+                    }
+                }
+                eprintln!("hd {hd} window {window} t {t} pos {pos}: worst so far {worst:.2e}");
+                assert!(worst < 5e-3);
+            }
+        }
     }
 
     #[test]

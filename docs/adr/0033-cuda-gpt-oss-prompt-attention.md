@@ -4,7 +4,7 @@ Date: 2026-12-25
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context
 
@@ -31,3 +31,14 @@ Replies and other shapes stay on `attn`.
 gpt-oss prompts round differently: greedy text can differ from the `attn`
 kernel. CUDA tests compare both new entries with an f64 CPU sum around the
 window boundary.
+
+Measured with gpt-oss-20b MXFP4 on Tesla T4 machines of one type (g4dn.xlarge,
+16 GB of RAM):
+
+| Prompt | Before | After |
+|---|---:|---:|
+| Medium, 1,180 tokens, the same text | 268 tok/s | 415 tok/s |
+| Long, 3,639 tokens before and 3,887 after, different text | 196 tok/s | 698 tok/s |
+
+Attention is now 2 to 6% of the GPU time of a prompt. The expert matrix
+products (`mmq_mxfp4_t`) take about 75% and are the next target.

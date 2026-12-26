@@ -25,16 +25,9 @@ Measured on 2026-12-26.
 | Qwen4, `--mtp` | 150 | 43.5 | 44.4 | +2.1% |
 | Qwen4, `--mtp` | 1,100 | 41.6 | 45.1 | +8.5% |
 | Qwen4, `--mtp` | 3,500 | 41.7 | 46.0 | +10.4% |
-| Qwen4, `--mtp --draft auto` | 150 | 40.8 | 44.8 | +9.7% |
-| Qwen4, `--mtp --draft auto` | 1,100 | 37.8 | 45.0 | +19.0% |
-| Qwen4, `--mtp --draft auto` | 3,500 | 35.5 | 45.3 | +27.7% |
-
-The `--mtp` rows were measured when `--mtp` meant a fixed `--draft 3`. Now `--mtp` alone is the `--mtp --draft auto` rows.
 
 - Two equal builds differed by up to 0.4%, but by 1.6% for Qwen4 after 150 tokens.
   The changes without `--mtp` after short prompts are thus not certain.
 - Prompt speed did not change without `--mtp`. With it, prompts of 1,100 tokens
   or more were 2 to 3% faster. Shorter prompts varied too much to compare.
 - Both versions gave the same text in every round.
-- With `--cpu`, `--mtp --draft auto` went from 22.3 to 23.0 tokens/s after 150
-  tokens, and from 21.4 to 23.3 after 1,100 (two rounds).

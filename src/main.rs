@@ -9,11 +9,10 @@ use thetaspool::experts::{ExpertCache, ExpertStore};
 use thetaspool::gguf::Gguf;
 use thetaspool::model::{Arch, Model, pick};
 use thetaspool::server::Limit;
-use thetaspool::spec::Auto;
 use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
-  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N|auto] [--repeat N] [--ignore-eos]
+  thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
   thetaspool pull <name>
   thetaspool list
@@ -70,7 +69,7 @@ impl Args {
             {
                 let v = match it.peek() {
                     _ if SWITCHES.contains(&k) => String::new(),
-                    // `--mtp` takes a value only for a .gguf file or `auto`.
+                    // `--mtp` takes a value only for a .gguf file.
                     Some(v) if k == "mtp" => {
                         if thetaspool::service::takes_mtp_value(v) {
                             it.next().unwrap()
@@ -104,11 +103,6 @@ impl Args {
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1)
-}
-
-/// Whether drafts follow measurements: `--draft auto`, and the default with an MTP block.
-fn auto_draft(a: &Args, mtp: bool) -> bool {
-    a.flags.get("draft").map_or(mtp, |d| d == "auto")
 }
 
 fn main() {
@@ -159,7 +153,6 @@ fn main() {
             let engine = thetaspool::server::Engine::new(model, a.get("states", 3), bt, name)
                 .unwrap_or_else(|e| die(e));
             let mut engine = engine;
-            engine.auto = auto_draft(&a, engine.model.mtp);
             engine.draft = if engine.model.mtp {
                 a.get("draft", 3)
             } else {
@@ -587,13 +580,12 @@ fn peak_rss() -> Option<u64> {
 
 /// `greedy`: the command picks top tokens, so a split head pays.
 fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
-    // `--mtp auto` (or a bare `--mtp`): the mtp-*.gguf next to the model's files.
+    // A bare `--mtp`: the mtp-*.gguf next to the model's files.
     let mtp = match a.flags.get("mtp").map(String::as_str) {
         None => None,
-        Some("" | "auto") => Some(
-            thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?).ok_or_else(|| {
-                std::io::Error::other("--mtp auto: no mtp-*.gguf next to the model")
-            })?,
+        Some("") => Some(
+            thetaspool::gguf::find_mtp(&thetaspool::gguf::resolve(path)?)
+                .ok_or_else(|| std::io::Error::other("--mtp: no mtp-*.gguf next to the model"))?,
         ),
         Some(f) => Some(PathBuf::from(f)),
     };
@@ -813,8 +805,6 @@ fn run(path: &Path, a: &Args) {
     );
 
     let n: usize = a.get("n", 1024);
-    // `--draft auto`, and the default with `--mtp`, draft while it pays.
-    let auto = auto_draft(a, model.mtp);
     let drafts: usize = if model.mtp { a.get("draft", 3) } else { 0 };
     let is_stop = |t: u32| stop.contains(&t);
     // Under --ignore-eos no stop token is ever picked, so none stops the reply.
@@ -882,7 +872,6 @@ fn run(path: &Path, a: &Args) {
             full
         };
         let (mut drafted, mut accepted, mut passes) = (0, 0, 0);
-        let mut drafter = auto.then(|| Auto::new(&ids));
         let mut next = pick(&logits, banned);
         let first_token = base.elapsed().as_secs_f64();
         let mut full = n == 0;
@@ -892,11 +881,7 @@ fn run(path: &Path, a: &Args) {
             if full {
                 break;
             }
-            let got = if let Some(drafter) = &mut drafter {
-                drafter
-                    .step(&model, &mut st, next, banned, &is_stop)
-                    .unwrap_or_else(|e| die(e))
-            } else if drafts == 0 {
+            let got = if drafts == 0 {
                 passes += 1;
                 next = model
                     .forward_top(&mut st, next, banned)
@@ -931,10 +916,7 @@ fn run(path: &Path, a: &Args) {
                 eprintln!("no answer: reasoning reached {hidden} tokens (raise -n)");
             }
         }
-        if let Some(d) = &drafter {
-            (drafted, accepted, passes) = (d.drafted, d.accepted, d.passes);
-        }
-        if drafted > 0 || auto {
+        if drafted > 0 {
             eprintln!(
                 "drafts accepted {accepted}/{drafted} ({:.0}%), {passes} reply passes",
                 100.0 * accepted as f64 / drafted.max(1) as f64
@@ -1253,7 +1235,7 @@ mod tests {
                 "-n",
                 "4",
                 "--mtp",
-                "auto",
+                "mtp.gguf",
                 "--think",
                 "--ignore-eos",
                 "hi",
@@ -1266,7 +1248,7 @@ mod tests {
         assert!(a.has("cpu") && a.has("direct-io") && a.has("think") && a.has("no-lock"));
         assert!(a.has("raw-output"));
         assert_eq!(a.get("n", 0), 4);
-        assert_eq!(a.flags["mtp"], "auto");
+        assert_eq!(a.flags["mtp"], "mtp.gguf");
     }
 
     #[test]
@@ -1315,40 +1297,8 @@ mod tests {
         };
         let off = parse(&["run", "qwen4", "--draft", "3"]);
         assert!(!off.flags.contains_key("mtp"));
-        assert_eq!(
-            parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"],
-            "auto"
-        );
-    }
-
-    #[test]
-    fn auto_draft_follows_mtp_unless_draft_is_set() {
-        let parse = |v: &[&str]| {
-            Args::from(
-                v.iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .into_iter(),
-            )
-        };
-        assert!(auto_draft(&parse(&["run", "qwen4", "--mtp"]), true));
-        assert!(auto_draft(
-            &parse(&["run", "qwen4", "--mtp", "--draft", "auto"]),
-            true
-        ));
-        assert!(!auto_draft(
-            &parse(&["run", "qwen4", "--mtp", "--draft", "3"]),
-            true
-        ));
-        assert!(!auto_draft(
-            &parse(&["run", "qwen4", "--mtp", "--draft", "0"]),
-            true
-        ));
-        assert!(!auto_draft(&parse(&["run", "qwen4"]), false));
-        assert!(auto_draft(
-            &parse(&["run", "qwen4", "--draft", "auto"]),
-            false
-        ));
+        // `auto` is not a value of `--mtp`.
+        assert_eq!(parse(&["run", "qwen4", "--mtp", "auto"]).flags["mtp"], "");
     }
 
     #[test]
@@ -1367,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_mtp_takes_only_a_gguf_or_auto() {
+    fn bare_mtp_takes_only_a_gguf() {
         let parse = |v: &[&str]| {
             Args::from(
                 v.iter()

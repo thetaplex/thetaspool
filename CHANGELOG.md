@@ -10,14 +10,11 @@ All notable changes are recorded here. The format follows
 
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
 - `run` prints a `first token` line on stderr, before the statistics, with the time to the first token and to the first visible text.
-- `--draft auto` for `run` and `serve`, on with `--mtp` and off without it: greedy replies draft only while it is measured to pay, from the MTP block with `--mtp`, else from text the prompt and reply already hold. The text does not change.
 
 ### Changed
 
 - `--cpu` no longer starts a GPU backend first.
 - On Metal (macOS 15 or later), when all experts stay in RAM, they are kept resident on the GPU once loaded, for faster replies (ADR 35, [measurements](docs/reference/benchmarks/2026-12-26-metal-resident-m3-pro.md)).
-- `--mtp` drafts from the start of a reply when all experts stay in RAM, for faster replies.
-- `--mtp` alone is now the same as `--mtp --draft auto`. `--draft 3` gives the earlier fixed count.
 - Metal: cold starts from a slow drive are faster. A layer waits only for the experts it uses while the rest load, n-gram rows no longer wait behind them, and the background load reads in file order (ADR 34, [measurements](docs/reference/benchmarks/2026-12-26-usb-ssd-m3-pro.md)).
 - Metal: replies and prompts are faster when experts stream from the drive. The next layer's experts are read ahead, prompts read only routed and guessed experts, and reads go in file order (ADR 34).
 - macOS: ThetaSpool locks cached experts in memory, and on Metal the trunk too, so the OS does not drop them and read them again (ADR 34).
@@ -36,6 +33,10 @@ All notable changes are recorded here. The format follows
 - CUDA: greedy text can differ from 0.1.4, because the new kernels round differently. The same prompt still gives the same text, with MTP on or off.
 - The expert cache counts its budget in bytes, not in experts, so the larger MTP experts no longer take it over the budget.
 - Vulkan on Qualcomm Adreno uses the CPU by default, as Intel does (ADR 28); `THETASPOOL_VULKAN=1` forces the GPU.
+
+### Removed
+
+- The `auto` value of `--mtp`. Use `--mtp`.
 
 ### Fixed
 

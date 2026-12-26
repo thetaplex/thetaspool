@@ -5,7 +5,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use thetaspool::model::{Model, pick};
-use thetaspool::spec::Auto;
 
 // Tiny dimensions; layer 3 is full attention, the rest DeltaNet.
 const D: u64 = 64; // hidden
@@ -1396,20 +1395,18 @@ fn every_draft_setting_writes_the_same_text() {
                     assert_eq!(got, want, "{name}: {right} right of {len}");
                 }
             }
-            // As `--draft auto` chooses, and drafting whenever it can.
-            for always in [false, true] {
-                let mut auto = Auto::new(&PROMPT);
+            // Drafts from the MTP block itself.
+            if model.mtp {
+                let mut accepted = 0;
                 let got = drafted(model, &banned, n, &stop, |st, next, _| {
-                    if always {
-                        auto.always_draft();
-                    }
-                    auto.step(model, st, next, &banned, &is_stop).unwrap()
+                    let drafts = model.draft(st, next, 3).unwrap();
+                    let got = model
+                        .verify_top(st, next, &drafts, &banned, &is_stop)
+                        .unwrap();
+                    accepted += got.len() - 1;
+                    got
                 });
-                assert_eq!(got, want, "{name}: auto, always {always}");
-                assert!(auto.accepted <= auto.drafted);
-                if always && model.mtp {
-                    assert!(auto.drafted > 0, "{name}: nothing drafted");
-                }
+                assert_eq!(got, want, "{name}: MTP drafts, {accepted} accepted");
             }
         }
     }

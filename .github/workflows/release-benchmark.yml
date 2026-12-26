@@ -136,7 +136,7 @@ jobs:
           path: out/
           if-no-files-found: ignore
 
-  # CUDA, then Vulkan, each on its own machine.
+  # CUDA and Vulkan at the same time, each on its own machine.
   gpu:
     needs: setup
     if: needs.setup.outputs.ready == 'true'

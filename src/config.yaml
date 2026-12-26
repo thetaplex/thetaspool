@@ -1,0 +1,23 @@
+# Models that `thetaspool pull`, `list` and the short names use, in `list` order.
+# The name of an entry is a free label. You can change it. It is what you type, and
+# it is the folder name under the models folder. If you change the name of a
+# downloaded model, give its folder the same name. Names use letters, digits,
+# `.`, `_` and `-`. Case does not matter when you type a name.
+#   repo:     Hugging Face repo, `owner/name` (required)
+#   quant:    text in the file names of the quantization to use (required)
+#   mtp:      MTP draft file in the repo (optional)
+#   size_gb:  download size that `list` shows (optional)
+models:
+  qwen4:
+    repo: ggml-org/Qwen4-35B-A3B-GGUF
+    quant: Q4_K_M
+    mtp: mtp-Qwen4-35B-A3B-Q8_0.gguf
+    size_gb: 34.9
+  flash:
+    repo: bartowski/Qwen3.8-Flash-Next-GGUF
+    quant: Q4_K_M
+    size_gb: 119.6
+  gpt:
+    repo: ggml-org/gpt-oss-20b-GGUF
+    quant: MXFP4
+    size_gb: 12.1

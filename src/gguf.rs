@@ -350,10 +350,19 @@ pub(crate) fn hf_snapshot(owner: &str, name: &str) -> io::Result<Option<PathBuf>
     Ok(Some(snap))
 }
 
+/// The config entry for `spec`. Only a possible name reads the config, so a
+/// broken file cannot affect paths or `owner/repo`.
+fn short_name(spec: &Path) -> io::Result<Option<crate::registry::Entry>> {
+    let Some(s) = spec.to_str().filter(|s| crate::registry::is_name(s)) else {
+        return Ok(None);
+    };
+    Ok(crate::registry::find(&crate::registry::load()?, s).cloned())
+}
+
 /// The files of one model, from any of:
 /// - a `.gguf` file (a split part brings its sibling parts),
 /// - a folder holding one model (one file or one split set),
-/// - a short name from the model registry (in `~/.thetaspool/models/<name>` or the hub cache),
+/// - a short name from the config file (in `~/.thetaspool/models/<name>` or the hub cache),
 /// - a Hugging Face repo already downloaded to the hub cache, `owner/repo`,
 ///   with `:QUANT` to pick a file when the repo has several (`owner/repo:Q4_K_M`).
 pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
@@ -380,9 +389,9 @@ pub fn resolve(spec: &Path) -> io::Result<Vec<PathBuf>> {
         return Ok(parts);
     } else if spec.is_dir() {
         (spec.to_path_buf(), None)
-    } else if let Some(e) = spec.to_str().and_then(crate::registry::find) {
+    } else if let Some(e) = short_name(spec)? {
         if let Some(dir) = crate::registry::models_dir()
-            .map(|d| d.join(e.name))
+            .map(|d| d.join(&e.name))
             .filter(|d| d.is_dir())
         {
             (dir, Some(e.quant.to_string()))
@@ -1057,8 +1066,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let models = root.join("models");
         let cache = root.join("hf-cache");
-        let local = root.join("local").join("gpt-oss-20b");
-        let model_dir = models.join("gpt-oss-20b");
+        let local = root.join("local").join("gpt");
+        let model_dir = models.join("gpt");
         std::fs::create_dir_all(&model_dir).unwrap();
         std::fs::create_dir_all(&local).unwrap();
         let model_file = model_dir.join("gpt-oss-20b-MXFP4.gguf");
@@ -1068,14 +1077,22 @@ mod tests {
 
         let prev_models = std::env::var_os("THETASPOOL_MODELS");
         let prev_cache = std::env::var_os("HF_HUB_CACHE");
+        let prev_home = std::env::var_os("HOME");
+        let prev_profile = std::env::var_os("USERPROFILE");
         // Safety: only this test mutates these env vars.
         unsafe {
             std::env::set_var("THETASPOOL_MODELS", &models);
             std::env::set_var("HF_HUB_CACHE", &cache);
+            std::env::set_var("HOME", &root);
+            std::env::set_var("USERPROFILE", &root);
         }
 
         // Short name resolves from the models folder.
-        assert_eq!(resolve(Path::new("gpt-oss-20b")).unwrap(), vec![model_file]);
+        assert_eq!(resolve(Path::new("gpt")).unwrap(), vec![model_file]);
+
+        // Case does not matter, and the folder keeps the config's spelling.
+        let typed = resolve(Path::new("GPT")).unwrap();
+        assert!(typed[0].ends_with("gpt/gpt-oss-20b-MXFP4.gguf"));
 
         // A folder named like the short name given as a path wins.
         assert_eq!(resolve(&local).unwrap(), vec![local_file]);
@@ -1089,13 +1106,13 @@ mod tests {
         std::fs::write(repo_dir.join("refs").join("main"), "abc\n").unwrap();
         let snap_file = snap_dir.join("gpt-oss-20b-MXFP4.gguf");
         std::fs::write(&snap_file, b"").unwrap();
-        assert_eq!(resolve(Path::new("gpt-oss-20b")).unwrap(), vec![snap_file]);
+        assert_eq!(resolve(Path::new("gpt")).unwrap(), vec![snap_file]);
 
         // Unknown in both gives an error pointing at `thetaspool pull`.
         std::fs::remove_dir_all(&repo_dir).unwrap();
-        let err = resolve(Path::new("gpt-oss-20b")).unwrap_err().to_string();
+        let err = resolve(Path::new("gpt")).unwrap_err().to_string();
         assert!(
-            err.contains("thetaspool pull gpt-oss-20b"),
+            err.contains("thetaspool pull gpt"),
             "unexpected error: {err}"
         );
 
@@ -1108,6 +1125,14 @@ mod tests {
             match prev_cache {
                 Some(v) => std::env::set_var("HF_HUB_CACHE", v),
                 None => std::env::remove_var("HF_HUB_CACHE"),
+            }
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match prev_profile {
+                Some(v) => std::env::set_var("USERPROFILE", v),
+                None => std::env::remove_var("USERPROFILE"),
             }
         }
         let _ = std::fs::remove_dir_all(root);

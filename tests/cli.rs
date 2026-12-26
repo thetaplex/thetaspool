@@ -100,7 +100,66 @@ fn list_with_no_models_prints_registry() {
     let lines = stdout.lines().filter(|l| !l.trim().is_empty()).count();
     assert_eq!(
         lines,
-        thetaspool::registry::MODELS.len(),
+        thetaspool::registry::defaults().len(),
         "stdout: {stdout:?}"
     );
+}
+
+/// Run the binary with `home` as the only source of user files.
+fn run_in(home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_thetaspool"))
+        .args(args)
+        .current_dir(home)
+        .env("THETASPOOL_MODELS", home.join("models"))
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("HF_HOME", home.join("hf"))
+        .env_remove("HF_HUB_CACHE")
+        .output()
+        .expect("run thetaspool");
+    let text = |b| String::from_utf8(b).unwrap();
+    (out.status.success(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn list_writes_the_config_file_and_run_does_not() {
+    let home = fresh_dir("config-create");
+    let config = home.join(".thetaspool").join("config.yaml");
+
+    let (ok, _, stderr) = run_in(&home, &["run", "qwen4"]);
+    assert!(!ok);
+    assert!(stderr.contains("is not downloaded"), "{stderr}");
+    assert!(!config.exists(), "run wrote the config");
+
+    let (ok, _, stderr) = run_in(&home, &["list"]);
+    assert!(ok && stderr.is_empty(), "{stderr}");
+    assert!(config.is_file());
+
+    std::fs::write(
+        &config,
+        "models:\n  My-Model: {repo: me/My-Model-GGUF, quant: Q8_0}\n",
+    )
+    .unwrap();
+    let (ok, stdout, _) = run_in(&home, &["list"]);
+    assert!(ok);
+    assert!(stdout.starts_with("My-Model  me/My-Model-GGUF"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn broken_config_fails_short_names_only() {
+    let home = fresh_dir("config-broken");
+    std::fs::create_dir_all(home.join(".thetaspool")).unwrap();
+    std::fs::write(home.join(".thetaspool").join("config.yaml"), "models: [\n").unwrap();
+
+    for args in [&["run", "gpt"][..], &["list"], &["pull", "gpt"]] {
+        let (ok, _, stderr) = run_in(&home, args);
+        assert!(!ok && stderr.contains("config.yaml"), "{args:?}: {stderr}");
+    }
+    for spec in ["./nope.gguf", "owner/repo", "owner/repo:Q4_K_M"] {
+        let (ok, _, stderr) = run_in(&home, &["inspect", spec]);
+        assert!(!ok && !stderr.contains("config.yaml"), "{spec}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
 }

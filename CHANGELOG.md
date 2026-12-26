@@ -8,11 +8,18 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- The short names and their details are in `~/.thetaspool/config.yaml`. You can add, change or remove models. `pull` and `list` write this file when it is absent. See the [config file](docs/reference/cli.md#config-file) and ADR 37.
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
 - `run` prints a `first token` line on stderr, before the statistics, with the time to the first token and to the first visible text.
 
 ### Changed
 
+- **Breaking:** the default short name `flash` replaces `qwen3.8-flash-next`. The old name no longer works unless you put it in `config.yaml`.
+  - Rename the folder `~/.thetaspool/models/qwen3.8-flash-next` to `flash`, or use the old name in `config.yaml`. If you do neither, `pull` downloads the model again.
+  - If the service used the old name, run `thetaspool service install flash` again.
+- **Breaking:** the default short name `gpt` replaces `gpt-oss-20b`. The old name no longer works unless you put it in `config.yaml`.
+  - Rename the folder `~/.thetaspool/models/gpt-oss-20b` to `gpt`, or use the old name in `config.yaml`. If you do neither, `pull` downloads the model again.
+  - If the service used the old name, run `thetaspool service install gpt` again.
 - `--cpu` no longer starts a GPU backend first.
 - On Metal (macOS 15 or later), when all experts stay in RAM, they are kept resident on the GPU once loaded, for faster replies (ADR 35, [measurements](docs/reference/benchmarks/2026-12-26-metal-resident-m3-pro.md)).
 - Metal: cold starts from a slow drive are faster. A layer waits only for the experts it uses while the rest load, n-gram rows no longer wait behind them, and the background load reads in file order (ADR 34, [measurements](docs/reference/benchmarks/2026-12-26-usb-ssd-m3-pro.md)).
@@ -36,7 +43,7 @@ All notable changes are recorded here. The format follows
 
 ### Removed
 
-- The `auto` value of `--mtp`. Use `--mtp`.
+- **Breaking:** The `auto` value of `--mtp`. Use `--mtp`.
 
 ### Fixed
 

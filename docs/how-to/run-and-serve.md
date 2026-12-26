@@ -13,17 +13,37 @@ thetaspool pull qwen4
 ```
 
 ```bash
-thetaspool pull gpt-oss-20b
+thetaspool pull gpt
 ```
 
 | Short name | Model | Size |
 |---|---|---|
 | `qwen4` | Qwen4-35B-A3B Q4_K_M, plus the MTP file for faster replies | 32.9 + 2.0 GB |
-| `gpt-oss-20b` | gpt-oss-20b MXFP4 | 12.1 GB |
+| `gpt` | gpt-oss-20b MXFP4 | 12.1 GB |
 
 Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to put them in another folder.
 To delete a model, delete its folder.
+
+## Add your own model
+
+Only models with the Qwen4 (`qwen4exp`) or `gpt-oss` architecture run.
+
+1. Run `thetaspool list` once. This writes `~/.thetaspool/config.yaml` if it is absent.
+2. Add an entry under `models`. The [CLI reference](../reference/cli.md#config-file) explains each field.
+
+   ```yaml
+     My-Model:
+       repo: owner/My-Model-GGUF
+       quant: Q4_K_M
+   ```
+
+3. Run `thetaspool pull My-Model`.
+
+A new release can add or change default models. These changes do not enter an existing file.
+To get them, delete or rename the file. The next `list` or `pull` writes a new one.
+
+## Download the files yourself
 
 As an alternative, download GGUF files yourself with `hf download` into any folder, such as `models/`:
 

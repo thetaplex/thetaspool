@@ -19,6 +19,8 @@ serde_json = "1.0.157"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 # Vulkan bindings; the loader is opened at run time (ADR 17).
 ash = { version = "0.38.0", optional = true, default-features = false, features = ["loaded", "std"] }
+serde-saphyr = { version = "3.2.0", default-features = false, features = ["deserialize"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

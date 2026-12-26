@@ -1145,20 +1145,20 @@ fn early_reads_change_no_logits_on_the_gpu() {
     let dir = tmpdir("early-gpu");
     let path = build_model(&dir, false);
     let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
-    // About ten experts of the 32.
-    let budget = (10 * 3 * D * FF * 4) as usize;
+    // About twenty experts of the 32: room for guesses in a pass of a few tokens.
+    let budget = (20 * 3 * D * FF * 4) as usize;
     let run = |on| {
         let mut m = Model::open(&path, None, budget, 2).unwrap();
         m.early.on = on;
         (m.early.on_above, m.early.threads_on_above) = (-1.0, -1.0);
         let mut st = m.new_state();
-        // A prompt pass, then one token at a time.
+        // A prompt pass, then one token at a time, then a few as with drafts.
         let first = m.forward_batch(&mut st, &tokens[..12], None).unwrap();
         let prompt = m.experts.stats().early.issued;
         if m.backend() == "metal" {
             assert_eq!(prompt > 0, on, "{prompt} guesses in the prompt");
         }
-        let mut logits: Vec<Vec<f32>> = tokens[12..]
+        let mut logits: Vec<Vec<f32>> = tokens[12..37]
             .iter()
             .map(|&t| m.forward(&mut st, t, None).unwrap())
             .collect();
@@ -1166,6 +1166,12 @@ fn early_reads_change_no_logits_on_the_gpu() {
         let guessed = m.experts.stats().early.issued - prompt;
         if m.backend() != "cuda" {
             assert_eq!(guessed > 0, on, "{guessed} guesses");
+        }
+        let before = m.experts.stats().early.issued;
+        logits.push(m.forward_batch(&mut st, &tokens[37..], None).unwrap());
+        if m.backend() == "metal" {
+            let few = m.experts.stats().early.issued - before;
+            assert_eq!(few > 0, on, "{few} guesses for a few tokens");
         }
         logits
     };

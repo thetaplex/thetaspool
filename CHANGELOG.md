@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `--mtp` on Metal is about 10% faster when experts stream from the SSD. It reads experts ahead of the router and no longer computes unused rows.
 - **Breaking:** the default short name `flash` replaces `qwen3.8-flash-next`. The old name no longer works unless you put it in `config.yaml`.
   - Rename the folder `~/.thetaspool/models/qwen3.8-flash-next` to `flash`, or use the old name in `config.yaml`. If you do neither, `pull` downloads the model again.
   - If the service used the old name, run `thetaspool service install flash` again.

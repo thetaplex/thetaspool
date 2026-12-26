@@ -206,13 +206,25 @@ pub(super) fn encode_experts(
         g.buf(total * ff * 4),
         g.buf(total * d * 4),
     );
+    // The matrices of a fused dispatch: each expert once, or once per user. The
+    // kernel computes as many users for each matrix as the busiest one has, so
+    // a few tokens that share few experts cost less one by one.
+    let most = users.iter().map(Vec::len).max().unwrap_or(0);
+    let single = most <= 4 && total < experts.len() * most.next_power_of_two();
+    let (mats, counts): (Vec<usize>, Vec<usize>) = if single {
+        let each = users.iter().enumerate();
+        each.flat_map(|(k, u)| u.iter().map(move |_| (k, 1)))
+            .unzip()
+    } else {
+        users.iter().map(Vec::len).enumerate().unzip()
+    };
     // Bias table rows: expert number per matrix (fused), as a GPU buffer.
     let bid = bias.map(|(ids, _)| {
-        let mut s = g.buf(ids.len() * 4);
+        let mut s = g.buf(mats.len() * 4);
         s.u32s_mut()
             .iter_mut()
-            .zip(ids)
-            .for_each(|(o, &e)| *o = e as u32);
+            .zip(&mats)
+            .for_each(|(o, &k)| *o = ids[k] as u32);
         s
     });
     let activate = |b: &mut Batch| {
@@ -234,8 +246,7 @@ pub(super) fn encode_experts(
         })
     });
     if fused {
-        let counts: Vec<usize> = users.iter().map(Vec::len).collect();
-        let pick = |i: usize| ws.iter().map(|w| &w[i]).collect::<Vec<_>>();
+        let pick = |i: usize| mats.iter().map(|&k| &ws[k][i]).collect::<Vec<_>>();
         let m = |i: usize| experts[0].proj(i);
         let tb = |i: usize| bias.map(|(_, w)| (w[i].at(0), bid.as_ref().unwrap().at(0)));
         let xi = Some(idx.at(0));
@@ -693,14 +704,13 @@ impl Model {
         let pos = st.pos;
         let mut h = g.upload(&hs);
         drop(hs);
-        // Experts are read ahead of the router in one-token and prompt passes,
-        // when not all stay. Every such pass keeps its last token's router
-        // inputs.
+        // Experts are read ahead of the router, when not all stay. Every such
+        // pass keeps its last token's router inputs.
         let early = self.early.on && probe.is_none() && !self.experts.holds_all();
         let mut inputs: &mut [Vec<f32>] = &mut [];
         if early {
             self.experts.mark_pass();
-            if t == 1 {
+            if t <= SMALL_PASS {
                 // Its thread count is for the CPU path only.
                 self.early.begin_pass();
             }
@@ -940,7 +950,7 @@ impl Model {
         let routes = self.routes(pend.lg.f32s()[..t * ne].chunks(ne));
         let xs = &pend.xf.f32s()[..t * d];
         let (experts, users) = match inputs {
-            Some(inputs) if t == 1 || prompt => {
+            Some(inputs) if t <= SMALL_PASS || prompt => {
                 let (uniq, users) = route_users(&routes);
                 let (pending, slow) = self.experts.get_routed(l, &uniq);
                 self.experts.chosen(l, &uniq, &users);
@@ -952,8 +962,10 @@ impl Model {
                 } else {
                     self.early.note(slow);
                 }
-                if t == 1 && l + 1 < c.layers && self.early.active() {
-                    self.read_ahead(l + 1, || early::drift(inputs, l, xs));
+                if !prompt && l + 1 < c.layers && self.early.active() {
+                    self.read_ahead(l + 1, || {
+                        xs.chunks(d).map(|x| early::drift(inputs, l, x)).collect()
+                    });
                 }
                 // Only now: the guess read the previous token's input here.
                 inputs[l] = xs[(t - 1) * d..].to_vec();

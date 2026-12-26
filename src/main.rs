@@ -14,7 +14,7 @@ use thetaspool::tokenizer::Tokenizer;
 const USAGE: &str = "usage:
   thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
-  thetaspool pull <name>
+  thetaspool pull <name> [--mtp]
   thetaspool list
   thetaspool service install <model> [serve options]
   thetaspool service start | stop | status | logs [-f] | uninstall
@@ -174,7 +174,7 @@ fn main() {
             println!("{ids:?}\n{:?}", t.decode(&ids));
         }
         (Some("pull"), Some(_)) => {
-            thetaspool::pull::pull(&a.pos[1]).unwrap_or_else(|e| die(e));
+            thetaspool::pull::pull(&a.pos[1], a.has("mtp")).unwrap_or_else(|e| die(e));
         }
         (Some("list"), _) => list(),
         (Some("service"), _) => match a.pos.get(1).map(String::as_str) {

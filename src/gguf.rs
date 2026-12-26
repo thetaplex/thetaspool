@@ -488,7 +488,11 @@ pub fn find_mtp(shards: &[PathBuf], arch: &str) -> io::Result<PathBuf> {
             p.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
         })
-        .ok_or_else(|| bad(format!("--mtp: no {prefix}*.gguf next to the model")))
+        .ok_or_else(|| {
+            bad(format!(
+                "--mtp: no {prefix}*.gguf next to the model; `thetaspool pull <name> --mtp` gets it"
+            ))
+        })
 }
 
 impl Gguf {

@@ -68,8 +68,9 @@ gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetas
 
 ## Quickstart
 
-1. Download a tested model. Qwen4-35B-A3B (34.9 GB, including its 2 GB MTP file
-   for faster replies) gives the best answers; gpt-oss-20b (`gpt`, 13.0 GB) is smaller.
+1. Download a tested model. Qwen4-35B-A3B (32.9 GB) gives the best answers;
+   gpt-oss-20b (`gpt`, 12.1 GB) is smaller. Add `--mtp` to also get the draft
+   file for faster replies (2.0 GB and 0.9 GB).
 
    ```bash
    thetaspool pull qwen4
@@ -113,7 +114,7 @@ faster replies with Qwen4's MTP file, and connecting agents, see
 ## Usage
 
 ```text
-thetaspool pull <name>
+thetaspool pull <name> [--mtp]
 thetaspool list
 thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--cpu] [--mtp [FILE]] [--draft N] [--raw] [--think]
 thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]

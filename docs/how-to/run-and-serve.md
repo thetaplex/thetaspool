@@ -218,16 +218,16 @@ against 30.9 GB), and the disk is the limit.
 ./target/release/thetaspool run models/qwen4-35b-a3b --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
-MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files. `--mtp FILE` names it. With `--mtp`, a step drafts up to 3 tokens. `--draft N` sets another maximum, and `--draft 0` turns drafting off. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right.
+`thetaspool pull qwen4 --mtp` gets the draft file (2.0 GB). MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files. `--mtp FILE` names it. With `--mtp`, a step drafts up to 3 tokens. `--draft N` sets another maximum, and `--draft 0` turns drafting off. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right.
 
 `serve` takes the same options.
 
 ## Faster replies with EAGLE-3 (gpt-oss)
 
 gpt-oss has no MTP block. A separate EAGLE-3 draft model drafts its tokens, and
-gpt-oss checks them. Greedy text is the same as without drafts. `pull gpt` gets
-the file. If your `~/.thetaspool/config.yaml` is older, add
-`mtp: eagle3-gpt-oss-20b-Q8_0.gguf` to `gpt`, then run `pull gpt` again.
+gpt-oss checks them. Greedy text is the same as without drafts. `pull gpt --mtp`
+gets the file (0.9 GB). If your `~/.thetaspool/config.yaml` is older, add
+`mtp: eagle3-gpt-oss-20b-Q8_0.gguf` to `gpt`, then run `pull gpt --mtp`.
 
 ```sh
 ./target/release/thetaspool run gpt --mtp -p "Explain SSD wear levelling in two sentences."

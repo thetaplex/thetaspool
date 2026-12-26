@@ -233,13 +233,13 @@ mod tests {
         let missing = list_line(e, (18, 33), None);
         assert!(missing.contains("qwen4 "));
         assert!(missing.contains("ggml-org/Qwen4-35B-A3B-GGUF"));
-        assert!(missing.contains("34.9 GB"));
+        assert!(missing.contains("32.9 GB"));
         assert!(missing.contains("not downloaded"));
 
         let present = list_line(e, (18, 33), Some(Path::new("/tmp/models/qwen4")));
         assert!(present.contains("qwen4 "));
         assert!(present.contains("ggml-org/Qwen4-35B-A3B-GGUF"));
-        assert!(present.contains("34.9 GB"));
+        assert!(present.contains("32.9 GB"));
         assert!(present.contains("downloaded"));
         assert!(present.contains("/tmp/models/qwen4"));
         assert!(!present.contains("not downloaded"));
@@ -258,12 +258,12 @@ mod tests {
         assert_eq!(
             got,
             [
-                row("qwen4", "ggml-org/Qwen4-35B-A3B-GGUF", "Q4_K_M", mtp, 34.9),
+                row("qwen4", "ggml-org/Qwen4-35B-A3B-GGUF", "Q4_K_M", mtp, 32.9),
                 row(
                     "flash",
                     "bartowski/Qwen3.8-Flash-Next-GGUF",
                     "Q4_K_M",
-                    None,
+                    Some("mtp-Qwen3.8-Flash-Next-Q4_0.gguf"),
                     119.6
                 ),
                 row(
@@ -271,7 +271,7 @@ mod tests {
                     "ggml-org/gpt-oss-20b-GGUF",
                     "MXFP4",
                     Some("eagle3-gpt-oss-20b-Q8_0.gguf"),
-                    13.0
+                    12.1
                 ),
             ]
         );

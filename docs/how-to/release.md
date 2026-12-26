@@ -7,7 +7,7 @@ How to cut a release, smoke test it on four machines, and publish it.
 - Push rights to `thetaplex/thetaspool`.
 - [`gh`](https://cli.github.com) installed and logged in: `gh auth login`.
 - On each smoke machine, a model already on disk. The scripts never download one.
-  - macOS: `gpt` (gpt-oss-20b) in `~/.thetaspool/models`. Get it with `thetaspool pull gpt` (13.0 GB).
+  - macOS: `gpt` (gpt-oss-20b) in `~/.thetaspool/models`. Get it with `thetaspool pull gpt` (12.1 GB).
   - Windows laptop (native): `gpt` in `%USERPROFILE%\.thetaspool\models`.
   - WSL: `gpt` in WSL's own `~/.thetaspool/models`. Do not use `/mnt/c`.
   - Any other folder works. Set `THETASPOOL_MODELS` to the folder that contains `gpt/`. On the Windows laptop: `$env:THETASPOOL_MODELS = "C:\Models"`.

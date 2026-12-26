@@ -18,7 +18,7 @@ and how to run it. Replace each `<PLACEHOLDER>`. Do not commit the real values.
    |---|---|
    | `qwen4/` | The `Qwen4-35B-A3B-Q4_K_M` shards and `mtp-Qwen4-35B-A3B-Q8_0.gguf` |
    | `oss20/` | `gpt-oss-20b-MXFP4.gguf` and `eagle3-gpt-oss-20b-Q8_0.gguf` |
-   | `q38/` | The `Qwen3.8-Flash-Next-Q4_K_M` shards and `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` |
+   | `q38/` | The `Qwen3.8-Flash-Next-Q4_K_M` shards and `mtp-Qwen3.8-Flash-Next-Q4_0.gguf` |
 
 3. Optional: add a lifecycle rule that deletes `results/` after 90 days.
 
@@ -75,7 +75,15 @@ Permissions:
 ## 4. Role for GitHub Actions
 
 1. Add the OIDC provider `token.actions.githubusercontent.com` with audience `sts.amazonaws.com`, if the account has none.
-2. Create a role with maximum session duration 6 hours. Trust policy:
+2. Get the subject prefix:
+
+```bash
+gh api repos/<OWNER>/<REPO>/actions/oidc/customization/sub --jq .sub_claim_prefix
+```
+
+The prefix can contain owner and repository ids, for example `repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>`, and AWS refuses the login if the trust policy has a different value. Use it as `<SUBJECT_PREFIX>` in the next step.
+
+3. Create a role with maximum session duration 6 hours. Trust policy:
 
 ```json
 {
@@ -86,13 +94,13 @@ Permissions:
     "Action": "sts:AssumeRoleWithWebIdentity",
     "Condition": {"StringEquals": {
       "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-      "token.actions.githubusercontent.com:sub": "repo:<OWNER>/<REPO>:environment:release-benchmarks"
+      "token.actions.githubusercontent.com:sub": "<SUBJECT_PREFIX>:environment:release-benchmarks"
     }}
   }]
 }
 ```
 
-3. Attach these permissions:
+4. Attach these permissions:
 
 ```json
 {

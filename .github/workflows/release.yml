@@ -328,3 +328,22 @@ jobs:
           TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
           APP_SLUG: ${{ steps.tap-token.outputs.app-slug }}
         run: scripts/update-homebrew-tap.sh "${GITHUB_REF_NAME#v}" dist/SHA256SUMS
+
+  # Only for vX.Y.0: not for patches or candidates. The release is already published.
+  benchmark:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref_name, '.0') && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/release-benchmark.yml
+    with:
+      version: ${{ github.ref_name }}
+    # The AWS values are environment secrets; the called jobs read them from the environment.
+    secrets:
+      AWS_BENCH_ROLE_ARN: ${{ secrets.AWS_BENCH_ROLE_ARN }}
+      AWS_BENCH_BUCKET: ${{ secrets.AWS_BENCH_BUCKET }}
+      AWS_BENCH_INSTANCE_PROFILE: ${{ secrets.AWS_BENCH_INSTANCE_PROFILE }}
+      AWS_BENCH_SECURITY_GROUP: ${{ secrets.AWS_BENCH_SECURITY_GROUP }}
+      AWS_BENCH_SUBNET: ${{ secrets.AWS_BENCH_SUBNET }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

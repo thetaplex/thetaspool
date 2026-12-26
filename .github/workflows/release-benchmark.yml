@@ -1,0 +1,222 @@
+name: Release benchmark
+
+# Definition: docs/reference/benchmarks/release-benchmark.md
+# Setup: docs/how-to/set-up-release-benchmarks.md
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version to benchmark, for example 0.2.0-rc.1
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      # A failed benchmark must not make the release run look failed.
+      from_release:
+        type: boolean
+        default: true
+    # Set in the environment release-benchmarks. A caller must still pass each one.
+    secrets:
+      AWS_BENCH_ROLE_ARN:
+        required: false
+      AWS_BENCH_BUCKET:
+        required: false
+      AWS_BENCH_INSTANCE_PROFILE:
+        required: false
+      AWS_BENCH_SECURITY_GROUP:
+        required: false
+      AWS_BENCH_SUBNET:
+        required: false
+      RELEASE_APP_PRIVATE_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+# One run at a time: the account allows one T4.
+concurrency:
+  group: release-benchmark
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.from_release == true }}
+    environment: release-benchmarks
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+      version: ${{ steps.plan.outputs.version }}
+      previous: ${{ steps.plan.outputs.previous }}
+      llama_release: ${{ steps.plan.outputs.llama_release }}
+      llama_tag: ${{ steps.plan.outputs.llama_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Self-test
+        run: python3 scripts/release_bench.py --self-test
+      - name: Plan the run
+        id: plan
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          AWS_READY: ${{ secrets.AWS_BENCH_ROLE_ARN != '' && secrets.AWS_BENCH_BUCKET != '' && secrets.AWS_BENCH_INSTANCE_PROFILE != '' && secrets.AWS_BENCH_SECURITY_GROUP != '' && secrets.AWS_BENCH_SUBNET != '' }}
+        run: |
+          if ! [[ "$VERSION" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::the version must be X.Y.Z or X.Y.Z-rc.N" >&2
+            exit 1
+          fi
+          version="${VERSION#v}"
+          if [ "$AWS_READY" != true ]; then
+            echo "::notice::Release benchmark skipped: the AWS_BENCH_* secrets are not set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release view "v$version" -R "$GITHUB_REPOSITORY" --json tagName >/dev/null
+          previous=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" -q '.[] | select(.draft | not) | .tag_name' \
+            | python3 scripts/release_bench.py previous "$version")
+          llama=$(python3 scripts/release_bench.py llama-release)
+          read -r llama_release llama_tag <<<"$llama"
+          {
+            echo "ready=true"
+            echo "version=$version"
+            echo "previous=$previous"
+            echo "llama_release=$llama_release"
+            echo "llama_tag=$llama_tag"
+          } >> "$GITHUB_OUTPUT"
+
+  cpu:
+    needs: setup
+    if: needs.setup.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.from_release == true }}
+    timeout-minutes: 360
+    environment: release-benchmarks
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        backend: [cpu]
+    env: &bench-env
+      BACKEND: ${{ matrix.backend }}
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      VERSION: ${{ needs.setup.outputs.version }}
+      PREVIOUS: ${{ needs.setup.outputs.previous }}
+      LLAMA_RELEASE: ${{ needs.setup.outputs.llama_release }}
+      LLAMA_TAG: ${{ needs.setup.outputs.llama_tag }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      BUCKET: ${{ secrets.AWS_BENCH_BUCKET }}
+      INSTANCE_PROFILE: ${{ secrets.AWS_BENCH_INSTANCE_PROFILE }}
+      SECURITY_GROUP: ${{ secrets.AWS_BENCH_SECURITY_GROUP }}
+      SUBNET: ${{ secrets.AWS_BENCH_SUBNET }}
+    steps: &bench-steps
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_BENCH_ROLE_ARN }}
+          aws-region: us-east-1
+          # The wait for the machine is longer than the default hour.
+          role-duration-seconds: 21600
+          mask-aws-account-id: true
+      - name: Run on AWS
+        run: scripts/aws-bench/release-run.sh run
+      - name: Delete the machine
+        if: always()
+        run: scripts/aws-bench/release-run.sh cleanup
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-bench-${{ matrix.backend }}
+          path: out/
+          if-no-files-found: ignore
+
+  # CUDA, then Vulkan, each on its own machine.
+  gpu:
+    needs: setup
+    if: needs.setup.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.from_release == true }}
+    timeout-minutes: 360
+    environment: release-benchmarks
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        backend: [cuda, vulkan]
+    env: *bench-env
+    steps: *bench-steps
+
+  report:
+    needs: [setup, cpu, gpu]
+    if: ${{ !cancelled() && needs.setup.outputs.ready == 'true' }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ inputs.from_release == true }}
+    environment: release-benchmarks
+    env:
+      VERSION: ${{ needs.setup.outputs.version }}
+      APP_ID: ${{ vars.RELEASE_APP_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-bench-*
+          path: out
+      - name: Write the results page
+        run: |
+          name="$(date -u +%F)-release-$VERSION"
+          mkdir -p page
+          mapfile -t results < <(find out -name 'results-*.json' 2>/dev/null)
+          if [ "${#results[@]}" = 0 ]; then
+            echo "::error::no results from any backend" >&2
+            exit 1
+          fi
+          python3 scripts/release_bench.py render "page/$name.md" "${results[@]}"
+          for f in "${results[@]}"; do
+            cp "$f" "page/$name-${f##*results-}"
+          done
+          head -c 1000000 "page/$name.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-bench-page
+          path: page/
+
+      # A pull request only for a final version. The app token lets CI run on it.
+      - name: Get a token for the pull request
+        id: token
+        if: env.APP_ID != '' && !contains(env.VERSION, '-rc.')
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@v7
+        if: steps.token.outcome == 'success'
+        with:
+          ref: main
+          path: main
+          token: ${{ steps.token.outputs.token }}
+      - name: Open the pull request
+        if: steps.token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+        run: |
+          branch="benchmarks/release-$VERSION-$GITHUB_RUN_ID"
+          cp page/* main/docs/reference/benchmarks/
+          cd main
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add docs/reference/benchmarks
+          git commit -qm "docs(benchmarks): release $VERSION"
+          git push -q origin "$branch"
+          gh pr create --base main --head "$branch" --title "docs(benchmarks): release $VERSION" \
+            --body "Results of the release benchmark, run $GITHUB_RUN_ID. Read the regressions at the top of the page first."

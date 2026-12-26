@@ -9,6 +9,7 @@ All notable changes are recorded here. The format follows
 ### Added
 
 - The short names and their details are in `~/.thetaspool/config.yaml`. You can add, change or remove models. `pull` and `list` write this file when it is absent. See the [config file](docs/reference/cli.md#config-file) and ADR 37.
+- A release benchmark compares each `vX.Y.0` with the previous release and llama.cpp on AWS. See the [definition](docs/reference/benchmarks/release-benchmark.md).
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
 - `run` prints a `first token` line on stderr, before the statistics, with the time to the first token and to the first visible text.
 

@@ -107,9 +107,14 @@ def parse_version(text):
     return tuple(int(x) for x in m.groups()[:3]) + (int(m.group(4)) if m.group(4) else None,)
 
 
+def is_main(version):
+    """True for a build of a commit without a release: main-<commit>."""
+    return re.fullmatch(r"main-[0-9a-f]{7,40}", version) is not None
+
+
 def previous_version(version, tags):
     """The highest final release of an earlier minor or major version; candidates never count."""
-    target = parse_version(version)[:2]
+    target = (float("inf"),) if is_main(version) else parse_version(version)[:2]
     older = []
     for tag in tags:
         try:
@@ -125,8 +130,9 @@ def previous_version(version, tags):
 
 def pick_index(version, kind, n):
     """The same part for a candidate and its final version."""
-    major, minor, patch, _ = parse_version(version)
-    digest = hashlib.sha256(f"{major}.{minor}.{patch}:{kind}".encode()).digest()
+    # Every build of main gets the same text, so that these runs can be compared.
+    name = "main" if is_main(version) else "{}.{}.{}".format(*parse_version(version))
+    digest = hashlib.sha256(f"{name}:{kind}".encode()).digest()
     return int.from_bytes(digest[:8], "big") % n
 
 
@@ -698,10 +704,16 @@ def fetch(args):
     machine_name = platform.machine()
     target = {"x86_64": "x86_64", "aarch64": "aarch64"}[machine_name]
     for label, version in (("new", args.version), ("previous", args.previous)):
-        version = version.lstrip("v")
-        parse_version(version)
         dest = root / label
         dest.mkdir(parents=True, exist_ok=True)
+        if is_main(version):  # no release: build this checkout with the features of the release files
+            repo = pathlib.Path(__file__).resolve().parent.parent
+            subprocess.run(["cargo", "build", "--release", "--locked", "--features", "cuda,vulkan",
+                            "--target-dir", str(root / "build")], cwd=repo, check=True)
+            shutil.copy2(root / "build" / "release" / "thetaspool", dest)
+            continue
+        version = version.lstrip("v")
+        parse_version(version)
         base = f"https://github.com/{REPO}/releases/download/v{version}"
         asset = f"thetaspool-{target}-unknown-linux-gnu.tar.gz"
         get(f"{base}/{asset}", dest / asset)
@@ -801,6 +813,9 @@ def self_test():
     assert previous_version("v0.2.0-rc.2", tags) == "0.1.4"
     assert previous_version("0.2.1", tags) == "0.1.4"
     assert previous_version("1.0.0", tags) == "0.2.1"
+    assert previous_version("main-0123abc", tags) == "0.2.1"
+    assert not is_main("main") and not is_main("main-0123abc; rm")
+    assert pick_index("main-0123abc", "long", 1000) == pick_index("main-4567def", "long", 1000)
 
     assert not parts("a <|im_start|> line\n", 1) and parts("a plain line\n", 1)
     assert mostly_data("| a | b |\n| 1 | 2 |\ntext") and mostly_data("const A: u8 = 1;\nconst B: u8 = 2;")

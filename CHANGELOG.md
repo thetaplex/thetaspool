@@ -35,6 +35,7 @@ All notable changes are recorded here. The format follows
 - With `--mtp`, Qwen updates the draft cache after a prompt or verification without loading or running the draft block's experts for those updates (ADR 31).
 - CUDA keeps new gpt-oss attention keys and values on the device until the CPU reads the cache.
 - CUDA: gpt-oss-20b prompts read each key and value once for eight query heads, on tensor cores in half precision (ADR 33). Greedy text can differ, because the new kernel rounds differently.
+- CPU on x86-64 with AVX-512 VNNI but no AVX-VNNI, such as Intel Cascade Lake: prompts and replies use the VNNI kernels, for faster prompts and replies.
 - CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23, except gpt-oss on macOS, ADR 29), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).
 - CPU on x86-64: `run` and `serve` hold a Q8_0 output head in private memory, split in two, so that a greedy pick reads about half of it (ADR 24). The backend line says `head split (N GB)`; `--no-lock` turns it off.
 - Windows, CPU: once the trunk is copied, the model files are no longer mapped, so experts are read many at once (ADR 25). While experts are streamed, a small read now and then keeps the drive out of its low-power state.

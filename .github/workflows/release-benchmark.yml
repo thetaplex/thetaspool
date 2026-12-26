@@ -36,7 +36,7 @@ on:
 permissions:
   contents: read
 
-# One run at a time: the account allows one T4.
+# One run at a time: its two GPU machines need 8 vCPUs, the GPU quota of the account.
 concurrency:
   group: release-benchmark
   cancel-in-progress: false
@@ -136,7 +136,7 @@ jobs:
           path: out/
           if-no-files-found: ignore
 
-  # CUDA, then Vulkan, each on its own machine.
+  # CUDA and Vulkan at the same time, each on its own machine.
   gpu:
     needs: setup
     if: needs.setup.outputs.ready == 'true'
@@ -149,7 +149,6 @@ jobs:
       id-token: write
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         backend: [cuda, vulkan]
     env: *bench-env

@@ -44,7 +44,7 @@ run() {
       type=c7gd.2xlarge
       ami=/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id ;;
     cuda | vulkan)
-      type=g4dn.2xlarge
+      type=g4dn.xlarge
       ami=/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id ;;
     *) echo "unknown backend: $BACKEND" >&2; exit 1 ;;
   esac

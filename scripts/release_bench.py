@@ -7,7 +7,6 @@
     python3 scripts/release_bench.py previous X.Y.Z < tags.txt
     python3 scripts/release_bench.py llama-release
     python3 scripts/release_bench.py fetch --backend B --version V --previous P --llama-tag TAG --dir DIR
-    python3 scripts/release_bench.py models
     python3 scripts/release_bench.py --self-test
 
 `llama-server` must be next to `llama-completion`. --models holds one folder per model (see MODELS).
@@ -418,6 +417,12 @@ def read_files(paths):
                 pass
 
 
+def copy_model(s3, folder, spec):
+    folder.mkdir(parents=True)  # fails if it exists: run_matrix deletes this folder later
+    subprocess.run(["aws", "s3", "cp", "--only-show-errors", "--recursive", f"{s3}/{spec['s3']}/", str(folder),
+                    "--exclude", "*", "--include", spec["gguf"], "--include", spec["draft"][1]], check=True)
+
+
 def model_files(folder, spec):
     """(all shards of the model, the draft file or None)."""
     found = sorted(folder.glob(spec["gguf"]))
@@ -458,14 +463,13 @@ def run_matrix(args):
     prompts = make_prompts(args.repo, args.version)
     (out / "prompts.json").write_text(json.dumps(prompts, indent=1) + "\n", encoding="utf-8")
     options = {e: output_of([exe, "--help"]) for e, exe in (("new", args.new), ("previous", args.previous))}
-    files = {name: model_files(pathlib.Path(args.models) / name, spec) for name, spec in MODELS.items()}
+    files = {}
     result = {
         "version": args.version.lstrip("v"), "previous_version": args.previous_version,
         "llama_version": args.llama_version, "backend": args.backend,
         "date": datetime.date.today().isoformat(), "rounds": args.rounds, "timeout_s": args.timeout,
         "machine": machine(),
-        "models": {n: {"files": [f.name for f in s] + ([d.name] if d else []),
-                       "bytes": sum(f.stat().st_size for f in s)} for n, (s, d) in files.items()},
+        "models": {},
         "prompts": prompts, "commands": {}, "runs": [],
     }
     path = out / f"results-{args.backend}.json"
@@ -484,6 +488,15 @@ def run_matrix(args):
     try:
         for name, drafted, size in cases():
             spec = MODELS[name]
+            if name not in files:
+                folder = pathlib.Path(args.models) / name
+                if args.s3:  # one model on the disk at a time
+                    if files:
+                        shutil.rmtree(folder.parent / list(files)[-1])
+                    copy_model(args.s3, folder, spec)
+                files[name] = model_files(folder, spec)
+                result["models"][name] = {"files": [f.name for f in (*files[name][0], files[name][1]) if f],
+                                          "bytes": sum(f.stat().st_size for f in files[name][0])}
             shards, draft_file = files[name]
             draft = (spec["draft"][0], str(draft_file)) if drafted else None
             every = shards + ([draft_file] if drafted and draft_file else [])
@@ -876,15 +889,29 @@ def self_test():
         assert prompts == make_prompts(root, "0.2.0-rc.1") and len(prompts["gpt"]["long"]["text"]) > 14000
         assert prompts["qwen4"]["short"]["text"].endswith("Explain in detail." + QWEN4_CHAT[1])
         assert prompts["gpt"]["short"]["text"].startswith(GPT_CHAT[0]) and list(prompts["flash"]) == ["short"]
+        # A stand-in for `aws s3 cp` that fails if another model is still on the disk.
+        (root / "aws").write_text(f"#!{sys.executable}\n" + """import pathlib, sys
+to = pathlib.Path(sys.argv[6])
+assert [p.name for p in to.parent.iterdir()] == [to.name], "two models on the disk"
+for name in sys.argv[10], sys.argv[12]:
+    (to / name.replace("*", "")).write_bytes(b"x")
+""")
+        (root / "aws").chmod(0o755)
+        path = os.environ["PATH"]
+        os.environ["PATH"] = f"{root}{os.pathsep}{path}"
         results = []
         for backend in ("cuda", "vulkan"):
             args = argparse.Namespace(
                 backend=backend, version="0.2.0", previous_version="0.1.4", llama_version="b1",
                 new=str(root / "thetaspool"), previous=str(root / "thetaspool-old"),
-                llama=str(root / "llama-completion"), models=str(root / "models"), repo=str(root),
+                llama=str(root / "llama-completion"), models=str(root / ("copies" if backend == "vulkan" else "models")),
+                s3="s3://b" if backend == "vulkan" else None, repo=str(root),
                 out=str(root / "out"), rounds=1, timeout=60, no_drop_caches=True)
             with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
                 results.append(json.loads(run_matrix(args).read_text()))
+        os.environ["PATH"] = path
+        assert results[0]["models"] == results[1]["models"] and len(results[1]["models"]) == len(MODELS)
+        assert [p.name for p in (root / "copies").iterdir()] == [list(MODELS)[-1]]
         runs = results[0]["runs"]
         assert len(runs) == 42
 
@@ -932,12 +959,13 @@ def main(argv=None):
     run.add_argument("--rounds", type=int, default=3)
     run.add_argument("--timeout", type=float, default=600)
     run.add_argument("--no-drop-caches", action="store_true")
+    run.add_argument("--s3", help="copy each model from this S3 URL into --models before its runs, "
+                                  "and delete it before the next model")
     page = sub.add_parser("render")
     page.add_argument("page")
     page.add_argument("results", nargs="+")
     sub.add_parser("previous").add_argument("version")
     sub.add_parser("llama-release")
-    sub.add_parser("models")
     download = sub.add_parser("fetch")
     for name in ("--backend", "--version", "--previous", "--llama-tag", "--dir"):
         download.add_argument(name, required=True)
@@ -952,9 +980,6 @@ def main(argv=None):
             print(previous_version(args.version, sys.stdin.read().split()))
         elif args.command == "llama-release":
             print(*llama_release())
-        elif args.command == "models":
-            for name, spec in MODELS.items():
-                print(name, spec["s3"], spec["gguf"], spec["draft"][1])
         else:
             fetch(args)
     except ValueError as e:

@@ -37,16 +37,20 @@ apt=(apt-get -o DPkg::Lock::Timeout=600)
 "${apt[@]}" install -yq git libgomp1
 [ "$BACKEND" = vulkan ] && "${apt[@]}" install -yq libvulkan1
 
-# Models go on the instance store. Deep Learning AMIs mount it already.
+# Models go on the instance store. Deep Learning AMIs mount it already. There, the rest goes on
+# the system disk: `flash` alone needs 122 GB of the 125 GB.
 if mountpoint -q /opt/dlami/nvme; then
-  work=/opt/dlami/nvme/bench
+  work=/root/bench
+  models=/opt/dlami/nvme/models
   mkdir -p "$work"
 else
   dev=$(lsblk -dno NAME,MODEL | awk '/Instance Storage/{print "/dev/"$1; exit}')
   mkfs.ext4 -q -F "$dev"
   mkdir -p "$work"
   mount "$dev" "$work"
+  models=$work/models
 fi
+df -h
 
 # Keeps partial results when the shutdown timer ends the run.
 while sleep 120; do upload; done &
@@ -67,14 +71,9 @@ bench="$work/bench/scripts/release_bench.py"
 python3 "$bench" fetch --backend "$BACKEND" --version "$VERSION" --previous "$PREVIOUS" \
   --llama-tag "$LLAMA_TAG" --dir "$work/bin"
 
-python3 "$bench" models | while read -r name prefix gguf draft; do
-  aws s3 cp --only-show-errors --recursive "s3://$BUCKET/$prefix/" "$work/models/$name/" \
-    --exclude '*' --include "$gguf" --include "$draft"
-done
-
 # NVRTC, which ThetaSpool's CUDA backend loads at run time.
 export LD_LIBRARY_PATH=/usr/local/cuda/lib:/usr/local/cuda/lib64
 python3 "$bench" run --backend "$BACKEND" --version "$VERSION" --repo "$work/tag" \
   --new "$work/bin/new/thetaspool" --previous "$work/bin/previous/thetaspool" \
   --previous-version "$PREVIOUS" --llama "$(cat "$work/bin/llama-path")" \
-  --llama-version "$LLAMA_RELEASE ($LLAMA_TAG)" --models "$work/models" --out "$work/out"
+  --llama-version "$LLAMA_RELEASE ($LLAMA_TAG)" --models "$models" --s3 "s3://$BUCKET" --out "$work/out"

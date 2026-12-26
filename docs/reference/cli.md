@@ -8,7 +8,7 @@ For every command, `<model>` accepts four forms:
 
 - A folder with one model, such as `models/gpt-oss-20b`.
 - A `.gguf` file. A split part brings its sibling parts.
-- A short name: `qwen4`, `qwen3.8-flash-next`, or `gpt-oss-20b`.
+- A short name from the [config file](#config-file). The default names are `qwen4`, `flash` and `gpt`. Case does not matter.
 - A Hugging Face repo in the local cache: `owner/repo`, or `owner/repo:QUANT` to pick one file.
 
 ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPOOL_MODELS`), and then in the Hugging Face cache.
@@ -82,7 +82,7 @@ Print the token ids of `TEXT` and their decoding.
 
 ## `thetaspool pull <name>`
 
-Download a tested model by short name (`qwen4`, `qwen3.8-flash-next`, or `gpt-oss-20b`), including its MTP file if it has one.
+Download a model by short name from the [config file](#config-file), including its MTP file if it has one.
 Files are saved as plain GGUF files in `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to store models in another folder.
 
@@ -96,8 +96,49 @@ Before renaming `.part` to the final name, `pull` checks the file's size and SHA
 
 ## `thetaspool list`
 
-Print one line for each tested short name.
+Print one line for each short name in the [config file](#config-file), in file order.
 Each line shows the short name, the Hugging Face repo, the download size in GB, and the local path if present.
+An unknown size shows as `-`.
+
+## Config file
+
+The file `~/.thetaspool/config.yaml` holds the short names (`%USERPROFILE%\.thetaspool\config.yaml` on Windows).
+`THETASPOOL_MODELS` does not move this file.
+
+```yaml
+models:
+  qwen4:
+    repo: ggml-org/Qwen4-35B-A3B-GGUF
+    quant: Q4_K_M
+    mtp: mtp-Qwen4-35B-A3B-Q8_0.gguf
+    size_gb: 34.9
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| name (the key) | yes | A free label that you can change. It is what you type, and the model folder name |
+| `repo` | yes | Hugging Face repo, `owner/name` |
+| `quant` | yes | Text in the file names of the quantization. Case does not matter |
+| `mtp` | no | MTP draft file: a file name or a path in the repo, ending in `.gguf` |
+| `size_gb` | no | Download size that `list` shows |
+
+- A name and each half of `repo` use letters, digits, `.`, `_` and `-`. They do not start with `.` or `-`.
+- A typed name matches in any case. The folder uses the name as the file writes it.
+- If you change the name of a downloaded model, give its folder the same name.
+- If the file exists, it is the only source of short names. You can add, change and remove models.
+- If the file does not exist, ThetaSpool uses its built-in defaults.
+- `pull` and `list` write the default file when it is absent. They never overwrite a file. Other commands only read it.
+- If they cannot write the file, they print a warning and use the defaults.
+
+A file that cannot be read or parsed is an error. So are these:
+
+- an empty file, or no `models` key
+- an unknown field
+- an invalid value
+- two names that differ only in case
+
+The error shows the file path, and the line or the model name.
+A file path or `owner/repo[:QUANT]` does not use this file.
 
 ## `thetaspool service <command>`
 

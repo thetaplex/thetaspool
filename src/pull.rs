@@ -129,7 +129,7 @@ pub fn select(e: &Entry, files: &[RemoteFile]) -> Vec<RemoteFile> {
         .iter()
         .filter(|f| {
             let base = local_name(f);
-            if e.mtp.is_some_and(|m| f.name == m || base == m) {
+            if e.mtp.as_deref().is_some_and(|m| f.name == m || base == m) {
                 return true;
             }
             f.name.ends_with(".gguf")
@@ -206,14 +206,18 @@ pub fn check_space(need: u64, free: u64) -> io::Result<()> {
 
 /// Pull a tested model by short name into `~/.thetaspool/models/<name>` (`$THETASPOOL_MODELS`).
 pub fn pull(name: &str) -> io::Result<()> {
-    let entry = registry::find(name).ok_or_else(|| {
-        let known = registry::MODELS
+    let models = registry::load_or_create()?;
+    let entry = registry::find(&models, name).ok_or_else(|| {
+        let known = models
             .iter()
-            .map(|e| e.name)
+            .map(|e| e.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        err(format!("unknown model {name}; known: {known}"))
+        let file = registry::config_path().map_or(String::new(), |p| p.display().to_string());
+        err(format!("unknown model {name}; known: {known} (see {file})"))
     })?;
+    // From here on, the name as the config writes it, not as typed.
+    let name = entry.name.as_str();
     if !curl_available() {
         return Err(err("pull needs `curl` on the PATH"));
     }
@@ -547,7 +551,10 @@ mod tests {
         assert_eq!(rev, "1111aaaa");
         assert_eq!(files[0].size, 420);
         assert_eq!(files[0].sha256, None);
-        let picked = select(registry::find("qwen4").unwrap(), &files);
+        let picked = select(
+            registry::find(&registry::defaults(), "qwen4").unwrap(),
+            &files,
+        );
         let names: Vec<&str> = picked.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
@@ -579,7 +586,10 @@ mod tests {
         }"#;
         let (rev, files) = parse_meta(qwen38_json).unwrap();
         assert_eq!(rev, "2222bbbb");
-        let picked = select(registry::find("qwen3.8-flash-next").unwrap(), &files);
+        let picked = select(
+            registry::find(&registry::defaults(), "flash").unwrap(),
+            &files,
+        );
         let names: Vec<&str> = picked.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
@@ -604,7 +614,10 @@ mod tests {
         }"#;
         let (rev, files) = parse_meta(gpt_json).unwrap();
         assert_eq!(rev, "3333cccc");
-        let picked = select(registry::find("gpt-oss-20b").unwrap(), &files);
+        let picked = select(
+            registry::find(&registry::defaults(), "gpt").unwrap(),
+            &files,
+        );
         let names: Vec<&str> = picked.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["gpt-oss-20b-MXFP4.gguf"]);
     }
@@ -626,10 +639,29 @@ mod tests {
 
     #[test]
     fn unknown_model_error_lists_known_names() {
+        let _env_lock = registry::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `pull` writes the config file, so give it a home of its own.
+        let home = std::env::temp_dir().join(format!("ts-pull-unknown-{}", std::process::id()));
+        let saved = ["HOME", "USERPROFILE"].map(|k| (k, std::env::var_os(k)));
+        // Safety: guarded by ENV_LOCK.
+        unsafe { saved.iter().for_each(|(k, _)| std::env::set_var(k, &home)) };
         let msg = pull("llama-9").unwrap_err().to_string();
+        // Safety: restore the variables saved above.
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(home);
+        assert!(msg.contains("config.yaml"), "unexpected message: {msg}");
         assert!(msg.contains("llama-9"), "unexpected message: {msg}");
-        for e in &registry::MODELS {
-            assert!(msg.contains(e.name), "missing {} in: {msg}", e.name);
+        for e in &registry::defaults() {
+            assert!(msg.contains(&e.name), "missing {} in: {msg}", e.name);
         }
     }
 
@@ -824,7 +856,13 @@ mod tests {
         std::fs::create_dir_all(&models_e).unwrap();
         std::fs::create_dir_all(&hf_cache).unwrap();
 
-        let env = EnvGuard::new(&["HF_ENDPOINT", "THETASPOOL_MODELS", "HF_HUB_CACHE"]);
+        let env = EnvGuard::new(&[
+            "HF_ENDPOINT",
+            "THETASPOOL_MODELS",
+            "HF_HUB_CACHE",
+            "HOME",
+            "USERPROFILE",
+        ]);
         let _server = ServerGuard {
             addr,
             stop,
@@ -835,12 +873,20 @@ mod tests {
         env.set("HF_ENDPOINT", &endpoint);
         env.set("THETASPOOL_MODELS", &models_a);
         env.set("HF_HUB_CACHE", &hf_cache);
+        let home = models_e.with_file_name("home");
+        env.set("HOME", &home);
+        env.set("USERPROFILE", &home);
 
-        let final_a = models_a.join("gpt-oss-20b").join("gpt-oss-20b-MXFP4.gguf");
+        let final_a = models_a.join("gpt").join("gpt-oss-20b-MXFP4.gguf");
         let part_a = part_path(&final_a);
 
-        // (a) Fresh pull downloads the file.
-        pull("gpt-oss-20b").unwrap();
+        // (a) Fresh pull downloads the file, into the folder the config names.
+        pull("GPT").unwrap();
+        let folders: Vec<_> = std::fs::read_dir(&models_a)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(folders, ["gpt"]);
         assert_eq!(std::fs::read(&final_a).unwrap(), payload);
         assert!(!part_a.exists());
         assert_eq!(file_reqs.load(Ordering::SeqCst), 1);
@@ -849,22 +895,22 @@ mod tests {
         std::fs::remove_file(&final_a).unwrap();
         std::fs::write(&part_a, &payload[..payload.len() / 2]).unwrap();
         saw_range.store(false, Ordering::SeqCst);
-        pull("gpt-oss-20b").unwrap();
+        pull("gpt").unwrap();
         assert!(saw_range.load(Ordering::SeqCst), "expected Range request");
         assert_eq!(std::fs::read(&final_a).unwrap(), payload);
         assert!(!part_a.exists());
         assert_eq!(file_reqs.load(Ordering::SeqCst), 2);
 
         // (c) Second pull makes no file request (only metadata).
-        pull("gpt-oss-20b").unwrap();
+        pull("gpt").unwrap();
         assert_eq!(file_reqs.load(Ordering::SeqCst), 2);
 
         // (d) Corrupt bytes trigger checksum mismatch and delete .part without leaving final file.
         corrupt.store(true, Ordering::SeqCst);
         env.set("THETASPOOL_MODELS", &models_d);
-        let msg = pull("gpt-oss-20b").unwrap_err().to_string();
+        let msg = pull("gpt").unwrap_err().to_string();
         assert!(msg.contains("checksum mismatch"), "unexpected error: {msg}");
-        let final_d = models_d.join("gpt-oss-20b").join("gpt-oss-20b-MXFP4.gguf");
+        let final_d = models_d.join("gpt").join("gpt-oss-20b-MXFP4.gguf");
         assert!(!final_d.exists());
         assert!(!part_path(&final_d).exists());
 
@@ -878,13 +924,13 @@ mod tests {
         std::fs::write(snap_dir.join("gpt-oss-20b-MXFP4.gguf"), &payload).unwrap();
         env.set("THETASPOOL_MODELS", &models_e);
         let reqs_before = file_reqs.load(Ordering::SeqCst);
-        pull("gpt-oss-20b").unwrap();
+        pull("gpt").unwrap();
         assert_eq!(file_reqs.load(Ordering::SeqCst), reqs_before);
-        assert!(!models_e.join("gpt-oss-20b").exists());
+        assert!(!models_e.join("gpt").exists());
 
         // (f) Non-200 metadata response reports HTTP status and URL.
         fail_meta.store(true, Ordering::SeqCst);
-        let msg = pull("gpt-oss-20b").unwrap_err().to_string();
+        let msg = pull("gpt").unwrap_err().to_string();
         assert!(msg.contains("HTTP 404"), "unexpected error: {msg}");
         assert!(msg.contains(&endpoint), "missing URL in error: {msg}");
     }
@@ -894,13 +940,13 @@ mod tests {
     fn registry_metadata_online() {
         let endpoint = hf_endpoint();
         let token = hf_token();
-        for entry in &registry::MODELS {
+        for entry in &registry::defaults() {
             let url = format!(
                 "{endpoint}/api/models/{}/revision/main?blobs=true",
                 entry.repo
             );
-            let json = fetch_meta(&url, token.as_deref()).expect(entry.name);
-            let (_, files) = parse_meta(&json).expect(entry.name);
+            let json = fetch_meta(&url, token.as_deref()).expect(&entry.name);
+            let (_, files) = parse_meta(&json).expect(&entry.name);
             let selected = select(entry, &files);
             assert!(
                 !selected.is_empty(),
@@ -912,8 +958,8 @@ mod tests {
             for f in &selected {
                 assert!(f.size > 0, "{}: {} has size 0", entry.name, f.name);
             }
-            if let Some(mtp) = entry.mtp {
-                let is_mtp = |f: &RemoteFile| f.name == mtp || local_name(f) == mtp;
+            if let Some(mtp) = &entry.mtp {
+                let is_mtp = |f: &RemoteFile| f.name == *mtp || local_name(f) == mtp;
                 assert!(
                     selected.iter().any(is_mtp),
                     "{}: missing MTP file {mtp}",

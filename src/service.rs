@@ -1737,7 +1737,7 @@ WantedBy=default.target
         )
         .unwrap();
         let second = invocation(
-            &["gpt-oss-20b".into(), "--port".into(), "9090".into()],
+            &["gpt".into(), "--port".into(), "9090".into()],
             |_| None,
             &[],
             PathBuf::from("/bin/thetaspool"),

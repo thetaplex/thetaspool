@@ -7,10 +7,10 @@ How to cut a release, smoke test it on four machines, and publish it.
 - Push rights to `thetaplex/thetaspool`.
 - [`gh`](https://cli.github.com) installed and logged in: `gh auth login`.
 - On each smoke machine, a model already on disk. The scripts never download one.
-  - macOS: `gpt-oss-20b` in `~/.thetaspool/models`. Get it with `thetaspool pull gpt-oss-20b` (12.1 GB).
-  - Windows laptop (native): `gpt-oss-20b` in `%USERPROFILE%\.thetaspool\models`.
-  - WSL: `gpt-oss-20b` in WSL's own `~/.thetaspool/models`. Do not use `/mnt/c`.
-  - Any other folder works. Set `THETASPOOL_MODELS` to the folder that contains `gpt-oss-20b/`. On the Windows laptop: `$env:THETASPOOL_MODELS = "C:\Models"`.
+  - macOS: `gpt` (gpt-oss-20b) in `~/.thetaspool/models`. Get it with `thetaspool pull gpt` (12.1 GB).
+  - Windows laptop (native): `gpt` in `%USERPROFILE%\.thetaspool\models`.
+  - WSL: `gpt` in WSL's own `~/.thetaspool/models`. Do not use `/mnt/c`.
+  - Any other folder works. Set `THETASPOOL_MODELS` to the folder that contains `gpt/`. On the Windows laptop: `$env:THETASPOOL_MODELS = "C:\Models"`.
   - Or pass the full `.gguf` path as `MODEL` (`-Model` on Windows) instead of the short name.
 - No ThetaSpool service installed on the smoke machine:
 
@@ -77,7 +77,7 @@ Run both scripts for the rc tag. Each machine prints one line per check, then a 
 ### macOS
 
 ```bash
-scripts/smoke.sh vX.Y.Z-rc.1 gpt-oss-20b
+scripts/smoke.sh vX.Y.Z-rc.1 gpt
 ```
 
 ### Linux container
@@ -93,13 +93,13 @@ docker run --rm -it -v "$PWD/scripts:/s:ro" ubuntu:24.04 bash -c 'apt-get update
 Inside WSL, from the repository checkout:
 
 ```bash
-scripts/smoke.sh vX.Y.Z-rc.1 gpt-oss-20b
+scripts/smoke.sh vX.Y.Z-rc.1 gpt
 ```
 
 ### Windows (native, PowerShell)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z-rc.1 -Model gpt-oss-20b
+powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z-rc.1 -Model gpt
 ```
 
 winget support is planned. The `winget` check tests the manifests locally. It prints `SKIP` unless the setting is on. Once, in an admin shell, run:
@@ -119,14 +119,14 @@ winget settings --enable LocalManifestFiles
 Build the fix, then point the script at the local binary. `X.Y.Z` must be the version the build reports (`thetaspool --version`).
 
 ```bash
-THETASPOOL_SMOKE_BIN=target/release/thetaspool scripts/smoke.sh vX.Y.Z gpt-oss-20b
+THETASPOOL_SMOKE_BIN=target/release/thetaspool scripts/smoke.sh vX.Y.Z gpt
 ```
 
 PowerShell:
 
 ```powershell
 $env:THETASPOOL_SMOKE_BIN = 'target\release\thetaspool.exe'
-powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z -Model gpt-oss-20b
+powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Tag vX.Y.Z -Model gpt
 ```
 
 ## 4. Gate

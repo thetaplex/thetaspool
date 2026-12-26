@@ -28,7 +28,8 @@ const USAGE: &str = "usage:
   thetaspool --help | -h | help
 
 <model> is a .gguf file, a folder, a Hugging Face repo (owner/repo[:QUANT]),
-or a short name (qwen4, qwen3.8-flash-next, gpt-oss-20b) in ~/.thetaspool/models/<name>
+or a short name from ~/.thetaspool/config.yaml (by default qwen4,
+flash, gpt) in ~/.thetaspool/models/<name>
 ($THETASPOOL_MODELS) or the Hugging Face cache. MTP is off unless you pass
 --mtp (or --mtp FILE). --ignore-eos is for benchmarks: run writes exactly -n
 tokens and never picks an end token.";
@@ -204,8 +205,13 @@ fn main() {
 }
 
 fn list() {
-    for e in &thetaspool::registry::MODELS {
-        let found = thetaspool::gguf::resolve(Path::new(e.name))
+    let models = thetaspool::registry::load_or_create().unwrap_or_else(|e| die(e));
+    let widths = (
+        models.iter().map(|e| e.name.len()).max().unwrap_or(0),
+        models.iter().map(|e| e.repo.len()).max().unwrap_or(0),
+    );
+    for e in &models {
+        let found = thetaspool::gguf::resolve(Path::new(&e.name))
             .ok()
             .and_then(|v| v.into_iter().next())
             .map(|p| {
@@ -215,7 +221,10 @@ fn list() {
                     .map(Path::to_path_buf);
                 dir.unwrap_or(p)
             });
-        println!("{}", thetaspool::registry::list_line(e, found.as_deref()));
+        println!(
+            "{}",
+            thetaspool::registry::list_line(e, widths, found.as_deref())
+        );
     }
 }
 

@@ -69,7 +69,7 @@ gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetas
 ## Quickstart
 
 1. Download a tested model. Qwen4-35B-A3B (34.9 GB, including its 2 GB MTP file
-   for faster replies) gives the best answers; `gpt-oss-20b` (12.1 GB) is smaller.
+   for faster replies) gives the best answers; gpt-oss-20b (`gpt`, 12.1 GB) is smaller.
 
    ```bash
    thetaspool pull qwen4
@@ -78,7 +78,7 @@ gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetas
    Or pull the smaller model:
 
    ```bash
-   thetaspool pull gpt-oss-20b
+   thetaspool pull gpt
    ```
 
 2. Ask it something:
@@ -124,9 +124,10 @@ thetaspool inspect <model>
 thetaspool tokenize <model> TEXT
 ```
 
-`<model>` is a short name (`qwen4`, `qwen3.8-flash-next`, `gpt-oss-20b`), a
+`<model>` is a short name (`qwen4`, `flash`, `gpt`), a
 folder holding one model, a `.gguf` file, or a Hugging Face repo already in the
 local cache (`owner/repo[:QUANT]`).
+You can add or change short names in [the config file](docs/reference/cli.md#config-file).
 
 See [docs/reference/cli.md](docs/reference/cli.md) for every option.
 

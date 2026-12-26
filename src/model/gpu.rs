@@ -222,13 +222,7 @@ pub(super) fn encode_experts(
     };
     let ws: Vec<&[Wrapped; 3]> = experts
         .iter()
-        .map(|e| {
-            e.gpu.get_or_init(|| {
-                timed("expert wrap", || {
-                    [0, 1, 2].map(|i| g.wrap_matrix(&e.proj(i)))
-                })
-            })
-        })
+        .map(|e| timed("expert wrap", || g.wrap_expert(e)))
         .collect();
     // One dispatch per projection for all experts, which needs them to share
     // each projection's type and shape.
@@ -298,7 +292,6 @@ pub(super) fn encode_experts(
 /// `block_a`'s results that `block_b` needs.
 struct Pending {
     t: usize,
-    pos: usize,
     /// The QSA indexer's key projections, recorded after the sync.
     index_keys: Option<Buf>,
     lg: Buf,
@@ -407,22 +400,8 @@ impl Model {
         {
             return Ok(None);
         }
-        let ws: Vec<&[Wrapped; 3]> = experts
-            .iter()
-            .map(|e| {
-                e.gpu
-                    .get_or_init(|| [0, 1, 2].map(|i| g.wrap_matrix(&e.proj(i))))
-            })
-            .collect();
-        let tab = |i: usize| {
-            let mut b = g.buf(e_n * 8);
-            b.u64s_mut()
-                .iter_mut()
-                .zip(&ws)
-                .for_each(|(o, w)| *o = w[i].address());
-            b
-        };
-        let tabs = [tab(0), tab(1), tab(2)];
+        let ws: Vec<&[Wrapped; 3]> = experts.iter().map(|e| g.wrap_expert(e)).collect();
+        let tabs = g.expert_tables(layer, &ws);
         for w in ws.iter().flat_map(|w| w.iter()) {
             b.reads(w);
         }
@@ -651,6 +630,23 @@ impl Model {
         let name = format!("{p}.nextn.eh_proj.weight");
         let h = self.gmm(g, &mut b, &name, &x, ins.len());
         b.barrier();
+        if rows.is_none() {
+            // Catch-up needs only the cache. The next pair starts from a trunk
+            // output, so neither attention scores nor expert outputs are used.
+            let LayerState::Attn { k, v, .. } = kv else {
+                unreachable!()
+            };
+            let (xa, _, _) = self.hyper_gpu(g, &mut b, &p, "attn", &h, t, None);
+            b.barrier();
+            let ik = (c.idx_ratio.get(l).copied().unwrap_or(0) > 0)
+                .then(|| self.gmm(g, &mut b, &format!("{p}.indexer.k_proj.weight"), &xa, t));
+            self.append_kv_gpu(g, &mut b, &p, &xa, t, pos, k, v);
+            timed("mtp", || b.run());
+            if let Some(ik) = ik {
+                self.record_keys(l, &ik, t, kv);
+            }
+            return Ok((vec![], None));
+        }
         let mut pend = self.block_a(g, &mut b, l, &p, kv, &h, t, pos, false, None);
         let resident = self
             .block_b_resident(g, &mut b, l, &p, &pend, &h, None)?
@@ -671,7 +667,7 @@ impl Model {
         });
         timed("mtp", || b.run());
         if let Some(ik) = keys {
-            self.record_keys(l, &ik, t, pos, kv);
+            self.record_keys(l, &ik, t, kv);
         }
         let rows_of = |x: &Buf, n: usize| -> Vec<Vec<f32>> {
             x.f32s()[..t * n].chunks(n).map(<[f32]>::to_vec).collect()
@@ -818,7 +814,7 @@ impl Model {
         })?;
         timed("gpu to end", || b.run());
         for (l, ik) in late_keys {
-            self.record_keys(l, &ik, t, pos, &mut st.layers[l]);
+            self.record_keys(l, &ik, t, &mut st.layers[l]);
         }
         if let Some(u) = undo {
             for (l, ch) in late {
@@ -901,7 +897,6 @@ impl Model {
             sgate,
             sup,
             t,
-            pos,
             index_keys,
             lg,
             xf,
@@ -933,7 +928,7 @@ impl Model {
         let c = &self.cfg;
         let (d, hc, lr, t) = (c.hidden, c.hc, c.lowrank, pend.t);
         if let Some(ik) = &pend.index_keys {
-            self.record_keys(l, ik, t, pend.pos, ls);
+            self.record_keys(l, ik, t, ls);
         }
         if let (Some(u), Some(ch)) = (lin, pend.conv_hist.take()) {
             *u = (Saved::Gpu(ch.0), Saved::Gpu(ch.1));
@@ -1028,9 +1023,8 @@ impl Model {
         Ok(())
     }
 
-    /// Record layer `l`'s indexer keys `ik` (below the QSA budget), once the
-    /// GPU has run.
-    fn record_keys(&self, l: usize, ik: &Buf, t: usize, pos: usize, ls: &mut LayerState) {
+    /// Record deferred indexer keys after the GPU has run.
+    fn record_keys(&self, l: usize, ik: &Buf, t: usize, ls: &mut LayerState) {
         if let LayerState::Attn {
             idx_raw,
             idx_blocks,
@@ -1039,7 +1033,10 @@ impl Model {
         {
             let ratio = self.cfg.idx_ratio.get(l).copied().unwrap_or(0);
             let p = format!("blk.{l}");
-            self.index_tokens(&p, ratio, ik, None, t, pos, idx_raw, idx_blocks);
+            // Catch-up only writes keys, even past the selection budget.
+            for row in ik.f32s().chunks_exact(ik.f32s().len() / t) {
+                self.index_push(&p, ratio, row.to_vec(), idx_raw, idx_blocks);
+            }
         }
     }
 
@@ -1475,7 +1472,7 @@ impl Model {
         p: &str,
         ratio: usize,
         ik: &Buf,
-        iq: Option<&Buf>,
+        iq: &Buf,
         t: usize,
         pos: usize,
         idx_raw: &mut Vec<Vec<f32>>,
@@ -1494,16 +1491,85 @@ impl Model {
         (0..t)
             .into_par_iter()
             .map(|ti| {
-                let q = iq.map(|q| {
-                    let n = q.f32s().len() / t;
-                    &q.f32s()[ti * n..(ti + 1) * n]
-                });
+                let n = iq.f32s().len() / t;
+                let q = &iq.f32s()[ti * n..(ti + 1) * n];
                 (
-                    self.index_blocks(p, ratio, q, pos + ti, &blocks[..done[ti]]),
+                    self.index_blocks(p, ratio, Some(q), pos + ti, &blocks[..done[ti]]),
                     done[ti],
                 )
             })
             .collect()
+    }
+
+    /// Append K and V in place, leaving the two buffers for attention.
+    #[allow(clippy::too_many_arguments)]
+    fn append_kv_gpu(
+        &self,
+        g: &Gpu,
+        b: &mut Batch,
+        p: &str,
+        x: &Buf,
+        t: usize,
+        pos: usize,
+        kc: &mut Store,
+        vc: &mut Store,
+    ) -> (Wrapped, Wrapped) {
+        let kvdim = self.kvdim();
+        let ks = self.gmm(g, b, &format!("{p}.attn_k.weight"), x, t);
+        kc.resize((pos + t) * kvdim);
+        vc.resize((pos + t) * kvdim);
+        let (kw, vw) = (kc.gpu(g), vc.gpu(g));
+        let (vm, vwt) = self.gm(g, &format!("{p}.attn_v.weight"));
+        b.matmul(&vm, &vwt, x.at(0), None, t, vw.at(pos * kvdim));
+        b.barrier();
+        let kn = self.gv(g, &format!("{p}.attn_k_norm.weight"));
+        self.norm_rope_gpu(
+            b,
+            &ks,
+            kw.at(pos * kvdim),
+            &kn,
+            self.cfg.n_kv,
+            self.cfg.head_dim,
+            t,
+            pos,
+        );
+        (kw, vw)
+    }
+
+    /// Input heads are K or [Q | gate]. The output has one head of each.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_rope_gpu(
+        &self,
+        b: &mut Batch,
+        x: &Buf,
+        y: crate::metal::Ref,
+        w: &Wrapped,
+        heads: usize,
+        stride: usize,
+        t: usize,
+        pos: usize,
+    ) {
+        let c = &self.cfg;
+        let hd = c.head_dim;
+        b.call(
+            "norm_rope",
+            &[
+                x.at(0).into(),
+                y.into(),
+                w.at(0).into(),
+                hd.into(),
+                (heads * stride).into(),
+                stride.into(),
+                (heads * hd).into(),
+                hd.into(),
+                c.rope_dim.into(),
+                c.rope_theta.into(),
+                pos.into(),
+                c.eps.into(),
+            ],
+            [heads, t, 1],
+            hd,
+        );
     }
 
     /// Gated attention with the QSA indexer's key selection past its budget.
@@ -1527,7 +1593,6 @@ impl Model {
         let c = &self.cfg;
         let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
         assert!(hd <= 256 && hd.is_multiple_of(4));
-        let kvdim = nkv * hd;
         let ratio = c.idx_ratio.get(layer).copied().unwrap_or(0);
         // Past the budget, the indexer projections go first in their own
         // command buffer, so the CPU picks keys while the GPU runs Q, K, V.
@@ -1538,19 +1603,14 @@ impl Model {
             (ik, iq)
         });
         let qg = self.gmm(g, b, &format!("{p}.attn_q.weight"), x, t);
-        let ks = self.gmm(g, b, &format!("{p}.attn_k.weight"), x, t);
-        kc.resize((pos + t) * kvdim);
-        vc.resize((pos + t) * kvdim);
-        let (kw, vw) = (kc.gpu(g), vc.gpu(g));
-        let (vm, vwt) = self.gm(g, &format!("{p}.attn_v.weight"));
-        b.matmul(&vm, &vwt, x.at(0), None, t, vw.at(pos * kvdim));
+        let (kw, vw) = self.append_kv_gpu(g, b, p, x, t, pos, kc, vc);
         let mut sel: Option<(Buf, Buf)> = None;
         if ratio > 0 {
             if let Some((ik, iq)) = early {
                 b.flush();
                 timed("gpu before indexer", || b.wait_but_last());
                 let lists = timed("indexer (cpu)", || {
-                    self.index_tokens(p, ratio, &ik, Some(&iq), t, pos, idx_raw, idx_blocks)
+                    self.index_tokens(p, ratio, &ik, &iq, t, pos, idx_raw, idx_blocks)
                 });
                 // Each token's keys: its chosen blocks (all keys within the
                 // budget) and the keys past its last complete block. With 8
@@ -1612,40 +1672,9 @@ impl Model {
                 *deferred = Some(self.gmm(g, b, &format!("{p}.indexer.k_proj.weight"), x, t));
             }
         }
-        b.barrier();
         let q = g.buf(t * nh * hd * 4);
         let qn = self.gv(g, &format!("{p}.attn_q_norm.weight"));
-        let kn = self.gv(g, &format!("{p}.attn_k_norm.weight"));
-        let rope = |b: &mut Batch,
-                    x: &Buf,
-                    y: crate::metal::Ref,
-                    w: &Wrapped,
-                    heads: usize,
-                    xs: usize,
-                    xh: usize,
-                    ys: usize| {
-            b.call(
-                "norm_rope",
-                &[
-                    x.at(0).into(),
-                    y.into(),
-                    w.at(0).into(),
-                    hd.into(),
-                    xs.into(),
-                    xh.into(),
-                    ys.into(),
-                    hd.into(),
-                    c.rope_dim.into(),
-                    c.rope_theta.into(),
-                    pos.into(),
-                    c.eps.into(),
-                ],
-                [heads, t, 1],
-                hd,
-            );
-        };
-        rope(b, &qg, q.at(0), &qn, nh, nh * 2 * hd, 2 * hd, nh * hd);
-        rope(b, &ks, kw.at(pos * kvdim), &kn, nkv, kvdim, hd, kvdim);
+        self.norm_rope_gpu(b, &qg, q.at(0), &qn, nh, 2 * hd, t, pos);
         b.barrier();
         let out = g.buf(t * nh * hd * 4);
         let scale = 1.0 / (hd as f32).sqrt();

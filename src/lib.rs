@@ -14,7 +14,6 @@ pub mod quant;
 pub mod registry;
 pub mod server;
 pub mod service;
-pub mod spec;
 pub mod store;
 pub mod team;
 pub mod tokenizer;

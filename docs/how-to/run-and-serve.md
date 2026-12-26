@@ -62,6 +62,10 @@ and are skipped. The cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
 ```
 
 The reply goes to stdout; the backend, cache size and speed go to stderr.
+The `first token` line gives the time to the first token. It counts from the
+start of the command, so it includes the model load. `first text` is the time
+to the first visible text. It is later when gpt-oss reasons first, because
+the reasoning is hidden.
 `-n` caps the answer length (default 1024 tokens). Reasoning is not counted.
 `--think` lets Qwen4 reason before answering. For gpt-oss, `run` prints the user-facing content and hides
 the Harmony `analysis` channel by default. Pass `--raw-output` to print the
@@ -194,12 +198,8 @@ against 30.9 GB), and the disk is the limit.
 ./target/release/thetaspool run models/qwen4-35b-a3b --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
-MTP is off by default; `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files; `--mtp FILE` names it. `--draft N` changes the number of drafted tokens (default 3; 0 turns drafting off).
+MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files. `--mtp FILE` names it. With `--mtp`, a step drafts up to 3 tokens. `--draft N` sets another maximum, and `--draft 0` turns drafting off. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right.
 
-`--draft auto` drafts only while measurements in the reply say that it pays. It
-uses the MTP block with `--mtp`, and otherwise text that the prompt and reply
-already hold. It is off by default, applies to greedy replies and does not change
-the text.
 `serve` takes the same options.
 
 ## Serve an agent

@@ -102,10 +102,10 @@ impl Invocation {
     }
 }
 
-/// Whether the word after `--mtp` is its value: a `.gguf` file or `auto`.
+/// Whether the word after `--mtp` is its value: a `.gguf` file.
 /// Otherwise `--mtp` is bare and the word stays a separate argument.
 pub fn takes_mtp_value(word: &str) -> bool {
-    word == "auto" || word.to_ascii_lowercase().ends_with(".gguf")
+    word.to_ascii_lowercase().ends_with(".gguf")
 }
 
 /// Build the stored service invocation from the raw argv after `install`.
@@ -145,12 +145,7 @@ pub fn invocation(
         args.push(a.clone());
         match (a.as_str(), argv.get(i + 1)) {
             ("--mtp", Some(v)) if takes_mtp_value(v) => {
-                let resolved = if v == "auto" {
-                    v.clone()
-                } else {
-                    abs_if_exists(v)?
-                };
-                args.push(resolved);
+                args.push(abs_if_exists(v)?);
                 i += 2;
                 continue;
             }
@@ -1584,7 +1579,7 @@ WantedBy=default.target
         assert_eq!(round, inv);
 
         // Short name kept as-is, defaults for host/port.
-        let short_argv = vec!["qwen4".into(), "--mtp".into(), "auto".into()];
+        let short_argv = vec!["qwen4".into(), "--mtp".into()];
         let short_inv = invocation(
             &short_argv,
             |_| None,
@@ -1593,7 +1588,7 @@ WantedBy=default.target
             &home,
         )
         .unwrap();
-        assert_eq!(short_inv.args, vec!["serve", "qwen4", "--mtp", "auto"]);
+        assert_eq!(short_inv.args, vec!["serve", "qwen4", "--mtp"]);
         assert_eq!(short_inv.host, "127.0.0.1");
         assert_eq!(short_inv.port, 8080);
 

@@ -804,7 +804,9 @@ impl ExpertCache {
     /// waiting: a token waits only for experts not read yet, and its reads go
     /// before the rest. Each expert is locked in RAM once read (ADR 5); a
     /// failed read is retried on first use.
-    pub fn prefetch_all(&mut self) {
+    /// `then` gets them all, on a thread of its own, once every one is read
+    /// and locked.
+    pub fn prefetch_all(&mut self, then: impl FnOnce(Vec<Arc<Expert>>) + Send + 'static) {
         let total = self.store.total_bytes() as u64;
         let budget = self.budget.get_mut();
         *budget = total.max(*budget);
@@ -833,11 +835,12 @@ impl ExpertCache {
                 .collect(),
         );
         let next = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::new();
         for _ in 0..self.io_threads.clamp(1, BACKGROUND) {
             let (runs, next, loading) = (runs.clone(), next.clone(), loading.clone());
             let (store, shared) = (self.store.clone(), self.inner.clone());
             let activity = self.keep_awake.as_ref().map(KeepAwake::activity);
-            std::thread::spawn(move || {
+            readers.push(std::thread::spawn(move || {
                 while loading.wait_idle() {
                     let Some(run) = runs.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
@@ -886,8 +889,32 @@ impl ExpertCache {
                         read_now();
                     }
                 }
-            });
+            }));
         }
+        let shared = self.inner.clone();
+        std::thread::spawn(move || {
+            for r in readers {
+                let _ = r.join();
+            }
+            // Every expert is claimed: here, or by a request that reads it.
+            let keys = || runs.iter().flatten();
+            let cells: Vec<Cell> = {
+                let inner = shared.lock().unwrap();
+                keys()
+                    .filter_map(|k| inner.map.get(k).map(|e| e.cell.clone()))
+                    .collect()
+            };
+            let mut locked = Vec::with_capacity(cells.len());
+            for c in cells {
+                match c.wait() {
+                    Ok(e) if e.lock() => locked.push(e.clone()),
+                    _ => return,
+                }
+            }
+            if locked.len() == keys().count() && !loading.stop.load(Ordering::Relaxed) {
+                then(locked);
+            }
+        });
     }
 
     /// Whether the background load has yet to read some of `layer`'s experts.
@@ -2252,7 +2279,8 @@ mod tests {
         if cfg!(unix) {
             cache = mapped(cache);
         }
-        cache.prefetch_all();
+        let (tx, all) = std::sync::mpsc::channel();
+        cache.prefetch_all(move |experts| tx.send(experts.len()).unwrap());
         std::thread::scope(|s| {
             for t in 0..2 {
                 let cache = &cache;
@@ -2274,6 +2302,8 @@ mod tests {
             assert!(start.elapsed().as_secs() < 20, "not all claimed");
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Not all could be read, so `then` never runs.
+        assert!(all.recv_timeout(Duration::from_secs(20)).is_err());
         let s = cache.stats();
         assert!((96 * 96..=97 * 96).contains(&s.loaded_bytes), "{s:?}");
         assert_eq!(cache.inner.lock().unwrap().bytes, 96 * 96);
@@ -2285,7 +2315,7 @@ mod tests {
         let shared = cache.inner.clone();
         // Holds the background thread before its first claim.
         let inner = shared.lock().unwrap();
-        cache.prefetch_all();
+        cache.prefetch_all(|_| {});
         // A requested read under way.
         cache.requested.add(1);
         drop(inner);
@@ -2297,6 +2327,20 @@ mod tests {
         assert!(cache.loading(0));
         cache.requested.done();
         loaded(&cache, 0);
+    }
+
+    /// `then` gets every expert, also those that requests read.
+    #[cfg(unix)]
+    #[test]
+    fn background_load_hands_over_every_expert() {
+        let mut cache = small_cache("then", 2, 32, 1, 2);
+        // Without the layer whose reads fail.
+        Arc::get_mut(&mut cache.store).unwrap().layers.pop();
+        let (tx, all) = std::sync::mpsc::channel();
+        cache.prefetch_all(move |experts| tx.send(experts.len()).unwrap());
+        get_soon(&cache, 1, &[3, 31]);
+        assert_eq!(all.recv_timeout(Duration::from_secs(20)), Ok(64));
+        assert!(!cache.loading(0) && !cache.loading(1));
     }
 
     #[cfg(target_os = "macos")]

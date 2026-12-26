@@ -5,7 +5,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use thetaspool::model::{Model, pick};
-use thetaspool::spec::Auto;
 
 // Tiny dimensions; layer 3 is full attention, the rest DeltaNet.
 const D: u64 = 64; // hidden
@@ -717,6 +716,59 @@ fn steady_decode_allocates_nothing() {
 }
 
 #[test]
+fn mtp_catch_up_skips_experts_and_matches_full_draft_steps() {
+    let dir = tmpdir("mtp-catch-up");
+    let (path, mtp) = build(&dir, false, true);
+    let tokens: Vec<u32> = (0..27).map(|i| (i * 11 + 5) % VOCAB as u32).collect();
+    for cpu in [true, false] {
+        let open = |side: Option<&Path>| {
+            let load = if cpu { Model::open_cpu } else { Model::open };
+            load(&path, side, 1 << 30, 2).unwrap()
+        };
+        let m = open(mtp.as_deref());
+        if !cpu && m.backend() == "cpu" {
+            continue;
+        }
+        let plain = open(None);
+        let requests = |model: &Model| {
+            // Draft probes can warm all MTP experts in VRAM. A subsequent
+            // lookup in that cache would not show up in the host counters.
+            #[cfg(feature = "cuda")]
+            if let Some((hits, misses, _)) = model.cuda_expert_stats() {
+                return hits + misses;
+            }
+            let s = model.experts.stats();
+            s.hits + s.misses
+        };
+        let mut batch = m.new_state();
+        let mut full = m.new_state();
+        let mut trunk = plain.new_state();
+        let mut seen = 0;
+        // Complete an index block, reach the budget, then go past it.
+        // The final 17 tokens also exercise the long prompt path on CUDA.
+        for end in [5, 9, 10, 27] {
+            let ids = &tokens[full.pos..end];
+            let before = (requests(&m), requests(&plain));
+            m.forward_batch(&mut batch, ids, None).unwrap();
+            plain.forward_batch(&mut trunk, ids, None).unwrap();
+            assert_eq!(requests(&m) - before.0, requests(&plain) - before.1);
+            for &id in ids {
+                // Each full draft step leaves the real pair for forward to reuse.
+                m.draft(&mut full, id, 1).unwrap();
+                m.forward(&mut full, id, None).unwrap();
+            }
+            for next in 0..VOCAB as u32 {
+                let want = m.draft(&mut full.clone(), next, 3).unwrap();
+                seen += want.len();
+                assert_eq!(m.draft(&mut batch.clone(), next, 3).unwrap(), want);
+            }
+        }
+        assert!(seen > 0);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn verify_keeps_only_accepted_drafts() {
     let dir = tmpdir("verify");
     let (path, mtp) = build(&dir, false, true);
@@ -1343,20 +1395,18 @@ fn every_draft_setting_writes_the_same_text() {
                     assert_eq!(got, want, "{name}: {right} right of {len}");
                 }
             }
-            // As `--draft auto` chooses, and drafting whenever it can.
-            for always in [false, true] {
-                let mut auto = Auto::new(&PROMPT);
+            // Drafts from the MTP block itself.
+            if model.mtp {
+                let mut accepted = 0;
                 let got = drafted(model, &banned, n, &stop, |st, next, _| {
-                    if always {
-                        auto.always_draft();
-                    }
-                    auto.step(model, st, next, &banned, &is_stop).unwrap()
+                    let drafts = model.draft(st, next, 3).unwrap();
+                    let got = model
+                        .verify_top(st, next, &drafts, &banned, &is_stop)
+                        .unwrap();
+                    accepted += got.len() - 1;
+                    got
                 });
-                assert_eq!(got, want, "{name}: auto, always {always}");
-                assert!(auto.accepted <= auto.drafted);
-                if always && model.mtp {
-                    assert!(auto.drafted > 0, "{name}: nothing drafted");
-                }
+                assert_eq!(got, want, "{name}: MTP drafts, {accepted} accepted");
             }
         }
     }

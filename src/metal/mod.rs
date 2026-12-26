@@ -8,6 +8,7 @@
 //! Talks to Metal through the Objective-C runtime (`objc2`'s `msg_send!`), so
 //! no generated bindings are needed for the dozen calls used here.
 
+use crate::experts::Expert;
 use crate::gguf::GgmlType;
 use crate::quant::QMatrix;
 use objc2::encode::{Encode, Encoding, RefEncode};
@@ -16,8 +17,8 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{msg_send, rc::autoreleasepool};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Id = Retained<AnyObject>;
 
@@ -183,6 +184,11 @@ pub struct Gpu {
     pool: Arc<Mutex<Pool>>,
     /// Batches not yet dropped.
     open: Arc<AtomicUsize>,
+    /// The residency set on `queue`, and the experts in it: held here, so
+    /// that no buffer of the set is freed while the set can be used.
+    resident: OnceLock<(Id, Vec<Arc<Expert>>)>,
+    /// `expert_tables` of each layer whose experts are all in the set.
+    tables: Mutex<HashMap<usize, [Buf; 3]>>,
 }
 // Metal devices, queues and pipeline states are thread-safe.
 unsafe impl Send for Gpu {}
@@ -243,12 +249,30 @@ impl Reclaim {
 }
 
 /// A matrix's bytes as a Metal buffer and offset.
-#[derive(Clone)]
-pub struct Wrapped(Id, usize);
+pub struct Wrapped(
+    Id,
+    usize,
+    /// The buffer is in the queue's residency set (`Gpu::keep_resident`).
+    AtomicBool,
+);
+impl Clone for Wrapped {
+    fn clone(&self) -> Self {
+        let resident = AtomicBool::new(self.resident());
+        Wrapped(self.0.clone(), self.1, resident)
+    }
+}
 unsafe impl Send for Wrapped {}
 unsafe impl Sync for Wrapped {}
 
 impl Wrapped {
+    fn new(id: Id, offset: usize) -> Self {
+        Wrapped(id, offset, AtomicBool::new(false))
+    }
+
+    fn resident(&self) -> bool {
+        self.2.load(Ordering::Acquire)
+    }
+
     /// The place `i` f32s into the wrapped data.
     pub fn at(&self, i: usize) -> Ref<'_> {
         Ref(&self.0, self.1 + i * 4)
@@ -404,8 +428,80 @@ impl Gpu {
                 consts: Mutex::default(),
                 pool: Arc::default(),
                 open: Arc::default(),
+                resident: OnceLock::new(),
+                tables: Mutex::default(),
             })
         })
+    }
+
+    /// Put the buffers of `experts` in a residency set on the queue, so that
+    /// later batches need not declare them one by one (`Batch::reads`, ADR
+    /// 35). `bytes` is what the model keeps in memory: nothing is done when
+    /// the device cannot keep that much resident, or has no residency sets
+    /// (before macOS 15). Call it once, from one thread: the set is not
+    /// thread-safe until it is on the queue. Returns whether it was done.
+    pub fn keep_resident(&self, experts: Vec<Arc<Expert>>, bytes: u64) -> bool {
+        let Some(class) = AnyClass::get(c"MTLResidencySetDescriptor") else {
+            return false;
+        };
+        autoreleasepool(|_| unsafe {
+            let max: u64 = msg_send![&self.device, recommendedMaxWorkingSetSize];
+            let new = objc2::sel!(newResidencySetWithDescriptor:error:);
+            let can: bool = msg_send![&self.device, respondsToSelector: new];
+            if !can || bytes > max || self.resident.get().is_some() {
+                return false;
+            }
+            let desc: Id = msg_send![class, new];
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let set: Option<Id> = msg_send![&self.device,
+                newResidencySetWithDescriptor: &*desc, error: &mut err];
+            let Some(set) = set else {
+                return false;
+            };
+            for e in &experts {
+                for w in self.wrap_expert(e) {
+                    let () = msg_send![&set, addAllocation: &*w.0];
+                }
+            }
+            let () = msg_send![&set, commit];
+            let () = msg_send![&set, requestResidency];
+            let () = msg_send![&self.queue, addResidencySet: &*set];
+            let (_, experts) = self.resident.get_or_init(|| (set, experts));
+            // Last: from here on, batches skip `useResource` for these.
+            for w in experts.iter().flat_map(|e| self.wrap_expert(e)) {
+                w.2.store(true, Ordering::Release);
+            }
+            true
+        })
+    }
+
+    /// The Metal buffers over an expert's matrices, made once.
+    pub fn wrap_expert<'e>(&self, e: &'e Expert) -> &'e [Wrapped; 3] {
+        e.gpu
+            .get_or_init(|| [0, 1, 2].map(|i| self.wrap_matrix(&e.proj(i))))
+    }
+
+    /// The GPU addresses of the gate, up and down matrices of `ws`, all the
+    /// experts of `layer`. Made once when they are all resident: the set
+    /// holds them, so the addresses stay.
+    pub fn expert_tables(&self, layer: usize, ws: &[&[Wrapped; 3]]) -> [Buf; 3] {
+        if let Some(t) = self.tables.lock().unwrap().get(&layer) {
+            return t.clone();
+        }
+        // Before the addresses: an expert that joins later is not cached.
+        let resident = ws.iter().flat_map(|w| w.iter()).all(Wrapped::resident);
+        let tabs = [0, 1, 2].map(|i| {
+            let mut b = self.buf(ws.len() * 8);
+            b.u64s_mut()
+                .iter_mut()
+                .zip(ws)
+                .for_each(|(o, w)| *o = w[i].address());
+            b
+        });
+        if resident {
+            self.tables.lock().unwrap().insert(layer, tabs.clone());
+        }
+        tabs
     }
 
     fn pipe(&self, name: &'static str) -> Id {
@@ -504,7 +600,7 @@ impl Gpu {
     /// together (an expert holds the wrap of its own buffers).
     pub fn wrap_matrix(&self, m: &QMatrix) -> Wrapped {
         let (id, off) = self.wrap(m.data);
-        Wrapped(id, off)
+        Wrapped::new(id, off)
     }
 
     /// Frees CPU memory wrapped by `wrap_bytes` once no GPU work can use it.
@@ -515,7 +611,7 @@ impl Gpu {
     /// A Metal buffer over `data`, for a caller that keeps both alive together.
     pub fn wrap_bytes(&self, data: &[u8]) -> Wrapped {
         let (id, off) = self.wrap(data);
-        Wrapped(id, off)
+        Wrapped::new(id, off)
     }
 
     /// The GPU copy of a small tensor named `key`, made by `f` on first use.
@@ -532,7 +628,7 @@ impl Gpu {
             let p: *mut f32 = msg_send![&id, contents];
             p.copy_from_nonoverlapping(v.as_ptr(), v.len());
         }
-        let w = Wrapped(id, 0);
+        let w = Wrapped::new(id, 0);
         self.consts
             .lock()
             .unwrap()
@@ -577,6 +673,8 @@ impl Gpu {
     }
 
     pub fn batch(&self) -> Batch<'_> {
+        // Read before the command buffer is made.
+        let resident = self.resident.get().is_some();
         autoreleasepool(|_| unsafe {
             let cmd: Id = msg_send![&self.queue, commandBuffer];
             // Concurrent: dispatches may overlap unless separated by `barrier`.
@@ -584,6 +682,7 @@ impl Gpu {
             self.open.fetch_add(1, Ordering::SeqCst);
             Batch {
                 gpu: self,
+                resident,
                 cmd,
                 enc,
                 hold: vec![],
@@ -610,6 +709,9 @@ impl Gpu {
 /// GPU work recorded into one command buffer; `run` submits it and waits.
 pub struct Batch<'g> {
     gpu: &'g Gpu,
+    /// The residency set was on the queue when this batch began. An older
+    /// batch still declares all it reads.
+    resident: bool,
     cmd: Id,
     enc: Id,
     /// Memory the recorded work reads, held until it has run.
@@ -921,6 +1023,9 @@ impl Batch<'_> {
 
     /// Let this batch's kernels read `w` through its GPU address.
     pub fn reads(&mut self, w: &Wrapped) {
+        if self.resident && w.resident() {
+            return;
+        }
         // MTLResourceUsageRead
         unsafe { msg_send![&self.enc, useResource: &*w.0, usage: 1usize] }
     }
@@ -1239,6 +1344,52 @@ mod tests {
         }
     }
 
+    /// Experts in the residency set give the numbers they gave outside it.
+    #[test]
+    fn resident_experts_match() {
+        let Some(gpu) = Gpu::new() else { return };
+        let (rows, cols) = (64, 512);
+        let size = rows * cols / 32 * 34;
+        let experts: Vec<Arc<Expert>> = (0..2)
+            .map(|e| {
+                let part = |p: usize| (0..size).map(|i| (i * (e + p + 3)) as u8 % 61).collect();
+                let shapes = [(rows, cols); 3];
+                Arc::new(Expert::in_memory(
+                    GgmlType::Q8_0,
+                    shapes,
+                    [0, 1, 2].map(part),
+                ))
+            })
+            .collect();
+        let x = gpu.upload(&[vec![0.01f32; cols]]);
+        let run = || {
+            let ws: Vec<_> = experts.iter().map(|e| &gpu.wrap_expert(e)[0]).collect();
+            let y = gpu.buf(2 * rows * 4);
+            let mut idx = gpu.buf(8);
+            idx.u32s_mut()[..2].fill(0);
+            let mut b = gpu.batch();
+            let m = experts[0].proj(0);
+            b.matmul_id(&m, &ws, &[1, 1], x.at(0), Some(idx.at(0)), y.at(0));
+            b.run();
+            y.f32s()[..2 * rows].to_vec()
+        };
+        let tables = || {
+            let ws: Vec<_> = experts.iter().map(|e| gpu.wrap_expert(e)).collect();
+            gpu.expert_tables(0, &ws)[0].f32s().as_ptr()
+        };
+        let want = run();
+        assert_ne!(tables(), tables());
+        // More than any device holds.
+        assert!(!gpu.keep_resident(experts.clone(), u64::MAX));
+        if !gpu.keep_resident(experts.clone(), (6 * size) as u64) {
+            return; // before macOS 15
+        }
+        assert!(gpu.wrap_expert(&experts[1]).iter().all(Wrapped::resident));
+        assert!(!gpu.wrap_matrix(&experts[1].proj(0)).resident());
+        assert_eq!(run(), want);
+        assert_eq!(tables(), tables());
+    }
+
     /// `attn_few` and `attn_join` against the sums done here, over every key
     /// and over a list of keys per token, with chunks left empty.
     #[test]
@@ -1507,7 +1658,7 @@ mod bandwidth {
             for _ in 0..5 {
                 let mut b = gpu.batch();
                 for i in 0..n {
-                    let wi = Wrapped(w.0.clone(), w.1 + i * size);
+                    let wi = Wrapped::new(w.0.clone(), w.1 + i * size);
                     b.matmul(&m, &wi, x.at(0), None, 1, y.at(i * rows));
                     // Serial, as in a forward pass.
                     b.barrier();
@@ -1536,7 +1687,7 @@ mod bandwidth {
             let w = gpu.wrap_bytes(&data);
             let m = QMatrix::new(ty, rows, cols, &data[..size]);
             let ws: Vec<Wrapped> = (0..k * n)
-                .map(|i| Wrapped(w.0.clone(), w.1 + i * size))
+                .map(|i| Wrapped::new(w.0.clone(), w.1 + i * size))
                 .collect();
             let idx = gpu.buf(k * 4);
             let mut best = f64::MAX;

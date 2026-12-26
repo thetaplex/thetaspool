@@ -9,17 +9,19 @@ All notable changes are recorded here. The format follows
 ### Added
 
 - `run --ignore-eos`, meant for benchmarks: no end token is picked, so the reply has exactly `-n` tokens.
-- `--draft auto` for `run` and `serve`, off by default: greedy replies draft only while it is measured to pay, from the MTP block with `--mtp`, else from text the prompt and reply already hold. The text does not change.
+- `run` prints a `first token` line on stderr, before the statistics, with the time to the first token and to the first visible text.
 
 ### Changed
 
 - `--cpu` no longer starts a GPU backend first.
+- On Metal (macOS 15 or later), when all experts stay in RAM, they are kept resident on the GPU once loaded, for faster replies (ADR 35, [measurements](docs/reference/benchmarks/2026-12-26-metal-resident-m3-pro.md)).
 - Metal: cold starts from a slow drive are faster. A layer waits only for the experts it uses while the rest load, n-gram rows no longer wait behind them, and the background load reads in file order (ADR 34, [measurements](docs/reference/benchmarks/2026-12-26-usb-ssd-m3-pro.md)).
 - Metal: replies and prompts are faster when experts stream from the drive. The next layer's experts are read ahead, prompts read only routed and guessed experts, and reads go in file order (ADR 34).
 - macOS: ThetaSpool locks cached experts in memory, and on Metal the trunk too, so the OS does not drop them and read them again (ADR 34).
 - Metal: while experts stream, the default expert cache is smaller, to stay within what the GPU keeps resident (ADR 34). `--budget-gb` is unchanged.
 - The default token limit of `run` is 1024 (was 128).
 - On Metal, gpt-oss-20b shares key and value loads across eight query heads during generation (ADR 32).
+- With `--mtp`, Qwen updates the draft cache after a prompt or verification without loading or running the draft block's experts for those updates (ADR 31).
 - CPU: replies and prompts are faster ([measurements](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)). One-token passes run on their own thread team (ADR 23, except gpt-oss on macOS, ADR 29), and, when a Qwen reply streams many experts from the SSD, it reads them ahead of the router and computes on two thirds of the threads (ADR 26).
 - CPU on x86-64: `run` and `serve` hold a Q8_0 output head in private memory, split in two, so that a greedy pick reads about half of it (ADR 24). The backend line says `head split (N GB)`; `--no-lock` turns it off.
 - Windows, CPU: once the trunk is copied, the model files are no longer mapped, so experts are read many at once (ADR 25). While experts are streamed, a small read now and then keeps the drive out of its low-power state.
@@ -31,6 +33,10 @@ All notable changes are recorded here. The format follows
 - CUDA: greedy text can differ from 0.1.4, because the new kernels round differently. The same prompt still gives the same text, with MTP on or off.
 - The expert cache counts its budget in bytes, not in experts, so the larger MTP experts no longer take it over the budget.
 - Vulkan on Qualcomm Adreno uses the CPU by default, as Intel does (ADR 28); `THETASPOOL_VULKAN=1` forces the GPU.
+
+### Removed
+
+- The `auto` value of `--mtp`. Use `--mtp`.
 
 ### Fixed
 

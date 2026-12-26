@@ -7,7 +7,6 @@
 //! likely to diverge: at the start of the reply, and after the reply ends.
 
 use crate::model::{Model, State};
-use crate::spec::Auto;
 use crate::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -459,8 +458,6 @@ pub struct Engine {
     pub name: String,
     /// MTP draft tokens per step (0: no drafting).
     pub draft: usize,
-    /// `--draft auto`: greedy replies draft while it pays, instead.
-    pub auto: bool,
     stop: Vec<u32>,
     im_end: Option<u32>,
 }
@@ -494,7 +491,6 @@ impl Engine {
             batch,
             name,
             draft: 0,
-            auto: false,
             stop,
             im_end,
         })
@@ -566,7 +562,6 @@ impl Engine {
         // Picked tokens not yet emitted; all but the last are already run.
         let mut queue = vec![sampler.sample(&logits)];
         let mut q = 0;
-        let mut drafter = (self.auto && sampler.temperature <= 0.0).then(|| Auto::new(&ids));
         let mut limit = Limit::new(max_tokens, prompt);
         while !limit.done() {
             let next = queue[q];
@@ -601,11 +596,6 @@ impl Engine {
                 continue;
             }
             q = 0;
-            if let Some(drafter) = &mut drafter {
-                let stop = |t: u32| self.stop.contains(&t);
-                queue = drafter.step(&self.model, &mut st, next, &[], &stop)?;
-                continue;
-            }
             if self.draft == 0 {
                 let token = if sampler.temperature <= 0.0 {
                     // The greedy pick needs no logits.
@@ -626,9 +616,6 @@ impl Engine {
             };
             s.drafted += d.len();
             s.accepted += queue.len() - 1;
-        }
-        if let Some(d) = drafter {
-            (s.drafted, s.accepted) = (d.drafted, d.accepted);
         }
         s.completion_tokens = out.len();
         s.decode_s = t1.elapsed().as_secs_f64();

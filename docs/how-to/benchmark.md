@@ -28,8 +28,12 @@ expert streaming.
      -n 128 --repeat 2
    ```
 
-   The first repetition is the **cold** run. The last line of each repetition
-   reports prefill and decode speed, expert cache hit rate and peak RSS.
+   The first repetition is the **cold** run. Each repetition prints a
+   `first token` line, which gives the time to the first token and to the first
+   visible text. In the first repetition both count from the start of the
+   command, so they include the model load. In later repetitions they count
+   from the start of the request. The last line of each repetition reports
+   prefill and decode speed, expert cache hit rate and peak RSS.
 
 3. **Restart and warm.** Run the same command again without dropping the page
    cache:

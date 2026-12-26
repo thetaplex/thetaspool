@@ -91,7 +91,7 @@ CONTROL_RE = re.compile(r"<\||</?think>|</?tool_")
 UNSUPPORTED_RE = re.compile(
     r"no MTP block|unsupported (model )?architecture|unknown (model )?architecture|"
     r"speculative decoding (is |was )?not (initialized|supported)|failed to initialize speculative|"
-    r"failed to load draft|unknown speculative", re.I)
+    r"failed to load draft|unknown speculative|drafts do not run on", re.I)
 DRAFTS_RE = re.compile(r"drafts accepted (\d+)/(\d+)")
 BACKEND_RE = re.compile(r"^backend: (\w+)", re.M)
 BUFFER_RE = re.compile(r"\b(CUDA|Vulkan|Metal)\d*\s+(?:\w+\s+)?model buffer size")
@@ -821,6 +821,8 @@ def self_test():
     assert judge_run("cuda", "new", done, None)["status"] == "failed: wrong backend"
     assert judge_run("cpu", "new", done, ("mtp", "f"))["status"] == "not supported"
     assert judge_run("cpu", "new", {**done, "exit": 1, "stderr": "out of memory"}, ("mtp", "f"))["status"] == "failed"
+    no_eagle = {**done, "exit": 1, "stderr": "EAGLE-3 drafts do not run on cuda yet: add --cpu, or leave out --mtp"}
+    assert judge_run("cuda", "new", no_eagle, ("eagle3", "f"))["status"] == "not supported"
     assert judge_run("cpu", "new", {**done, "timed_out": True}, None)["status"] == "timed out"
     host_only = "CUDA_Host model buffer size = 1 MiB"
     assert not BUFFER_RE.findall(host_only) and BUFFER_RE.findall("Vulkan0 model buffer size = 1") == ["Vulkan"]

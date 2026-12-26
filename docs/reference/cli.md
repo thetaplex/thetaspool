@@ -29,7 +29,7 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `--think` | off | Let the model think (default: empty think block) |
 | `--ignore-eos` | off | Meant for benchmarks: never pick an end token, so the reply has exactly `-n` tokens |
 | `--mtp [FILE]` | off | Turn on drafting with the model's draft model. Alone, it finds the file next to the model: `mtp-*.gguf` for Qwen4, `eagle3-*.gguf` for gpt-oss. With FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`, for gpt-oss-20b: `eagle3-gpt-oss-20b-Q8_0.gguf`). gpt-oss drafts need the CPU: on a computer with a GPU, add `--cpu`. |
-| `--draft N` | 3 with `--mtp`, else 0 | The maximum number of tokens drafted per step. A step drafts fewer tokens when the draft model is not sure, below 60% that all of them are right. `--draft 0` turns drafting off. Output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
+| `--draft N` | 3 with `--mtp`, else 0 | The maximum number of tokens drafted per step. A step drafts fewer tokens when the draft model is not sure, below 60% that all of them are right. `--draft 0` turns drafting off. On Metal, 4 or more is much slower than 3. Output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
 
 Writes the generated text to stdout and statistics to stderr.
 

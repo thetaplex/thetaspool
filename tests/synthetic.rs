@@ -2222,3 +2222,674 @@ fn gemma4_tokenizer_round_trips() {
     assert_eq!(tok.decode(&want[1..]), text);
     std::fs::remove_dir_all(dir).ok();
 }
+
+// ---------- inkling2_loop ----------
+
+// Eight layers in blocks of two, layers 2..6 run three times; every other
+// layer of a block's second is global.
+const I_D: usize = 32;
+const I_HEADS: usize = 4;
+const I_KV: usize = 2;
+const I_HD: usize = 8;
+const I_LAYERS: usize = 8;
+const I_SLIDES: [bool; I_LAYERS] = [true, false, true, false, true, true, true, false];
+const I_BLOCK: usize = 2;
+const I_LOOP: std::ops::Range<usize> = 2..6;
+const I_PASSES: usize = 3;
+const I_WINDOW: usize = 5;
+const I_EXTENT: usize = 7;
+const I_REL: usize = 4;
+const I_CONV: usize = 4;
+const I_FF: usize = 32;
+const I_EXPERTS: usize = 16;
+const I_TOP: usize = 4;
+const I_RANK: usize = 8;
+const I_VOCAB: usize = 40;
+const I_PADDED: usize = 48;
+const I_QK_CLIP: f32 = 3.0;
+const I_REL_CLIP: f32 = 1.0;
+const I_FLOOR: usize = 4;
+const I_ALPHA: f32 = 0.3;
+const I_BETA: f32 = 1.5;
+const I_LINEAR: f32 = 2.0;
+const I_SCALE: f32 = 8.0;
+const I_EPS: f32 = 1e-6;
+const I_CAP: f32 = 4.0;
+
+type Tensors = Vec<(String, Vec<u64>, Vec<f32>)>;
+
+/// A tiny inkling2_loop model and its weights. `q8`: experts in Q8_0.
+/// `edit` changes the tensors before they are written.
+fn build_inkling(dir: &Path, q8: bool, edit: impl Fn(&mut Tensors)) -> (PathBuf, Weights) {
+    let mut seed = 0x1357_9BDF_2468_ACE0;
+    let mut t = Tensors::new();
+    let mut tensor = |name: String, dims: &[usize], scale: f32| {
+        let data = rand(dims.iter().product::<usize>() as u64, scale, &mut seed);
+        t.push((name, dims.iter().map(|&d| d as u64).collect(), data));
+    };
+    let by_fan_in = |cols: usize| 2.0 / (cols as f32).sqrt();
+    let (d, q, kv) = (I_D, I_HEADS * I_HD, I_KV * I_HD);
+    tensor("token_embd.weight".into(), &[d, I_PADDED], 1.0);
+    tensor("token_embd_norm.weight".into(), &[d], 1.5);
+    tensor("output.weight".into(), &[d, I_PADDED], by_fan_in(d));
+    tensor("output_norm.weight".into(), &[d], 2.0);
+    tensor("output_res_query.weight".into(), &[d], 2.0);
+    for (l, &slides) in I_SLIDES.iter().enumerate() {
+        let p = format!("blk.{l}");
+        let w = |n: &str| format!("{p}.{n}.weight");
+        let global = !slides;
+        for (name, cols, rows) in [
+            ("attn_q", d, q),
+            ("attn_k", d, kv),
+            ("attn_v", d, kv),
+            ("attn_output", q, d),
+            ("attn_gate", d, q),
+            ("attn_sink_proj", d, I_HEADS),
+            ("attn_rel", d, I_REL * I_HEADS),
+            ("ffn_gate_inp", d, I_EXPERTS),
+        ] {
+            tensor(w(name), &[cols, rows], by_fan_in(cols));
+        }
+        tensor(w("attn_q_clip"), &[I_HD, I_HEADS], 3.0);
+        let extent = if global { I_EXTENT } else { I_WINDOW };
+        tensor(w("attn_rel_bias"), &[I_REL, extent], 1.5);
+        tensor(w("attn_rel_clip"), &[I_REL, I_HEADS], 2.0);
+        tensor(w("attn_k_conv"), &[I_CONV, kv], 1.0);
+        tensor(w("attn_v_conv"), &[I_CONV, kv], 1.0);
+        tensor(w("attn_post_conv"), &[I_CONV, d], 1.0);
+        tensor(w("ffn_post_conv"), &[I_CONV, d], 1.0);
+        if global {
+            for name in ["attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm"] {
+                tensor(w(name), &[d], 1.5);
+            }
+            tensor(w("attn_k_conv_proj"), &[d, I_CONV * I_KV], by_fan_in(d));
+            tensor(w("attn_v_conv_proj"), &[d, I_CONV * I_KV], by_fan_in(d));
+        } else {
+            tensor(w("attn_norm"), &[d], 1.5);
+        }
+        if l > 0 {
+            tensor(w("attn_res_query"), &[d, if global { 3 } else { 1 }], 3.0);
+        }
+        tensor(w("ffn_res_query"), &[d], 3.0);
+        tensor(w("ffn_norm"), &[d], 1.5);
+        tensor(format!("{p}.exp_probs_b.bias"), &[I_EXPERTS], 0.5);
+        if I_LOOP.contains(&l) {
+            tensor(w("loop_msg_query"), &[d, 4], 3.0);
+            for x in ["q", "k", "v", "ffn"] {
+                let w = |n: &str| w(&format!("loop_{x}_ctrl_{n}"));
+                tensor(w("down"), &[2 * d, I_RANK], by_fan_in(2 * d));
+                tensor(w("gain"), &[I_RANK, d], by_fan_in(I_RANK));
+                tensor(w("forget"), &[I_RANK, d], by_fan_in(I_RANK));
+            }
+        }
+    }
+    let suffix = if q8 { "#q8" } else { "" };
+    for l in 0..I_LAYERS {
+        for (name, cols, rows) in [("gate_up", d, 2 * I_FF), ("down", I_FF, d)] {
+            tensor(
+                format!("blk.{l}.ffn_{name}_exps.weight{suffix}"),
+                &[cols, rows, I_EXPERTS],
+                by_fan_in(cols),
+            );
+        }
+    }
+    edit(&mut t);
+    let k = |name: &str| -> &'static str { format!("inkling2_loop.{name}").leak() };
+    let u = |x: usize| Meta::U32(x as u32);
+    let per_layer = |x: usize| Meta::ArrU32(vec![x as u32; I_LAYERS]);
+    let meta = vec![
+        ("general.architecture", Meta::Str("inkling2_loop")),
+        (k("block_count"), u(I_LAYERS)),
+        (k("embedding_length"), u(I_D)),
+        (k("attention.head_count"), per_layer(I_HEADS)),
+        (k("attention.head_count_kv"), per_layer(I_KV)),
+        (k("attention.key_length"), u(I_HD)),
+        (k("attention.value_length"), u(I_HD)),
+        (k("attention.layer_norm_rms_epsilon"), Meta::F32(I_EPS)),
+        (k("attention.sliding_window"), u(I_WINDOW)),
+        (
+            k("attention.sliding_window_pattern"),
+            Meta::ArrBool(I_SLIDES.to_vec()),
+        ),
+        (k("attention.relative_length"), u(I_REL)),
+        (k("attention.relative_extent"), u(I_EXTENT)),
+        (k("attention.relative_clip"), Meta::F32(I_REL_CLIP)),
+        (k("attention.qk_clip"), Meta::F32(I_QK_CLIP)),
+        (k("attention.log_scale_floor"), u(I_FLOOR)),
+        (k("attention.log_scale_alpha"), Meta::F32(I_ALPHA)),
+        (k("shortconv.l_cache"), u(I_CONV)),
+        (k("expert_count"), u(I_EXPERTS)),
+        (k("expert_used_count"), u(I_TOP)),
+        (k("expert_feed_forward_length"), u(I_FF)),
+        (k("expert_weights_scale"), Meta::F32(I_SCALE)),
+        (k("activation.situ_beta"), Meta::F32(I_BETA)),
+        (k("activation.situ_linear_beta"), Meta::F32(I_LINEAR)),
+        (k("attn_res.block_size"), u(I_BLOCK)),
+        (k("loop.start"), u(I_LOOP.start)),
+        (k("loop.end"), u(I_LOOP.end)),
+        (k("loop.count"), u(I_PASSES)),
+        (k("loop.gate_rank"), u(I_RANK)),
+        (k("vocab_size"), u(I_PADDED)),
+        (k("vocab_size_unpadded"), u(I_VOCAB)),
+        (k("final_logit_softcapping"), Meta::F32(I_CAP)),
+    ];
+    let path = dir.join(format!("inkling-{q8}.gguf"));
+    write_gguf(&path, &meta, &t);
+    let weights = t.into_iter().map(|(n, _, d)| (n, d)).collect();
+    (path, weights)
+}
+
+/// One vector per position.
+type Seq = Vec<Vec<f64>>;
+
+/// The logits of each of `tokens` as llama.cpp's `inkling2.cpp` and
+/// `inkling2-loop.cpp` compute them, plainly in f64 from F32 weights: the
+/// whole sequence at once, layer by layer, without caches.
+struct InklingRef<'a>(&'a Weights);
+
+impl InklingRef<'_> {
+    fn get(&self, n: &str) -> Vec<f64> {
+        self.0[n].iter().map(|&x| x as f64).collect()
+    }
+
+    /// Matrix `n` times each of `x`.
+    fn mul(&self, n: &str, x: &Seq) -> Seq {
+        let m = self.get(n);
+        x.iter()
+            .map(|x| m.chunks(x.len()).map(|r| dot64(r, x)).collect())
+            .collect()
+    }
+
+    fn norm(&self, n: &str, x: &Seq) -> Seq {
+        let w = self.get(n);
+        x.iter()
+            .map(|x| {
+                let y = rms64(x, I_EPS as f64);
+                y.iter().zip(&w).map(|(a, b)| a * b).collect()
+            })
+            .collect()
+    }
+
+    /// For each query row of tensor `query`: each position's mix of its
+    /// normalised `states`.
+    fn mix(&self, states: &[Seq], query: &str) -> Vec<Seq> {
+        let q = self.get(query);
+        q.chunks(I_D)
+            .map(|q| {
+                (0..states[0].len())
+                    .map(|p| {
+                        let s: Seq = states.iter().map(|x| rms64(&x[p], 1e-6)).collect();
+                        let scores: Vec<f64> = (s.iter())
+                            .map(|s| dot64(q, s) / (I_D as f64).sqrt())
+                            .collect();
+                        let max = scores.iter().cloned().fold(f64::MIN, f64::max);
+                        let sum: f64 = scores.iter().map(|x| (x - max).exp()).sum();
+                        let mut out = vec![0.0; I_D];
+                        for (s, x) in s.iter().zip(&scores) {
+                            let a = (x - max).exp() / sum;
+                            out.iter_mut().zip(s).for_each(|(o, v)| *o += a * v);
+                        }
+                        out
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn control(&self, l: usize, x: &str, cur: &Seq, msg: &Seq) -> Seq {
+        let w = |n: &str| format!("blk.{l}.loop_{x}_ctrl_{n}.weight");
+        let both: Seq = (cur.iter().zip(msg))
+            .map(|(c, m)| [rms64(c, 1e-6), rms64(m, 1e-6)].concat())
+            .collect();
+        let gate = self.mul(&w("down"), &both);
+        let gain = self.mul(&w("gain"), &gate);
+        let forget = self.mul(&w("forget"), &gate);
+        (0..cur.len())
+            .map(|p| {
+                (0..I_D)
+                    .map(|i| {
+                        (1.0 - forget[p][i].tanh()) * cur[p][i] + gain[p][i].tanh() * msg[p][i]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `(x + conv(x)) / sqrt(..)`; static taps are oldest first, the per
+    /// position `taps` of each head newest first.
+    fn conv(&self, n: &str, x: &Seq, taps: Option<&Seq>) -> Seq {
+        let w = self.get(n);
+        let width = x[0].len();
+        let terms = if taps.is_some() { 2 * I_CONV } else { I_CONV };
+        let at = |p: usize, back: usize, c: usize| if p >= back { x[p - back][c] } else { 0.0 };
+        (0..x.len())
+            .map(|p| {
+                (0..width)
+                    .map(|c| {
+                        let mut y = x[p][c];
+                        for i in 0..I_CONV {
+                            y += w[c * I_CONV + i] * at(p, I_CONV - 1 - i, c);
+                        }
+                        if let Some(taps) = taps {
+                            let head = c / I_HD;
+                            for lag in 0..I_CONV {
+                                y += taps[p][head * I_CONV + lag] * at(p, lag, c);
+                            }
+                        }
+                        y / ((terms + 1) as f64).sqrt()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Layer `l` on `h`, with the controllers' messages on a later pass.
+    fn layer(&self, l: usize, h: &Seq, blocks: &mut Vec<Seq>, msg: Option<&[Seq]>) -> Seq {
+        let w = |n: &str| format!("blk.{l}.{n}.weight");
+        let global = !I_SLIDES[l];
+        let n = h.len();
+        let states = |h: &Seq, blocks: &[Seq]| [blocks, std::slice::from_ref(h)].concat();
+
+        let mut inputs = [h.clone(), h.clone(), h.clone()];
+        if l > 0 {
+            let mixed = self.mix(&states(h, blocks), &w("attn_res_query"));
+            for j in 0..3 {
+                inputs[j] = mixed[if global { j } else { 0 }].clone();
+            }
+        }
+        if let Some(m) = msg {
+            for (j, x) in ["q", "k", "v"].iter().enumerate() {
+                inputs[j] = self.control(l, x, &inputs[j], &m[j]);
+            }
+        }
+        let [q_in, k_in, v_in] = if global {
+            [
+                self.norm(&w("attn_q_inp_norm"), &inputs[0]),
+                self.norm(&w("attn_k_inp_norm"), &inputs[1]),
+                self.norm(&w("attn_v_inp_norm"), &inputs[2]),
+            ]
+        } else if msg.is_some() {
+            [0, 1, 2].map(|j| self.norm(&w("attn_norm"), &inputs[j]))
+        } else {
+            let x = self.norm(&w("attn_norm"), &inputs[0]);
+            [x.clone(), x.clone(), x]
+        };
+        let taps = |name: &str, x: &Seq| global.then(|| self.mul(&w(name), x));
+        let q = self.mul(&w("attn_q"), &q_in);
+        let k = self.conv(
+            &w("attn_k_conv"),
+            &self.mul(&w("attn_k"), &k_in),
+            taps("attn_k_conv_proj", &k_in).as_ref(),
+        );
+        let v = self.conv(
+            &w("attn_v_conv"),
+            &self.mul(&w("attn_v"), &v_in),
+            taps("attn_v_conv_proj", &v_in).as_ref(),
+        );
+        let rel = self.mul(&w("attn_rel"), &q_in);
+        let sinks = self.mul(&w("attn_sink_proj"), &q_in);
+        let gate = self.mul(&w("attn_gate"), &q_in);
+        let (q_scale, rel_scale) = (self.get(&w("attn_q_clip")), self.get(&w("attn_rel_clip")));
+        let table = self.get(&w("attn_rel_bias"));
+        let extent = if global { I_EXTENT } else { I_WINDOW };
+
+        let limit = |x: &[f64], max: f32| -> Vec<f64> {
+            let norm = dot64(x, x).sqrt();
+            let s = (max as f64 / norm).min(1.0);
+            x.iter().map(|v| v * s).collect()
+        };
+        let tau = |p: usize| {
+            if !global {
+                return 1.0;
+            }
+            1.0 + I_ALPHA as f64 * ((p + 1) as f64 / I_FLOOR as f64).max(1.0).ln()
+        };
+        let part = |x: &[f64], h: usize, len: usize| x[h * len..][..len].to_vec();
+        let scaled =
+            |x: Vec<f64>, s: &[f64]| -> Vec<f64> { x.iter().zip(s).map(|(a, b)| a * b).collect() };
+        let keys: Vec<Seq> = (0..n)
+            .map(|p| {
+                (0..I_KV)
+                    .map(|g| limit(&part(&k[p], g, I_HD), I_QK_CLIP))
+                    .collect()
+            })
+            .collect();
+        let values: Vec<Seq> = (0..n)
+            .map(|p| {
+                (0..I_KV)
+                    .map(|g| rms64(&part(&v[p], g, I_HD), I_EPS as f64))
+                    .collect()
+            })
+            .collect();
+        let attended: Seq = (0..n)
+            .map(|p| {
+                let mut out = vec![];
+                for (head, sink) in sinks[p].iter().enumerate() {
+                    let g = head / (I_HEADS / I_KV);
+                    let q = scaled(part(&q[p], head, I_HD), &part(&q_scale, head, I_HD));
+                    let q: Vec<f64> = limit(&q, I_QK_CLIP).iter().map(|x| x * tau(p)).collect();
+                    let r = scaled(part(&rel[p], head, I_REL), &part(&rel_scale, head, I_REL));
+                    let r: Vec<f64> = limit(&r, I_REL_CLIP).iter().map(|x| x * tau(p)).collect();
+                    let lo = if global {
+                        0
+                    } else {
+                        (p + 1).saturating_sub(I_WINDOW)
+                    };
+                    let e: Vec<f64> = (lo..=p)
+                        .map(|j| {
+                            let dist = p - j;
+                            let bias = if dist < extent {
+                                dot64(&part(&table, dist, I_REL), &r)
+                            } else {
+                                0.0
+                            };
+                            (dot64(&q, &keys[j][g]) / (I_HD as f64).sqrt() + bias - sink).exp()
+                        })
+                        .collect();
+                    let sum = 1.0 + e.iter().sum::<f64>();
+                    let mut a = vec![0.0; I_HD];
+                    for (j, e) in (lo..=p).zip(&e) {
+                        a.iter_mut()
+                            .zip(&values[j][g])
+                            .for_each(|(a, v)| *a += e / sum * v);
+                    }
+                    out.extend(a);
+                }
+                out.iter()
+                    .zip(&gate[p])
+                    .map(|(a, g)| a / (1.0 + (-g).exp()))
+                    .collect()
+            })
+            .collect();
+        let out = self.conv(
+            &w("attn_post_conv"),
+            &self.mul(&w("attn_output"), &attended),
+            None,
+        );
+
+        let h1 = if l.is_multiple_of(I_BLOCK) {
+            blocks.push(h.clone());
+            out
+        } else {
+            add64(h, &out)
+        };
+
+        let mut x = self
+            .mix(&states(&h1, blocks), &w("ffn_res_query"))
+            .remove(0);
+        if let Some(m) = msg {
+            x = self.control(l, "ffn", &x, &m[3]);
+        }
+        let x = self.norm(&w("ffn_norm"), &x);
+        let logits = self.mul(&w("ffn_gate_inp"), &x);
+        let bias = self.get(&format!("blk.{l}.exp_probs_b.bias"));
+        let gate_up = self.get(&format!("blk.{l}.ffn_gate_up_exps.weight"));
+        let down = self.get(&format!("blk.{l}.ffn_down_exps.weight"));
+        let moe: Seq = (0..n)
+            .map(|p| {
+                let probs: Vec<f64> = (logits[p].iter())
+                    .map(|v| 1.0 / (1.0 + (-v).exp()))
+                    .collect();
+                let mut order: Vec<usize> = (0..I_EXPERTS).collect();
+                order.sort_by(|&a, &b| (probs[b] + bias[b]).total_cmp(&(probs[a] + bias[a])));
+                let top = &order[..I_TOP];
+                let sum: f64 = top.iter().map(|&e| probs[e]).sum::<f64>() + 1e-20;
+                let mut out = vec![0.0; I_D];
+                for &e in top {
+                    let gu: Vec<f64> = gate_up[e * 2 * I_FF * I_D..][..2 * I_FF * I_D]
+                        .chunks(I_D)
+                        .map(|r| dot64(r, &x[p]))
+                        .collect();
+                    let (beta, lin) = (I_BETA as f64, I_LINEAR as f64);
+                    let act: Vec<f64> = (0..I_FF)
+                        .map(|i| {
+                            let (g, u) = (gu[i], gu[I_FF + i]);
+                            beta * (g / beta).tanh() / (1.0 + (-g).exp()) * lin * (u / lin).tanh()
+                        })
+                        .collect();
+                    let y = down[e * I_D * I_FF..][..I_D * I_FF].chunks(I_FF);
+                    let weight = probs[e] / sum * I_SCALE as f64;
+                    out.iter_mut()
+                        .zip(y)
+                        .for_each(|(o, r)| *o += weight * dot64(r, &act));
+                }
+                out
+            })
+            .collect();
+        add64(&h1, &self.conv(&w("ffn_post_conv"), &moe, None))
+    }
+
+    fn logits(&self, tokens: &[u32]) -> Seq {
+        let embd = self.get("token_embd.weight");
+        let rows: Seq = tokens
+            .iter()
+            .map(|&t| embd[t as usize * I_D..][..I_D].to_vec())
+            .collect();
+        let mut h = self.norm("token_embd_norm.weight", &rows);
+        let mut blocks = vec![];
+        for l in 0..I_LOOP.start {
+            h = self.layer(l, &h, &mut blocks, None);
+        }
+        let (start, start_blocks) = (h.clone(), blocks.clone());
+        for pass in 0..I_PASSES {
+            let mut bank = vec![];
+            if pass > 0 {
+                bank = blocks[start_blocks.len() + 1..].to_vec();
+                bank.push(h);
+                h = start.clone();
+                blocks = start_blocks.clone();
+            }
+            for l in I_LOOP {
+                let msg =
+                    (pass > 0).then(|| self.mix(&bank, &format!("blk.{l}.loop_msg_query.weight")));
+                h = self.layer(l, &h, &mut blocks, msg.as_deref());
+            }
+        }
+        for l in I_LOOP.end..I_LAYERS {
+            h = self.layer(l, &h, &mut blocks, None);
+        }
+        blocks.push(h);
+        let x = self.mix(&blocks, "output_res_query.weight").remove(0);
+        let x = self.norm("output_norm.weight", &x);
+        let cap = I_CAP as f64;
+        self.mul("output.weight", &x)
+            .iter()
+            .map(|y| {
+                y[..I_VOCAB]
+                    .iter()
+                    .map(|v| cap * (v / cap).tanh())
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+fn dot64(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn rms64(x: &[f64], eps: f64) -> Vec<f64> {
+    let s = (dot64(x, x) / x.len() as f64 + eps).sqrt();
+    x.iter().map(|v| v / s).collect()
+}
+
+fn add64(a: &Seq, b: &Seq) -> Seq {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + b).collect())
+        .collect()
+}
+
+fn inkling_tokens() -> Vec<u32> {
+    // Past the window and the extent of the bias.
+    (0..17).map(|i| (i * 7 + 3) % I_VOCAB as u32).collect()
+}
+
+#[test]
+fn inkling_matches_a_plain_reference() {
+    let dir = tmpdir("inkling-ref");
+    let tokens = inkling_tokens();
+    // The padded rows would win every pick if the head had them.
+    let (path, weights) = build_inkling(&dir, false, |t| {
+        let out = t.iter_mut().find(|t| t.0 == "output.weight").unwrap();
+        out.2[I_VOCAB * I_D..].iter_mut().for_each(|v| *v *= 1e3);
+    });
+    let model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    // No GPU backend takes this model.
+    assert_eq!(model.backend(), "cpu");
+    let got = model.forward_all(&mut model.new_state(), &tokens).unwrap();
+    let want = InklingRef(&weights).logits(&tokens);
+    for (p, (got, want)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(got.len(), I_VOCAB);
+        for (g, w) in got.iter().zip(want) {
+            assert!((*g as f64 - w).abs() < 2e-3, "position {p}: {g} != {w}");
+        }
+    }
+    // The reference tells positions apart, so the above means something.
+    let apart: f64 = (want[3].iter().zip(&want[4]))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(apart > 0.1, "{apart}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn inkling_batches_snapshots_rewinds_and_evicts() {
+    let dir = tmpdir("inkling-state");
+    let (path, _) = build_inkling(&dir, true, |_| {});
+    let open = |budget| Model::open_cpu(&path, None, budget, 2).unwrap();
+    let model = open(1 << 30);
+    let tokens = inkling_tokens();
+    let n = tokens.len();
+    let one = run(&model, &tokens);
+    // A cache too small to keep an expert.
+    assert_eq!(run(&open(1), &tokens), one);
+    for split in 1..n {
+        let mut st = model.new_state();
+        let head = model
+            .forward_batch(&mut st, &tokens[..split], None)
+            .unwrap();
+        assert_eq!(head, one[split - 1], "split {split}");
+        let snapshot = st.clone();
+        for _ in 0..2 {
+            let mut st = snapshot.clone();
+            let last = model
+                .forward_batch(&mut st, &tokens[split..], None)
+                .unwrap();
+            assert_eq!(last, one[n - 1], "split {split}");
+        }
+    }
+    // Drafts are taken back after any number of them: the next token sees no
+    // trace of the others.
+    for right in 0..4 {
+        let at = 9;
+        let mut st = model.new_state();
+        model.forward_batch(&mut st, &tokens[..at], None).unwrap();
+        let mut picks = 0;
+        let mut pick = |_: &[f32]| {
+            picks += 1;
+            if picks <= right {
+                tokens[at + picks]
+            } else {
+                1
+            }
+        };
+        let kept = model
+            .verify(
+                &mut st,
+                tokens[at],
+                &tokens[at + 1..at + 5],
+                &mut pick,
+                &|_| false,
+            )
+            .unwrap();
+        assert_eq!(kept.len(), right + 1);
+        assert_eq!(st.pos, at + right + 1);
+        // Enough tokens to read the whole convolution history back.
+        for t in at + right + 1..n {
+            let got = model.forward(&mut st, tokens[t], None).unwrap();
+            assert_eq!(got, one[t], "{right} right, position {t}");
+        }
+    }
+    // A key and a value in each of the 16 slots: 8 layers, 4 of them twice more.
+    let shape = model.memory_shape();
+    assert_eq!(shape.per_position, 16 * (I_KV * I_HD) as u64 * 8);
+    assert_eq!(
+        shape.fixed,
+        16 * (I_CONV - 1) as u64 * 2 * (I_KV * I_HD + I_D) as u64 * 4
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn inkling_rejects_a_missing_or_misshaped_tensor() {
+    let dir = tmpdir("inkling-bad");
+    let open = |edit: &dyn Fn(&mut Tensors)| {
+        let (path, _) = build_inkling(&dir, false, edit);
+        match Model::open_cpu(&path, None, 1 << 30, 2) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    };
+    // One of each kind of layer: global only, sliding only, looped only, last.
+    for name in [
+        "blk.7.attn_v_conv_proj.weight",
+        "blk.6.attn_norm.weight",
+        "blk.5.loop_ffn_ctrl_gain.weight",
+        "blk.7.ffn_down_exps.weight",
+    ] {
+        let e = open(&|t| t.retain(|t| t.0 != name));
+        assert!(e.contains(name), "{name}: {e}");
+    }
+    // A sliding layer's bias table is as long as the window, and a global
+    // layer mixes three inputs.
+    for name in ["blk.6.attn_rel_bias.weight", "blk.7.attn_res_query.weight"] {
+        let e = open(&|t| {
+            let t = t.iter_mut().find(|t| t.0 == name).unwrap();
+            t.1[1] -= 1;
+            t.2.truncate((t.1[0] * t.1[1]) as usize);
+        });
+        assert!(e.contains(name) && e.contains("shape"), "{name}: {e}");
+    }
+    assert_eq!(open(&|_| {}), "");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn inkling_tokenizer_takes_whole_words_before_merges() {
+    let dir = tmpdir("inkling-tok");
+    // No merge makes `abc`, so only `inkling2` finds the word in the vocabulary.
+    let vocab = [
+        "a",
+        "b",
+        "c",
+        "ab",
+        "abc",
+        "<|message_user|>",
+        "<|end_message|>",
+    ];
+    let types = [1, 1, 1, 1, 1, 3, 3];
+    for (pre, word) in [("inkling2", vec![4]), ("gpt-4o", vec![3, 2])] {
+        let meta = vec![
+            ("tokenizer.ggml.model", Meta::Str("gpt2")),
+            ("tokenizer.ggml.pre", Meta::Str(pre)),
+            (
+                "tokenizer.ggml.tokens",
+                Meta::ArrStr(vocab.map(String::from).to_vec()),
+            ),
+            ("tokenizer.ggml.token_type", Meta::ArrU32(types.to_vec())),
+            (
+                "tokenizer.ggml.merges",
+                Meta::ArrStr(vec!["a b".to_string()]),
+            ),
+        ];
+        let path = dir.join(format!("{pre}.gguf"));
+        write_gguf(&path, &meta, &[("t".into(), vec![1], vec![0.0])]);
+        let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+        let text = "<|message_user|>abc<|end_message|>";
+        let want = [&[5][..], &word, &[6]].concat();
+        assert_eq!(tok.encode(text).unwrap(), want, "{pre}");
+        assert_eq!(tok.decode(&want), text);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}

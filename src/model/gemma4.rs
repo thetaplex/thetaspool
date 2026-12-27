@@ -7,29 +7,10 @@
 #[cfg(target_os = "macos")]
 use super::ops::GpuOps;
 use super::ops::{Act, Attn, CpuOps, Ffn, Ops};
-use super::{Arch, Config, Global, LayerState, Model, State, Undo, bad, timed};
+use super::{Arch, Config, Global, LayerState, Model, State, Undo, bad, softcap, timed};
 use crate::gguf::Gguf;
 use serde_json::Value;
 use std::io;
-
-/// Say that a CUDA or Vulkan GPU, when found, is not used: this model runs on
-/// Metal or the CPU.
-// ponytail: neither backend has Gemma 4's ops yet.
-pub(super) fn refuse_gpu() {
-    #[allow(unused_mut)]
-    let mut found = false;
-    #[cfg(feature = "cuda")]
-    {
-        found |= crate::cuda::Cuda::present();
-    }
-    #[cfg(feature = "vulkan")]
-    {
-        found |= crate::vulkan::Vulkan::new().is_some();
-    }
-    if found {
-        eprintln!("gemma4 runs on the CPU only so far: not using the GPU");
-    }
-}
 
 pub(super) fn config(g: &Gguf) -> io::Result<Config> {
     let u = |k: &str| g.meta_u64(&format!("gemma4.{k}")).map(|v| v as usize);
@@ -149,12 +130,7 @@ impl Model {
         let x = o.norm(&h, "output_norm.weight");
         let y = o.linear("token_embd.weight", None, &x);
         let mut y = o.read(&y);
-        let cap = self.cfg.softcap;
-        if cap > 0.0 {
-            y.iter_mut()
-                .flatten()
-                .for_each(|v| *v = cap * (*v / cap).tanh());
-        }
+        softcap(&mut y, self.cfg.softcap);
         y
     }
 

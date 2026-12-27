@@ -24,6 +24,9 @@ pub(super) enum Act {
     SwiGluOai { alpha: f32, limit: f32 },
     /// `gelu(gate) * up` (Gemma 4).
     Gelu,
+    /// `beta * tanh(gate / beta) * sigmoid(gate) * linear * tanh(up / linear)`
+    /// (Inkling's SiTU).
+    Situ { beta: f32, linear: f32 },
 }
 
 /// GELU by its tanh approximation, as ggml's.
@@ -44,6 +47,10 @@ impl Act {
                 *g = x / (1.0 + (-alpha * x).exp()) * (u.clamp(-limit, limit) + 1.0);
             }),
             Act::Gelu => g.iter_mut().zip(u).for_each(|(g, u)| *g = gelu(*g) * u),
+            Act::Situ { beta, linear } => g.iter_mut().zip(u).for_each(|(g, u)| {
+                let gate = beta * (*g / beta).tanh() / (1.0 + (-*g).exp());
+                *g = gate * linear * (u / linear).tanh();
+            }),
         }
     }
 }
@@ -490,12 +497,26 @@ impl Ops for CpuOps<'_> {
         f: &Ffn,
     ) -> io::Result<Self::A> {
         let m = self.0;
-        let (d, top_k) = (m.cfg.hidden, m.cfg.top_k);
-        let mut routes = routes(self, logits, top_k);
+        let mut routes = routes(self, logits, m.cfg.top_k);
         if let Some(s) = f.scale {
             scale_routes(&mut routes, &m.vec(s));
         }
-        let routes = &routes;
+        self.moe_routed(layer, xs, &routes, f)
+    }
+}
+
+impl CpuOps<'_> {
+    /// [`Ops::moe`] with the routes picked: each row's experts and weights,
+    /// and what their weighted sum is divided by.
+    pub(super) fn moe_routed(
+        &mut self,
+        layer: usize,
+        xs: &[Vec<f32>],
+        routes: &[Route],
+        f: &Ffn,
+    ) -> io::Result<Vec<Vec<f32>>> {
+        let m = self.0;
+        let (d, top_k) = (m.cfg.hidden, m.cfg.top_k);
         let (experts, users) = m.route_experts_pending(layer, routes);
         let ids = expert_ids(routes);
         let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));
@@ -503,7 +524,7 @@ impl Ops for CpuOps<'_> {
         let slices = biases
             .as_ref()
             .map(|(g, u, d)| [g, u, d].map(|b| b.as_ref()));
-        if let [x] = xs.as_slice()
+        if let [x] = xs
             && team::engaged()
         {
             let biases = slices.map(|b| (b, ids.as_slice()));
@@ -513,7 +534,7 @@ impl Ops for CpuOps<'_> {
         // One token with every expert in RAM: all gate and up products in one
         // parallel pass, all down products in a second. Otherwise compute each
         // expert as soon as its own read finishes.
-        if let [x] = xs.as_slice()
+        if let [x] = xs
             && experts.iter().all(|p| p.ready())
         {
             let exs = experts

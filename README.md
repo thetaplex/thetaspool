@@ -49,6 +49,7 @@ Supported models, text only (the architecture is read from the GGUF):
 | Qwen3.8-Flash-Next | `flash` | `qwen4exp` | bartowski Q4_K_M (119.6 GB), optional MTP draft file; CPU, Metal and CUDA |
 | gpt-oss-20b | `gpt` | `gpt-oss` | ggml-org MXFP4, optional EAGLE-3 draft file (CPU and Metal only) |
 | Gemma 4 26B A4B | `gemma4` | `gemma4` | Google QAT Q4_0 (14.4 GB); Metal and CPU |
+| Inkling 2 Mini | `inkling` | `inkling2_loop` | bartowski Q4_K_M (18.7 GB); text only, CPU only for now |
 
 ## Install
 
@@ -144,7 +145,7 @@ thetaspool inspect <model>
 thetaspool tokenize <model> TEXT
 ```
 
-`<model>` is a short name (`qwen4`, `flash`, `gpt`, `gemma4`), a
+`<model>` is a short name (`qwen4`, `flash`, `gpt`, `gemma4`, `inkling`), a
 folder holding one model, a `.gguf` file, or a Hugging Face repo already in the
 local cache (`owner/repo[:QUANT]`).
 You can add or change short names in [the config file](docs/reference/cli.md#config-file).

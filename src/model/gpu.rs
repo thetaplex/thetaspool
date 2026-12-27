@@ -30,6 +30,7 @@ fn glu(act: ops::Act) -> Glu {
         ops::Act::SwiGlu => Glu::SwiGlu,
         ops::Act::SwiGluOai { alpha, limit } => Glu::SwiGluOai { alpha, limit },
         ops::Act::Gelu => Glu::Gelu,
+        ops::Act::Situ { .. } => unreachable!("runs on the CPU"),
     }
 }
 
@@ -195,6 +196,7 @@ pub(super) fn activation(b: &mut Batch, act: ops::Act, g: &Buf, u: &Buf, n: usiz
             [n.div_ceil(256), 1, 1],
             256,
         ),
+        ops::Act::Situ { .. } => unreachable!("runs on the CPU"),
     }
 }
 

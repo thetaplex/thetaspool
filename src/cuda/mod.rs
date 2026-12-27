@@ -178,7 +178,7 @@ const QR: usize = 2;
 /// more than a draft.
 const PROMPT_USERS: usize = 17 * 8;
 
-const OPS: [&str; 34] = [
+const OPS: [&str; 36] = [
     "dn_conv_long",
     "dn_gates",
     "dn_rec_tile",
@@ -200,6 +200,8 @@ const OPS: [&str; 34] = [
     "attention",
     "attention_part",
     "attention_join",
+    "attention_oss_part",
+    "attention_oss_join",
     "attention4",
     "quant_q8",
     "swiglu",
@@ -1425,6 +1427,62 @@ impl Cuda {
             s.half = Some((rows, h.clone()));
         }
         h
+    }
+
+    /// gpt-oss attention of a few tokens (a reply): the 8 query heads of a KV
+    /// head read each key and value once, and the keys are split between thread
+    /// blocks. `[q, k, v, out, sinks]`, sinks 0 for none; `hd` a multiple of 4,
+    /// at most 128; `nh` = 8 `nkv`; `window` 0 for all the keys.
+    pub fn attention_oss_few(
+        &self,
+        [q, k, v, out, sinks]: [u64; 5],
+        [nh, nkv, hd]: [usize; 3],
+        t: usize,
+        pos: usize,
+        window: usize,
+        scale: f32,
+    ) {
+        /// Keys a thread block takes: two rounds of its 128 threads.
+        const KEYS: usize = 256;
+        let seen = if window > 0 {
+            window.min(pos + t)
+        } else {
+            pos + t
+        };
+        let parts = seen.div_ceil(KEYS);
+        let part = self.scratch(t * nh * parts * (hd + 2) * 4);
+        let block = hd.next_multiple_of(32);
+        self.launch(
+            "attention_oss_part",
+            [nh / 8, t, parts],
+            2 * block,
+            &[
+                q.into(),
+                k.into(),
+                v.into(),
+                (&part).into(),
+                hd.into(),
+                nh.into(),
+                nkv.into(),
+                pos.into(),
+                window.into(),
+                scale.into(),
+                KEYS.into(),
+            ],
+        );
+        self.launch(
+            "attention_oss_join",
+            [nh, t, 1],
+            block,
+            &[
+                (&part).into(),
+                sinks.into(),
+                out.into(),
+                hd.into(),
+                nh.into(),
+                parts.into(),
+            ],
+        );
     }
 
     /// Run kernel `name` on `grid` blocks of `block` threads.
@@ -2781,6 +2839,12 @@ mod tests {
                 (18, 110),
                 (19, 110),
                 (41, 300),
+                // A reply's kernel: one part, its edges, and several.
+                (1, 0),
+                (1, 255),
+                (1, 256),
+                (3, 255),
+                (16, 700),
             ] {
                 let n = pos + t;
                 let q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * 4.0).collect();
@@ -2798,29 +2862,40 @@ mod tests {
                 let (qb, kb, vb, sb) = (g.upload(&q), g.upload(&k), g.upload(&v), g.upload(&sinks));
                 let out = g.scratch(t * nh * hd * 4);
                 let scale = 1.0 / (hd as f32).sqrt();
-                g.launch(
-                    if hd == 64 {
-                        "attention_oss8"
-                    } else {
-                        "attention_oss"
-                    },
-                    [nkv, t.div_ceil(16), 1],
-                    256,
-                    &[
-                        (&qb).into(),
-                        (&kb).into(),
-                        (&vb).into(),
-                        (&out).into(),
-                        (&sb).into(),
-                        hd.into(),
-                        nh.into(),
-                        nkv.into(),
-                        pos.into(),
-                        t.into(),
-                        window.into(),
-                        scale.into(),
-                    ],
-                );
+                if t <= 16 {
+                    g.attention_oss_few(
+                        [qb.ptr(), kb.ptr(), vb.ptr(), out.ptr(), sb.ptr()],
+                        [nh, nkv, hd],
+                        t,
+                        pos,
+                        window,
+                        scale,
+                    );
+                } else {
+                    g.launch(
+                        if hd == 64 {
+                            "attention_oss8"
+                        } else {
+                            "attention_oss"
+                        },
+                        [nkv, t.div_ceil(16), 1],
+                        256,
+                        &[
+                            (&qb).into(),
+                            (&kb).into(),
+                            (&vb).into(),
+                            (&out).into(),
+                            (&sb).into(),
+                            hd.into(),
+                            nh.into(),
+                            nkv.into(),
+                            pos.into(),
+                            t.into(),
+                            window.into(),
+                            scale.into(),
+                        ],
+                    );
+                }
                 let out = g.read(out.ptr(), t * nh * hd);
                 for ti in 0..t {
                     let end = pos + ti + 1;

@@ -2,6 +2,39 @@
 
 For each minor release, see the [release benchmark definition](release-benchmark.md) and its dated result pages.
 
+## Release 0.2.0
+
+Medians from the [0.2.0 release benchmark](2026-12-27-release-0.2.0.md),
+measured on 2026-12-26, without drafts. Each cell is
+ThetaSpool 0.2.0 / ThetaSpool 0.1.4 / llama.cpp v1.2.0, in tokens per second.
+The CPU is a 16 GB Graviton3; CUDA is an NVIDIA T4 with 16 GB RAM.
+
+| Backend | Model, prompt | Reply | Prompt |
+|---|---|---|---|
+| CPU | `qwen4`, short (cold) | 9.89 / 6.68 / 8.86 | 4.30 / 4.29 / 2.87 |
+| CPU | `qwen4`, medium | 9.57 / 6.25 / 8.79 | 36.36 / 26.21 / 17.00 |
+| CPU | `qwen4`, long | 7.44 / 5.52 / 7.47 | 36.34 / 20.96 / 14.58 |
+| CPU | `gpt`, short (cold) | 22.15 / 19.42 / 24.25 | 5.57 / 5.36 / 42.98 |
+| CPU | `gpt`, medium | 21.44 / 16.23 / 18.40 | 61.38 / 48.51 / 36.13 |
+| CPU | `gpt`, long | 18.81 / 11.09 / 15.33 | 51.36 / 28.95 / 27.45 |
+| CUDA | `qwen4`, short (cold) | 9.69 / 8.48 / 17.77 | 1.46 / 1.47 / 2.93 |
+| CUDA | `qwen4`, medium | 22.38 / 10.19 / 21.85 | 27.29 / 28.14 / 48.58 |
+| CUDA | `qwen4`, long | 21.40 / 9.33 / 22.50 | 82.08 / 66.87 / 120.07 |
+| CUDA | `gpt`, short (cold) | 48.31 / 42.52 / 62.82 | 2.46 / 2.47 / 49.50 |
+| CUDA | `gpt`, medium | 43.27 / 39.09 / 61.38 | 410.76 / 145.38 / 786.12 |
+| CUDA | `gpt`, long | 32.11 / 30.13 / 59.96 | 715.24 / 122.70 / 1138.45 |
+
+The bad results:
+
+- One regression against 0.1.4: the `flash` short cold reply on the CPU is 10% worse.
+- On CUDA, llama.cpp was faster in most of these cells.
+- On the CPU, llama.cpp was faster on the `gpt` short cold prompt and reply.
+- The Vulkan run did not finish.
+
+## Measurements of 2026-12-10
+
+These are older measurements, from builds before 0.1.0.
+
 One fresh run of every Qwen4-35B-A3B configuration on 2026-12-10 (the T4 on 2026-12-13), same prompt,
 default settings. Tokens per second, greedy decoding. gpt-oss results are in
 the dated pages ([Graviton3](2026-12-09-aws-graviton3.md),
@@ -14,6 +47,11 @@ cold, 3.99 tok/s restart), an M3 Pro (Metal, 4.0 tok/s reply) and a T4 (CUDA,
 See [2026-12-18-trunk-copy.md](2026-12-18-trunk-copy.md) for agent turns with the trunk copy, including 120B-class models on 8 and 16 GB.
 
 See [2026-12-25-windows-laptop-cpu.md](2026-12-25-windows-laptop-cpu.md) for all three models against llama.cpp on a 16 GB Windows laptop.
+
+Before and after comparisons of later changes: [CUDA on a T4](2026-12-24-cuda-t4.md),
+[Metal replies](2026-12-24-metal-m3-pro.md),
+[Metal with all experts in RAM](2026-12-26-metal-resident-m3-pro.md) and
+[models on a USB SSD](2026-12-26-usb-ssd-m3-pro.md).
 
 ## Setup
 
@@ -85,9 +123,9 @@ With `--repack 0`, llama.cpp runs in every case and reads the model through the 
 - **Cold starts:** At 16 GB, llama.cpp replies at 8.4 tok/s, while ThetaSpool reaches 10.5 tok/s. At 32 GB, the two engines tie. ThetaSpool cold prompts are slower (0.6–3.1 tok/s) because it waits for experts from the SSD.
 - **4 GB:** Both engines are unusable (0.1–0.2 tok/s). Both stream the model from the SSD on every token and read 60 to 236 GB.
 
-These results are from 2026-12-10. ThetaSpool changed after that date (prompt passes, sweep eviction, trunk lock and copy). We have not measured llama.cpp again yet.
+These results are from 2026-12-10. ThetaSpool changed after that date (prompt passes, sweep eviction, trunk lock and copy). The [0.2.0 release benchmark](#release-020) measured llama.cpp again.
 
-ThetaSpool also runs on Metal, CUDA and Vulkan. This page compares the CPU only.
+ThetaSpool also runs on Metal, CUDA and Vulkan. This section compares the CPU only.
 
 ## Resource use
 

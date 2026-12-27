@@ -193,6 +193,16 @@ impl Ops for CudaOps<'_> {
                     a.scale.into(),
                 ],
             );
+        } else if q.t <= 16 && nh / nkv == 8 && hd.is_multiple_of(4) && hd <= 128 {
+            // A reply: likewise, with the keys split between thread blocks.
+            self.g.attention_oss_few(
+                [q.buf.ptr(), kp, vp, out.buf.ptr(), sinks],
+                [nh, nkv, hd],
+                q.t,
+                pos,
+                a.window,
+                a.scale,
+            );
         } else {
             self.g.launch(
                 "attn",

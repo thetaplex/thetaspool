@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `serve` with gpt-oss failed with "cannot perform a containment check on this value" when a chat had an assistant message with null `content`, as clients send after a tool call. It also failed on `content` given as a list of text parts.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

@@ -797,6 +797,7 @@ fn message_text(content: Option<&Value>) -> String {
 }
 
 /// Normalize OpenAI-format `messages` for strict GGUF chat templates:
+/// - Make null content and content of text parts a string.
 /// - Parse JSON-stringified tool-call arguments into objects.
 /// - Merge any multiple or non-leading `system` messages into a single leading
 ///   `system` message (templates like Qwen reject `system` past index 0).
@@ -805,6 +806,15 @@ fn normalize_messages(messages: &mut Value) {
         return;
     };
     for m in arr.iter_mut() {
+        // Clients send null content beside tool calls, and text as a list of
+        // parts; gpt-oss's template takes only a string.
+        let text_only = |c: &Value| match c {
+            Value::Array(parts) => parts.iter().all(|p| p["text"].is_string()),
+            c => c.is_null(),
+        };
+        if let Some(c) = m.get_mut("content").filter(|c| text_only(c)) {
+            *c = message_text(Some(c)).into();
+        }
         for c in m
             .get_mut("tool_calls")
             .and_then(Value::as_array_mut)
@@ -1492,6 +1502,28 @@ pub fn serve(engine: Engine, addr: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_and_text_part_content_renders() {
+        // As gpt-oss's template tests every assistant message.
+        let t = ChatTemplate::new(
+            "{%- for m in messages -%}{%- if 'content' in m and '<|channel|>' in m.content -%}\
+             bad{%- endif -%}[{{ m.role }}:{{ m.content }}]{%- endfor -%}",
+        )
+        .unwrap();
+        let mut messages = json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "H"}, {"type": "text", "text": "i"}]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"function": {"name": "f", "arguments": "{}"}}]},
+        ]);
+        assert!(t.render(&messages, &json!([]), &json!({})).is_err());
+        normalize_messages(&mut messages);
+        assert_eq!(
+            t.render(&messages, &json!([]), &json!({})).unwrap(),
+            "[user:Hi][assistant:]"
+        );
+    }
 
     #[test]
     fn parses_reasoning_content_and_tool_calls() {

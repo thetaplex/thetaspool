@@ -42,7 +42,7 @@ OpenAI-compatible HTTP server: `POST /v1/chat/completions` (messages, `tools`,
 Anthropic Messages API: `POST /v1/messages` (text, tools, streaming; images are
 ignored) and `POST /v1/messages/count_tokens`.
 The prompt is rendered with the GGUF's own chat template. Requests run one at a
-time. The server keeps model states at the start and end of recent replies and
+time. The server keeps model states before the last message, and at the start and end of recent replies, and
 reuses the longest one that prefixes the next prompt; `usage.prompt_tokens_details.cached_tokens`
 reports how many tokens were reused.
 
@@ -57,7 +57,7 @@ higher, with the finish reason `length`.
 | `--host H` | 127.0.0.1 | Address to listen on |
 | `--port P` | 8080 | Port |
 | `--alias NAME` | the GGUF's `general.name`, lower-case (`qwen4-35b-a3b`) | Model name reported by the API |
-| `--states N` | 3 | Model states kept for reuse |
+| `--states N` | 4 | Model states kept for reuse |
 | `--log FILE` | none | Append stdout and stderr to FILE (for services) |
 
 Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--cpu`, `--direct-io`, `--no-lock`, `--mtp`, `--draft` as for `run`.

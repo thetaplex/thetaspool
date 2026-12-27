@@ -17,10 +17,10 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 |---|---|---|
 | `-p TEXT` | `Write a haiku about SSDs.` | Prompt |
 | `-n N` | 1024 | Maximum answer tokens; reasoning is not counted, and reasoning alone stops at 4096 tokens or `-n` if higher |
-| `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB (1.5 GB on Windows on the CPU), at least 1 (within a cgroup limit). On the CPU the default also makes room for long requests and, on Windows, follows free memory. On Metal, when not every expert fits, the default is at most 0.83 of the GPU's recommended working set less the trunk, at least 1 | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
-| `--cpu` | off | Run on the CPU even where a Metal GPU is found (macOS) |
-| `--threads N` | performance cores on Apple silicon, else all CPUs | Compute threads (all commands). While a CPU reply of a Qwen model streams many experts from the SSD, its one-token passes use two thirds of them, leaving the rest to the reads |
-| `--batch N` | 2048 on the GPU, 4096 on the CPU | Prompt tokens processed together |
+| `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB (1.5 GB on Windows on the CPU), at least 1 (within a cgroup limit). On Linux with swap, 1.2 GB instead of 0.5 GB if the trunk was copied. On the CPU the default also makes room for long requests and, on Windows, follows free memory. On Metal, when not every expert fits, the default is at most 0.83 of the GPU's recommended working set less the trunk, at least 1 | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
+| `--cpu` | off | Run on the CPU even where a GPU is found |
+| `--threads N` | performance cores on Apple silicon and on hybrid Linux CPUs (all their threads if fewer than 4 performance cores), else physical cores | Compute threads (all commands). While a CPU reply of a Qwen model streams many experts from the SSD, its one-token passes use two thirds of them, leaving the rest to the reads |
+| `--batch N` | 2048 on Metal, else 4096 | Prompt tokens processed together |
 | `--io-threads N` | 16 | Threads that read experts |
 | `--direct-io` | off | Read experts with uncached reads (skip the OS page cache); always on Windows |
 | `--no-lock` | off | On the CPU and on Metal, ThetaSpool keeps the trunk weights in memory by default. It locks them. On the CPU, if the lock fails (for example, a low memory-lock limit, `ulimit -l`, or on Windows), it copies them into private memory when they fit. `run` and `serve` also hold a Q8_0 output head in private memory, split in two halves, so that a greedy pick (`run`, or temperature 0) reads about half of it; this needs x86-64. This switch turns off all of it. It does not turn off the lock of cached experts on macOS. |
@@ -28,8 +28,9 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
 | `--think` | off | Let the model think (default: empty think block) |
 | `--ignore-eos` | off | Meant for benchmarks: never pick an end token, so the reply has exactly `-n` tokens |
-| `--mtp [FILE]` | off | Turn on drafting with the model's draft model. Alone, it finds the file next to the model: `mtp-*.gguf` for Qwen4, `eagle3-*.gguf` for gpt-oss. With FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`, for gpt-oss-20b: `eagle3-gpt-oss-20b-Q8_0.gguf`). gpt-oss drafts run on the CPU and on Metal. With CUDA or Vulkan, add `--cpu`. |
+| `--mtp [FILE]` | off | Turn on drafting with the model's draft model. Alone, it finds the file next to the model: `mtp-*.gguf` for Qwen, `eagle3-*.gguf` for gpt-oss. With FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`, for gpt-oss-20b: `eagle3-gpt-oss-20b-Q8_0.gguf`). gpt-oss drafts run on the CPU and on Metal. With CUDA or Vulkan, add `--cpu`. |
 | `--draft N` | 3 with `--mtp`, else 0 | The maximum number of tokens drafted per step. A step drafts fewer tokens when the draft model is not sure, below 60% that all of them are right. `--draft 0` turns drafting off. On Metal, 4 or more is much slower than 3. Output is unchanged, faster when most experts fit in RAM, slower when they stream from the SSD |
+| `--repeat N` | 1 | Run the prompt N times in one process, for benchmarks. Only the first reply is printed; each run prints its statistics |
 
 Writes the generated text to stdout and statistics to stderr.
 
@@ -59,12 +60,12 @@ higher, with the finish reason `length`.
 | `--states N` | 3 | Model states kept for reuse |
 | `--log FILE` | none | Append stdout and stderr to FILE (for services) |
 
-Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--mtp`, `--draft` as for `run`.
+Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--cpu`, `--direct-io`, `--no-lock`, `--mtp`, `--draft` as for `run`.
 
 ## `thetaspool bench-io <model> [options]`
 
 Load experts with uniformly random routing and no compute. Reports ms per token,
-GB/s read and the cache hit rate. Options: `--budget-gb`, `--tokens` (default 20), `--io-threads`.
+GB/s read and the cache hit rate. Options: `--budget-gb`, `--tokens` (default 20), `--io-threads`, `--direct-io`.
 
 ## `thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]`
 
@@ -79,6 +80,15 @@ partial download, since it reads only headers.
 ## `thetaspool tokenize <model> TEXT`
 
 Print the token ids of `TEXT` and their decoding.
+
+## `thetaspool next <model> TEXT`
+
+Print the 10 most probable next tokens after `TEXT`, with their probabilities.
+`TEXT` is raw: no chat template.
+
+## `thetaspool probe <model> TEXT`
+
+Print per-layer sums of the model state for `TEXT`, to debug a backend.
 
 ## `thetaspool pull <name> [--mtp]`
 
@@ -165,6 +175,20 @@ Each OS uses its own user service manager:
 Existing model and `--mtp` paths are stored as absolute paths.
 On macOS and Linux, `install` copies `HF_HOME`, `HF_HUB_CACHE`, `HF_ENDPOINT` and `THETASPOOL_*` (never `HF_TOKEN`) into the service definition.
 On Windows, Task Scheduler XML cannot set environment variables, so the task passes the saved ones to its supervisor (`service run --env K=V`).
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `THETASPOOL_MODELS` | Folder for pulled models. Default `~/.thetaspool/models` |
+| `THETASPOOL_VULKAN` | `0` turns Vulkan off. `1` forces it on Intel and Qualcomm Adreno integrated GPUs, which use the CPU by default |
+| `THETASPOOL_VULKAN_GB` | Most memory, in GB, for weights on the Vulkan GPU. Default a quarter of the memory heap |
+| `THETASPOOL_VRAM_GB` | Most VRAM, in GB, for CUDA. Default the free VRAM less 0.5 GB |
+| `THETASPOOL_PROFILE` | Set it to print the time and calls of each step on stderr |
+| `HF_ENDPOINT` | Hugging Face host for `pull`. Default `https://huggingface.co` |
+| `HF_TOKEN` | Bearer token for `pull` |
+| `HF_HUB_CACHE` | Hugging Face cache to search for models. Default `$HF_HOME/hub` |
+| `HF_HOME` | Default `~/.cache/huggingface` |
 
 ## `thetaspool --version`
 

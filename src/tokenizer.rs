@@ -1,6 +1,8 @@
 //! Tokenizer built from the GGUF's own vocabulary (`tokenizer.ggml.*`), so a
 //! model is one file. Byte-level BPE; the pre-tokenizer regex is chosen by
-//! the GGUF pre-tokenizer type (`tokenizer.ggml.pre`).
+//! the GGUF pre-tokenizer type (`tokenizer.ggml.pre`). Gemma 4's is BPE as
+//! llama.cpp runs it: spaces become `▁`, text splits at newlines only, and a
+//! character without a token becomes its `<0xNN>` bytes.
 
 use crate::gguf::Gguf;
 use serde_json::{Value, json};
@@ -15,6 +17,8 @@ const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\
 
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
+    /// Put before every text that does not start with it (Gemma 4).
+    bos: Option<String>,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -24,10 +28,12 @@ fn bad(msg: impl Into<String>) -> io::Error {
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> io::Result<Self> {
         let s = |k: &str| g.meta.get(k).and_then(Value::as_str).unwrap_or("");
+        let gemma = s("tokenizer.ggml.model") == "gemma4";
         // (regex, NFC normaliser)
         let pre = match (s("tokenizer.ggml.model"), s("tokenizer.ggml.pre")) {
             ("gpt2", "qwen35" | "qwen4") => Some((QWEN35_REGEX, true)),
             ("gpt2", "gpt-4o") => Some((GPT4O_REGEX, false)),
+            ("gemma4", _) => Some(("\n+", false)),
             _ => None,
         };
         let Some((regex, nfc)) = pre else {
@@ -62,7 +68,7 @@ impl Tokenizer {
             })
             .collect();
         let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-        let spec = json!({
+        let mut spec = json!({
             "version": "1.0",
             "added_tokens": added,
             "normalizer": if nfc { json!({"type": "NFC"}) } else { Value::Null },
@@ -76,12 +82,34 @@ impl Tokenizer {
                       "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
                       "vocab": vocab, "merges": arr("tokenizer.ggml.merges")?},
         });
+        if gemma {
+            let space = |from: &str, to: &str| json!({"type": "Replace", "pattern": {"String": from}, "content": to});
+            spec["normalizer"] = space(" ", "\u{2581}");
+            spec["pre_tokenizer"] = json!({"type": "Split", "pattern": {"Regex": regex}, "behavior": "Isolated", "invert": false});
+            spec["decoder"] = json!({"type": "Sequence", "decoders": [
+                {"type": "ByteFallback"}, {"type": "Fuse"}, space("\u{2581}", " ")]});
+            spec["model"]["byte_fallback"] = json!(true);
+            spec["model"]["unk_token"] = json!("<unk>");
+        }
+        // Gemma 4 does badly without it, and its GGUFs do not all ask for it.
+        let bos = (g.meta_u64("tokenizer.ggml.bos_token_id").ok())
+            .filter(|_| gemma)
+            .and_then(|i| tokens.get(i as usize)?.as_str())
+            .map(String::from);
         let inner =
             tokenizers::Tokenizer::from_str(&spec.to_string()).map_err(|e| bad(e.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self { inner, bos })
     }
 
     pub fn encode(&self, text: &str) -> io::Result<Vec<u32>> {
+        let with_bos;
+        let text = match &self.bos {
+            Some(b) if !text.starts_with(b.as_str()) => {
+                with_bos = [b, text].concat();
+                &with_bos
+            }
+            _ => text,
+        };
         Ok(self
             .inner
             .encode(text, false)

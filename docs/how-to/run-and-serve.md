@@ -1,8 +1,9 @@
 # Run a model and serve an agent
 
 How to get a model, pick memory settings for your machine, and connect an
-agent to ThetaSpool's OpenAI-compatible server. Build first with `just setup`
-(see the README); the binary is `./target/release/thetaspool`.
+agent to ThetaSpool's OpenAI-compatible server. First install `thetaspool` as
+in the [README](../../README.md#install), or build it from source as in
+[CONTRIBUTING.md](../../CONTRIBUTING.md#build-from-source).
 
 ## Get a model
 
@@ -16,11 +17,18 @@ thetaspool pull qwen4
 thetaspool pull gpt
 ```
 
-| Short name | Model | Size |
-|---|---|---|
-| `qwen4` | Qwen4-35B-A3B Q4_K_M, plus the MTP file for faster replies | 32.9 + 2.0 GB |
-| `gpt` | gpt-oss-20b MXFP4, plus the EAGLE-3 file for drafts | 12.1 + 0.9 GB |
-| `gemma4` | Gemma 4 26B A4B QAT Q4_0. Metal and CPU | 14.4 GB |
+Add `--mtp` to also get the draft file, for [faster replies](#faster-replies-with-mtp-qwen):
+
+```bash
+thetaspool pull qwen4 --mtp
+```
+
+| Short name | Model | Size | Draft file, only with `--mtp` |
+|---|---|---|---|
+| `qwen4` | Qwen4-35B-A3B Q4_K_M | 32.9 GB | MTP, 2.0 GB |
+| `flash` | Qwen3.8-Flash-Next Q4_K_M | 119.6 GB | MTP (`mtp-Qwen3.8-Flash-Next-Q4_0.gguf`), 2.2 GB |
+| `gpt` | gpt-oss-20b MXFP4 | 12.1 GB | EAGLE-3, 0.9 GB |
+| `gemma4` | Gemma 4 26B A4B QAT Q4_0. Metal and CPU | 14.4 GB | None |
 
 Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to put them in another folder.
@@ -60,28 +68,29 @@ hf download ggml-org/gpt-oss-20b-GGUF gpt-oss-20b-MXFP4.gguf --local-dir models/
 
 ## Name the model
 
-Every command takes the model as its first argument, the same way for every
-model. Use the folder:
+A command that takes a model takes it as its first argument. Use a short name
+(`qwen4`, `flash`, `gpt`, or your own):
 
 ```bash
-./target/release/thetaspool run models/gpt-oss-20b -p "Hi"
+thetaspool run gpt -p "Hi"
 ```
 
 These also work:
 
 | Form | Example |
 |---|---|
+| A folder with one model | `models/gpt-oss-20b` |
 | A `.gguf` file; one part of a split model brings the others | `models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf` |
 | A Hugging Face repo already in the cache (`hf download` without `--local-dir`); add `:QUANT` if it holds several | `ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M` |
 
 A folder must hold one model; files named `mtp-*`, `eagle3-*` or `mmproj-*` are companions
 and are skipped. The cache is `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
-`~/.cache/huggingface/hub`. ThetaSpool never downloads.
+`~/.cache/huggingface/hub`. Only `pull` downloads.
 
 ## Run a prompt
 
 ```bash
-./target/release/thetaspool run models/qwen4-35b-a3b -p "Explain SSD wear levelling in two sentences."
+thetaspool run qwen4 -p "Explain SSD wear levelling in two sentences."
 ```
 
 The reply goes to stdout; the backend, cache size and speed go to stderr.
@@ -175,53 +184,58 @@ memory-lock limit, so ThetaSpool locks the trunk. This is one measured run.
 
 ## GPU or CPU
 
-On Apple silicon ThetaSpool runs on the GPU (Metal) and says
-`backend: metal` at start. Other machines use the CPU by default (or CUDA when
-built with `--features cuda`, below). Force the CPU with `--cpu`. On the CPU, `--threads N` sets the compute threads; the
-default is the performance cores on Apple silicon and all CPUs elsewhere.
+- On Apple silicon, ThetaSpool runs on the GPU (Metal) and says
+  `backend: metal` at start.
+- The release binaries for Linux and Windows include CUDA and Vulkan (Windows
+  on Arm: Vulkan only). ThetaSpool uses CUDA if it can, else Vulkan, else the
+  CPU.
+- `--cpu` forces the CPU. To build from source with GPU features, see
+  [CONTRIBUTING.md](../../CONTRIBUTING.md#build-from-source).
 
-```bash
-./target/release/thetaspool run models/qwen4-35b-a3b --cpu --threads 4 -p "Hi"
-```
-
-On Linux or Windows with an NVIDIA GPU, build with the `cuda` feature. It needs
-the NVIDIA driver and NVRTC at run time (in the CUDA toolkit, or the
-`nvidia-cuda-nvrtc` pip package), not at build time. ThetaSpool then says
+CUDA (NVIDIA) needs the NVIDIA driver and NVRTC at run time (in the CUDA
+toolkit, or the `nvidia-cuda-nvrtc` pip package). ThetaSpool then says
 `backend: cuda` and keeps as many experts in VRAM as fit; the rest stream from
 RAM or the SSD. `THETASPOOL_VRAM_GB` caps the VRAM it uses.
 
-```bash
-cargo build --release --features cuda
-```
-
-On other GPUs (Intel Iris Xe and Arc, AMD Radeon, Qualcomm Adreno), build with
-the `vulkan` feature. It needs only the GPU's normal driver at run time, which
-includes Vulkan on current Windows and Linux. ThetaSpool then says
+Vulkan (AMD Radeon, Intel Arc, and others) needs only the GPU's normal driver,
+which includes Vulkan on current Windows and Linux. ThetaSpool then says
 `backend: vulkan` and runs the Q8_0 and Q4_K trunk matrices on the GPU; other
 work stays on the CPU (ADR 17). `THETASPOOL_VULKAN_GB` caps the memory the
-weights take on the GPU, and `THETASPOOL_VULKAN=0` turns it off.
+weights take on the GPU, and `THETASPOOL_VULKAN=0` turns it off. Intel and
+Qualcomm Adreno integrated GPUs use the CPU by default, because it is faster.
+`THETASPOOL_VULKAN=1` forces Vulkan.
+
+On the CPU, `--threads N` sets the compute threads. The default is the
+performance cores on Apple silicon and on hybrid Linux CPUs, else the physical
+cores ([details](../reference/cli.md#thetaspool-run-model-options)).
 
 ```bash
-cargo build --release --features vulkan
+thetaspool run qwen4 --cpu --threads 4 -p "Hi"
 ```
 
-## Faster replies with MTP (Qwen4)
+## Faster replies with MTP (Qwen)
 
-Qwen4 ships a small draft block in a separate file. With it, ThetaSpool drafts
-three tokens at a time and keeps those the full model agrees with. The output
-is the same. MTP helps when most experts fit in RAM, so the expert cache is
-near the total expert size (18.1 GB for Qwen4). When the cache is much smaller
-than the experts, as on 8 GB, MTP can be slower.
+Qwen4 and Qwen3.8-Flash-Next (`flash`) have a small draft block in a separate
+file. With it, ThetaSpool drafts up to three tokens at a time and keeps those the
+full model agrees with. The output is the same. MTP helps when most experts fit
+in RAM, so the expert cache is near the total expert size (18.1 GB for Qwen4).
+When the cache is much smaller than the experts, as on 8 GB, MTP can be slower.
 
-On 8 GB, a turn took 71.0 s with MTP and 63.7 s without. The model accepted 89%
-of the drafts. But each check reads about twice the expert bytes (62.5 GB
-against 30.9 GB), and the disk is the limit.
+On 8 GB, a Qwen4 turn took 71.0 s with MTP and 63.7 s without
+([measured on 2026-12-18](../reference/benchmarks/2026-12-18-trunk-copy.md),
+before 0.2.0). The model accepted 89% of the drafts. But each check reads about
+twice the expert bytes (62.5 GB against 30.9 GB), and the disk is the limit.
+
+On a 16 GB CPU with 0.2.0, the gain was small. Qwen4 replied at 9.92, 9.40 and
+8.30 tok/s with MTP, against 9.89, 9.57 and 7.44 without (short, medium and long
+prompt). Only the long prompt got faster
+([0.2.0 results](../reference/benchmarks/2026-12-27-release-0.2.0.md)).
 
 ```bash
-./target/release/thetaspool run models/qwen4-35b-a3b --mtp -p "Explain SSD wear levelling in two sentences."
+thetaspool run qwen4 --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
-`thetaspool pull qwen4 --mtp` gets the draft file (2.0 GB). MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files. `--mtp FILE` names it. With `--mtp`, a step drafts up to 3 tokens. `--draft N` sets another maximum, and `--draft 0` turns drafting off. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right.
+`thetaspool pull qwen4 --mtp` gets the draft file (`flash` works the same way). MTP is off by default. `--mtp` turns it on and finds the `mtp-*.gguf` next to the model's files. `--mtp FILE` names it. With `--mtp`, a step drafts up to 3 tokens. `--draft N` sets another maximum, and `--draft 0` turns drafting off. A step drafts fewer tokens when the MTP block is not sure, below 60% that all of them are right.
 
 `serve` takes the same options.
 
@@ -233,7 +247,7 @@ gets the file (0.9 GB). If your `~/.thetaspool/config.yaml` is older, add
 `mtp: eagle3-gpt-oss-20b-Q8_0.gguf` to `gpt`, then run `pull gpt --mtp`.
 
 ```sh
-./target/release/thetaspool run gpt --mtp -p "Explain SSD wear levelling in two sentences."
+thetaspool run gpt --mtp -p "Explain SSD wear levelling in two sentences."
 ```
 
 EAGLE-3 drafts run on the CPU and on Metal. With CUDA or Vulkan, use `--cpu` or
@@ -242,10 +256,14 @@ leave out `--mtp`. `--draft N` works as for Qwen4.
 On Metal the gain depends on the prompt. On an M3 Pro, 400-token replies with
 code were 13% faster. Replies with plain text had about the same speed.
 
+On a 16 GB CPU with 0.2.0, gpt-oss replied at 23.11, 22.61 and 20.13 tok/s with
+drafts, against 22.15, 21.44 and 18.81 without (short, medium and long prompt;
+[0.2.0 results](../reference/benchmarks/2026-12-27-release-0.2.0.md)).
+
 ## Serve an agent
 
 ```bash
-./target/release/thetaspool serve models/qwen4-35b-a3b --budget-gb 1.5 --states 1
+thetaspool serve qwen4 --budget-gb 1.5 --states 1
 ```
 
 The server listens on `http://127.0.0.1:8080/v1` (`--host`, `--port` to change)

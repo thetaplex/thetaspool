@@ -20,21 +20,35 @@ without knowing which ones are experts. ThetaSpool instead:
 - keeps the most recently used experts in a cache with a fixed byte budget,
 - on the CPU, locks the trunk in memory, so the OS does not evict it.
 
-On the CPU, ThetaSpool replied [2.6 times faster than llama.cpp](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu) on an 8 GB machine (1.4 times on 16 GB) with the same model file. It also runs on Metal, CUDA and Vulkan GPUs.
+In the [0.2.0 release benchmark](docs/reference/benchmarks/2026-12-27-release-0.2.0.md)
+(Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, against llama.cpp v1.2.0),
+ThetaSpool read short, medium and long prompts 1.5, 2.1 and 2.5 times as fast.
+Its replies were 12% and 9% faster on the short and medium prompts, and a tie on
+the long one. On an 8 GB machine, an earlier measurement (2026-12-10) showed
+[replies 2.6 times as fast](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).
+It also runs on Metal, CUDA and Vulkan GPUs. On an NVIDIA T4, llama.cpp was
+faster in most Qwen4 and gpt-oss speed results.
 
 ## Status
 
-Early: 0.1 is the first release series. Measured results, with the commands and
-hardware they came from, are in [docs/reference/benchmarks/](docs/reference/benchmarks/).
+Early: 0.2 is the current release series. Options and names can still change
+before 1.0. See the [0.2.0 results](docs/reference/benchmarks/2026-12-27-release-0.2.0.md)
+and the [changelog](CHANGELOG.md). All measured results, with their commands and
+hardware, are in [docs/reference/benchmarks/](docs/reference/benchmarks/).
+
+Upgrading from 0.1? The short names `flash` and `gpt` are new, `pull` gets draft
+files only with `--mtp`, and `--mtp auto` is gone. Rename the old model folders
+first, or `pull` downloads those models again. See the
+[0.2.0 changes](CHANGELOG.md#020---2026-12-26).
 
 Supported models, text only (the architecture is read from the GGUF):
 
-| Model | GGUF architecture | Tested file |
-|---|---|---|
-| Qwen4-35B-A3B | `qwen4exp` | ggml-org Q4_K_M, optional MTP file for faster replies |
-| Qwen3.8-Flash-Next | `qwen4exp` | bartowski Q4_K_M (119.6 GB); CPU, Metal and CUDA |
-| gpt-oss-20b | `gpt-oss` | ggml-org MXFP4 |
-| Gemma 4 26B A4B | `gemma4` | Google QAT Q4_0 (14.4 GB); Metal and CPU |
+| Model | Short name | GGUF architecture | Tested file |
+|---|---|---|---|
+| Qwen4-35B-A3B | `qwen4` | `qwen4exp` | ggml-org Q4_K_M, optional MTP draft file |
+| Qwen3.8-Flash-Next | `flash` | `qwen4exp` | bartowski Q4_K_M (119.6 GB), optional MTP draft file; CPU, Metal and CUDA |
+| gpt-oss-20b | `gpt` | `gpt-oss` | ggml-org MXFP4, optional EAGLE-3 draft file (CPU and Metal only) |
+| Gemma 4 26B A4B | `gemma4` | `gemma4` | Google QAT Q4_0 (14.4 GB); Metal and CPU |
 
 ## Install
 
@@ -100,16 +114,19 @@ gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetas
    curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
    ```
 
-On Apple silicon ThetaSpool uses the GPU (Metal) automatically. Release
-binaries on Linux and Windows already include CUDA (NVIDIA) and Vulkan
-(AMD Radeon, Qualcomm Adreno, Intel Iris Xe; early, part of the work runs on
-the GPU), and fall back to the CPU when no GPU driver is present. On Intel
-integrated GPUs the CPU is currently faster, so ThetaSpool uses it by default;
-set `THETASPOOL_VULKAN=1` to force the Vulkan path. Other machines use the CPU,
-and `--cpu` forces the CPU. ThetaSpool sizes its expert memory from
-the memory free at start: when every expert fits, it reads them all into RAM and
-pins them there, so nothing streams. For memory settings on 8 and 16 GB machines,
-faster replies with Qwen4's MTP file, and connecting agents, see
+- On Apple silicon, ThetaSpool uses the GPU (Metal) automatically.
+- Release binaries for Linux and Windows include CUDA (NVIDIA) and Vulkan (AMD
+  Radeon, Qualcomm Adreno, Intel Iris Xe; early, part of the work runs on the
+  GPU). Windows on Arm binaries include Vulkan only.
+- Without a usable GPU driver, ThetaSpool uses the CPU. CUDA also needs NVRTC.
+- On Intel and Qualcomm Adreno integrated GPUs, the CPU is the default because
+  it is faster. Set `THETASPOOL_VULKAN=1` to force Vulkan.
+- `--cpu` forces the CPU.
+
+ThetaSpool sizes its expert memory from the memory free at start. When every
+expert fits, it reads them all into RAM and pins them there, so nothing streams.
+For memory settings on 8 and 16 GB machines, faster replies with drafts, and
+connecting agents, see
 [Run a model and serve an agent](docs/how-to/run-and-serve.md).
 
 ## Usage
@@ -119,7 +136,8 @@ thetaspool pull <name> [--mtp]
 thetaspool list
 thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--cpu] [--mtp [FILE]] [--draft N] [--raw] [--think]
 thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
-thetaspool service <install|start|stop|status|logs|uninstall>
+thetaspool service install <model> [serve options]
+thetaspool service <start|stop|status|logs|uninstall>
 thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]
 thetaspool bench-io <model> [--budget-gb GB] [--tokens N]
 thetaspool inspect <model>

@@ -10,6 +10,15 @@ All notable changes are recorded here. The format follows
 
 - Gemma 4 26B A4B (`gemma4`), text only, on Metal and the CPU: CUDA and Vulkan GPUs are not used for it yet (ADR 41). The short name `gemma4` is Google's QAT Q4_0 file (14.4 GB). An existing `config.yaml` needs the new entry (ADR 39).
 
+### Changed
+
+- `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
+- gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
+
+### Fixed
+
+- `serve` with gpt-oss failed with "cannot perform a containment check on this value" when a chat had an assistant message with null `content`, as clients send after a tool call. It also failed on `content` given as a list of text parts.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

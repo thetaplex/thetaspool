@@ -273,14 +273,17 @@ pub fn profile_take() -> Vec<(&'static str, f64, u64)> {
     std::mem::take(&mut *PROFILE.lock().unwrap())
 }
 
-/// Whether a GPU was found, saying that architecture `name` does not use it.
-fn refuse_gpu(name: &str) -> bool {
+/// Say that architecture `name` does not use the GPU, when there is one that
+/// it cannot use: CUDA or Vulkan, and Metal too when `metal`.
+fn refuse_gpu(name: &str, metal: bool) {
     #[allow(unused_mut)]
     let mut found = false;
     #[cfg(target_os = "macos")]
     {
-        found |= crate::metal::Gpu::new().is_some();
+        found |= metal && crate::metal::Gpu::new().is_some();
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = metal;
     #[cfg(feature = "cuda")]
     {
         found |= crate::cuda::Cuda::present();
@@ -290,9 +293,8 @@ fn refuse_gpu(name: &str) -> bool {
         found |= crate::vulkan::Vulkan::new().is_some();
     }
     if found {
-        eprintln!("{name} runs on the CPU only so far: not using the GPU");
+        eprintln!("{name} does not run on this GPU yet: using the CPU");
     }
-    found
 }
 
 /// `softcap * tanh(x / softcap)` on each value, when the cap is above 0.
@@ -937,16 +939,18 @@ impl Model {
                     .collect();
             }
         }
-        // ponytail: no GPU backend has Gemma 4's or Inkling's ops yet: use the CPU.
-        let cpu_only = match cfg.arch {
+        // ponytail: CUDA and Vulkan have neither Gemma 4's nor Inkling's ops
+        // yet, Metal not Inkling's: use the CPU.
+        let refused = match cfg.arch {
             Arch::Gemma4 => Some("gemma4"),
             Arch::Inkling => Some("inkling2_loop"),
             _ => None,
         };
-        let use_gpu = use_gpu && !cpu_only.is_some_and(refuse_gpu);
-        // No GPU backend is compiled in on this target.
-        #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "vulkan")))]
-        let _ = use_gpu;
+        if use_gpu && let Some(name) = refused {
+            refuse_gpu(name, cfg.arch == Arch::Inkling);
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        let other_gpu = use_gpu && refused.is_none();
         let store = Arc::new(ExpertStore::open(&g, cfg.layers + mtp.is_some() as usize)?);
         // Matrices the GPU multiplies besides the experts; the embedding
         // tables are only read row by row, on the CPU.
@@ -969,7 +973,7 @@ impl Model {
         let experts = ExpertCache::new(store, expert_budget, io_threads);
         let model = Self {
             #[cfg(target_os = "macos")]
-            gpu: if use_gpu {
+            gpu: if use_gpu && cfg.arch != Arch::Inkling {
                 crate::metal::Gpu::new()
                     .filter(|gpu| {
                         // Other architectures run on shared ops, which fall back to the
@@ -988,13 +992,13 @@ impl Model {
                 None
             },
             #[cfg(feature = "cuda")]
-            cuda: if use_gpu {
+            cuda: if other_gpu {
                 crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new)
             } else {
                 None
             },
             #[cfg(feature = "vulkan")]
-            vulkan: if use_gpu {
+            vulkan: if other_gpu {
                 crate::vulkan::Vulkan::new()
             } else {
                 None

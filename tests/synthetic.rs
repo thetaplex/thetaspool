@@ -1746,6 +1746,17 @@ type Weights = std::collections::HashMap<String, Vec<f32>>;
 /// A tiny gemma4 model and its weights. `fused`: gate and up in
 /// `ffn_gate_up_exps`, gate rows first. `q8`: the experts as Q8_0.
 fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
+    build_gemma_sized(dir, fused, q8, G_HD, G_HD_FULL)
+}
+
+/// [`build_gemma`] with head sizes `swa_hd` (sliding) and `full_hd`.
+fn build_gemma_sized(
+    dir: &Path,
+    fused: bool,
+    q8: bool,
+    swa_hd: usize,
+    full_hd: usize,
+) -> (PathBuf, Weights) {
     let mut seed = 0x2468_ACE0_1357_9BDF;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let d = G_D as u64;
@@ -1759,7 +1770,7 @@ fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
     tensor("output_norm.weight".into(), vec![d], 2.0);
     for l in 0..3 {
         let p = format!("blk.{l}");
-        let hd = if G_SLIDES[l] { G_HD } else { G_HD_FULL } as u64;
+        let hd = if G_SLIDES[l] { swa_hd } else { full_hd } as u64;
         let (q, kv) = (G_HEADS as u64 * hd, G_KV[l] as u64 * hd);
         for (name, cols, rows) in [
             ("attn_q", d, q),
@@ -1824,11 +1835,11 @@ fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
         let down = rand(ff * d * e, by_fan_in(G_FF), &mut seed);
         t.push((format!("{p}down_exps.weight{q}"), vec![ff, d, e], down));
     }
-    let mut factors = vec![1.0; G_HD_FULL / 2];
+    let mut factors = vec![1.0; full_hd / 2];
     factors[G_ROTATED..].fill(1e30);
     t.push((
         "rope_freqs.weight".into(),
-        vec![G_HD_FULL as u64 / 2],
+        vec![full_hd as u64 / 2],
         factors,
     ));
     let k = |name: &str| -> &'static str { format!("gemma4.{name}").leak() };
@@ -1842,8 +1853,8 @@ fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
             k("attention.head_count_kv"),
             Meta::ArrU32(G_KV.iter().map(|&x| x as u32).collect()),
         ),
-        (k("attention.key_length"), u(G_HD_FULL)),
-        (k("attention.key_length_swa"), u(G_HD)),
+        (k("attention.key_length"), u(full_hd)),
+        (k("attention.key_length_swa"), u(swa_hd)),
         (k("attention.layer_norm_rms_epsilon"), Meta::F32(G_EPS)),
         (k("attention.sliding_window"), u(G_WINDOW)),
         (
@@ -1852,8 +1863,8 @@ fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
         ),
         (k("rope.freq_base"), Meta::F32(1e6)),
         (k("rope.freq_base_swa"), Meta::F32(1e4)),
-        (k("rope.dimension_count"), u(G_HD_FULL)),
-        (k("rope.dimension_count_swa"), u(G_HD)),
+        (k("rope.dimension_count"), u(full_hd)),
+        (k("rope.dimension_count_swa"), u(swa_hd)),
         (k("expert_count"), u(G_EXPERTS)),
         (k("expert_used_count"), u(G_TOP)),
         (k("final_logit_softcapping"), Meta::F32(G_CAP)),
@@ -2047,9 +2058,9 @@ fn gemma4_matches_a_plain_reference() {
                 assert!((*g as f64 - w).abs() < 2e-3, "position {p}: {g} != {w}");
             }
         }
-        // No GPU backend takes this model.
+        // Only Metal takes this model.
         let any = Model::open(&path, None, 1 << 30, 2).unwrap();
-        assert_eq!(any.backend(), "cpu");
+        assert!(["cpu", "metal"].contains(&any.backend()));
         // The reference tells logits apart, so the check above means something.
         let spread = want[3].iter().cloned().fold(f64::MIN, f64::max)
             - want[3].iter().cloned().fold(f64::MAX, f64::min);
@@ -2106,6 +2117,55 @@ fn gemma4_batches_snapshots_and_rewinds() {
         model.forward(&mut st, 7, None).unwrap(),
         model.forward(&mut seq, 7, None).unwrap()
     );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Metal against the CPU on both layer kinds, with gemma4's head sizes and
+/// with small ones: one token and batches, across the window and the sizes at
+/// which routing on the GPU changes, then a snapshot and a rejected draft.
+/// With every expert in RAM, and with a cache too small to keep one.
+#[test]
+fn gemma4_gpu_matches_cpu() {
+    let dir = tmpdir("gemma-gpu");
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % G_VOCAB as u32).collect();
+    let check = |a: &[f32], b: &[f32], at: usize| {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{at}: {x} vs {y}");
+        }
+    };
+    for (swa_hd, full_hd) in [(256, 512), (G_HD, G_HD_FULL)] {
+        let (path, _) = build_gemma_sized(&dir, true, false, swa_hd, full_hd);
+        let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        for budget in [1 << 30, 1] {
+            let gpu = Model::open(&path, None, budget, 2).unwrap();
+            if gpu.backend() != "metal" {
+                eprintln!("no Metal GPU; skipped");
+                std::fs::remove_dir_all(dir).ok();
+                return;
+            }
+            let (mut dev, mut host) = (gpu.new_state(), cpu.new_state());
+            for end in [1, 2, 4, 7, 16, 17, 31] {
+                let ids = &tokens[dev.pos..end];
+                check(
+                    &gpu.forward_batch(&mut dev, ids, None).unwrap(),
+                    &cpu.forward_batch(&mut host, ids, None).unwrap(),
+                    end,
+                );
+            }
+            let mut resumed = dev.clone();
+            gpu.verify(&mut dev, tokens[31], &[1, 2, 3], &mut |_| 4, &|_| false)
+                .unwrap();
+            cpu.forward(&mut host, tokens[31], None).unwrap();
+            assert_eq!(dev.pos, 32);
+            gpu.forward(&mut resumed, tokens[31], None).unwrap();
+            for (at, &id) in tokens.iter().enumerate().skip(32) {
+                let got = gpu.forward(&mut dev, id, None).unwrap();
+                check(&got, &cpu.forward(&mut host, id, None).unwrap(), at);
+                assert_eq!(got, gpu.forward(&mut resumed, id, None).unwrap());
+            }
+        }
+    }
     std::fs::remove_dir_all(dir).ok();
 }
 

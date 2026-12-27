@@ -4,6 +4,8 @@
 //! values; a shared gated GELU beside a top-k MoE; and an output tied to the
 //! token embedding.
 
+#[cfg(target_os = "macos")]
+use super::ops::GpuOps;
 use super::ops::{Act, Attn, CpuOps, Ffn, Ops};
 use super::{Arch, Config, Global, LayerState, Model, State, Undo, bad, softcap, timed};
 use crate::gguf::Gguf;
@@ -106,14 +108,28 @@ impl Model {
             u.lin = vec![None; self.cfg.layers];
             u.ple = vec![None; self.cfg.layers];
         }
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            let mut o = GpuOps::new(self, g);
+            let h = self.gemma4_forward(&mut o, st, tokens)?;
+            return Ok(o.read(&h));
+        }
         self.gemma4_forward(&mut CpuOps(self), st, tokens)
     }
 
     pub(super) fn gemma4_head(&self, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let mut o = CpuOps(self);
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return self.gemma4_logits(&mut GpuOps::new(self, g), hs);
+        }
+        self.gemma4_logits(&mut CpuOps(self), hs)
+    }
+
+    fn gemma4_logits<O: Ops>(&self, o: &mut O, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let h = o.load(hs);
         let x = o.norm(&h, "output_norm.weight");
-        let mut y = o.linear("token_embd.weight", None, &x);
+        let y = o.linear("token_embd.weight", None, &x);
+        let mut y = o.read(&y);
         softcap(&mut y, self.cfg.softcap);
         y
     }

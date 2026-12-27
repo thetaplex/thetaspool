@@ -29,7 +29,8 @@ fn glu(act: ops::Act) -> Glu {
     match act {
         ops::Act::SwiGlu => Glu::SwiGlu,
         ops::Act::SwiGluOai { alpha, limit } => Glu::SwiGluOai { alpha, limit },
-        ops::Act::Gelu | ops::Act::Situ { .. } => unreachable!("runs on the CPU"),
+        ops::Act::Gelu => Glu::Gelu,
+        ops::Act::Situ { .. } => unreachable!("runs on the CPU"),
     }
 }
 
@@ -52,7 +53,8 @@ pub(super) fn fattn(
     let name = match hd {
         64 => "fattn_64",
         128 => "fattn_128",
-        _ => "fattn_256",
+        256 => "fattn_256",
+        _ => "fattn_512",
     };
     let [q, k, v, out, sinks, gate] = bufs;
     b.call(
@@ -162,6 +164,16 @@ pub(super) fn attn_few(
     );
 }
 
+/// `wt[i] *= s[id[i]]` over `n` slots.
+fn scale_weights(b: &mut Batch, wt: &Buf, s: &Wrapped, id: &Buf, n: usize) {
+    b.call(
+        "scale_weights",
+        &[wt.at(0).into(), s.at(0).into(), id.at(0).into(), n.into()],
+        [n.div_ceil(256), 1, 1],
+        256,
+    );
+}
+
 /// `g = act(g, u)` over `n` values.
 pub(super) fn activation(b: &mut Batch, act: ops::Act, g: &Buf, u: &Buf, n: usize) {
     match act {
@@ -178,7 +190,13 @@ pub(super) fn activation(b: &mut Batch, act: ops::Act, g: &Buf, u: &Buf, n: usiz
             [n.div_ceil(256), 1, 1],
             256,
         ),
-        ops::Act::Gelu | ops::Act::Situ { .. } => unreachable!("runs on the CPU"),
+        ops::Act::Gelu => b.call(
+            "gelu_glu",
+            &[g.at(0).into(), u.at(0).into(), n.into()],
+            [n.div_ceil(256), 1, 1],
+            256,
+        ),
+        ops::Act::Situ { .. } => unreachable!("runs on the CPU"),
     }
 }
 
@@ -385,7 +403,8 @@ impl Model {
     /// top-k of router logits `lg` is picked on the GPU, so the CPU need not
     /// wait. Past 4 tokens the users are grouped by expert on the GPU and the
     /// experts run as tiled products. Returns the outputs (one row per (token,
-    /// slot)), their rows (`t*k + s`) and routing weights; else None.
+    /// slot)), their rows (`t*k + s`) and routing weights; else None. With
+    /// `scale` (one f32 per expert), each weight is times its expert's.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn experts_resident(
         &self,
@@ -397,6 +416,7 @@ impl Model {
         t: usize,
         act: ops::Act,
         bias: Option<&[Wrapped; 3]>,
+        scale: Option<&Wrapped>,
         side: &mut dyn FnMut(&mut Batch, usize),
     ) -> io::Result<Option<(Buf, Buf, Buf)>> {
         let c = &self.cfg;
@@ -420,7 +440,7 @@ impl Model {
         }
         let n = t * k;
         if t > 4 {
-            let r = self.experts_grouped(g, b, &experts, &tabs, x, lg, t, act, bias, side);
+            let r = self.experts_grouped(g, b, &experts, &tabs, x, lg, t, act, bias, scale, side);
             b.keep(Box::new((experts, tabs)));
             return Ok(Some(r));
         }
@@ -454,6 +474,9 @@ impl Model {
         let (gb, yb) = (g.buf(n * ff * 4), g.buf(n * d * 4));
         let (xi, o) = (Some(idx.at(0)), off.at(0));
         b.barrier();
+        if let Some(s) = scale {
+            scale_weights(b, &wt, s, &bid, n);
+        }
         // Gate and up in one product, activated on the way out.
         let epi = Epilogue {
             glu: Some((sel[1].at(0), bias.map(|b| b[1].at(0)), glu(act))),
@@ -513,6 +536,7 @@ impl Model {
         t: usize,
         act: ops::Act,
         bias: Option<&[Wrapped; 3]>,
+        scale: Option<&Wrapped>,
         side: &mut dyn FnMut(&mut Batch, usize),
     ) -> (Buf, Buf, Buf) {
         let c = &self.cfg;
@@ -545,6 +569,9 @@ impl Model {
         );
         side(b, 0);
         b.barrier();
+        if let Some(s) = scale {
+            scale_weights(b, &wt, s, &eid, n);
+        }
         b.call(
             "route_scan",
             &[
@@ -1168,6 +1195,7 @@ impl Model {
             &pend.lg,
             t,
             ops::Act::SwiGlu,
+            None,
             None,
             &mut side,
         )?

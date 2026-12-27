@@ -333,6 +333,8 @@ pub struct Epilogue<'a> {
 #[derive(Clone, Copy)]
 pub enum Glu {
     SwiGlu,
+    /// `gelu(g) * u` (Gemma 4).
+    Gelu,
     /// gpt-oss: `min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, ±limit) + 1)`.
     SwiGluOai {
         alpha: f32,
@@ -346,6 +348,7 @@ impl Epilogue<'_> {
             (a.glu, a.alpha, a.limit) = match act {
                 Glu::SwiGlu => (1, 0.0, 0.0),
                 Glu::SwiGluOai { alpha, limit } => (2, alpha, limit),
+                Glu::Gelu => (3, 0.0, 0.0),
             };
         }
         if let Some((_, rows, scale)) = self.silu {

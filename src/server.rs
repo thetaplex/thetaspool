@@ -1523,6 +1523,9 @@ mod tests {
         assert_eq!(snapshot_points(&ids, Some(9), 7), [0; 0]);
         assert_eq!(snapshot_points(&ids[..2], Some(9), 0), [0; 0]);
         assert_eq!(snapshot_points(&ids, None, 0), [0; 0]);
+    }
+
+    #[test]
     fn null_and_text_part_content_renders() {
         // As gpt-oss's template tests every assistant message.
         let t = ChatTemplate::new(

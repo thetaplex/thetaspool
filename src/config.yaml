@@ -29,3 +29,7 @@ models:
     repo: google/gemma-4-26B-A4B-it-qat-q4_0-gguf
     quant: q4_0
     size_gb: 14.4
+  inkling:
+    repo: bartowski/Inkling-2-Mini-GGUF
+    quant: Q4_K_M
+    size_gb: 18.7

@@ -36,6 +36,11 @@ impl ChatTemplate {
                 ))
             },
         );
+        // Inkling 2's template needs Jinja's `tojson` arguments, which
+        // minijinja lacks.
+        if source.contains("<|content_invoke_tool_json|>") {
+            env.add_filter("tojson", compact_json);
+        }
         env.add_function("strftime_now", |fmt: String| strftime_now(&fmt));
         env.add_template_owned("chat", source)
             .map_err(|e| io::Error::other(format!("chat template: {e}")))?;
@@ -68,6 +73,18 @@ impl ChatTemplate {
             .and_then(|t| t.render(minijinja::value::Serde(&ctx)))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
     }
+}
+
+/// `tojson(sort_keys=true, separators=(",", ":"))`: compact, keys sorted, and
+/// nothing escaped for HTML.
+fn compact_json(
+    v: minijinja::Value,
+    _: minijinja::value::Kwargs,
+) -> Result<String, minijinja::Error> {
+    // `serde_json` maps are sorted.
+    serde_json::to_value(&v)
+        .map(|v| v.to_string())
+        .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))
 }
 
 /// The current UTC time formatted with `%Y %m %d %H %M %S %b %B` (the
@@ -215,6 +232,58 @@ pub fn parse_gemma(text: &str, done: bool, thinking: bool) -> Reply {
     r
 }
 
+/// An Inkling 2 reply: messages
+/// `<|message_model|>[NAME]<|content_KIND|>BODY<|end_message|>`, where
+/// `thinking` is reasoning, `text` content and `invoke_tool_json` a tool call
+/// `{"name":...,"args":{...}}`. Its tags are special tokens, which decode whole.
+/// With `done` false the last message may be cut off and no call is taken.
+pub fn parse_inkling(text: &str, done: bool) -> Reply {
+    let mut r = Reply::default();
+    // Without tags it is all content: a raw prompt.
+    if !text.contains("<|content_") && !text.contains("<|message_") {
+        r.content = text.to_string();
+        return r;
+    }
+    for m in text.split("<|message_model|>") {
+        let Some((_, rest)) = m.split_once("<|content_") else {
+            continue;
+        };
+        let Some((kind, body)) = rest.split_once("|>") else {
+            continue;
+        };
+        let (body, closed) = match body.split_once("<|end_message|>") {
+            Some((b, _)) => (b, true),
+            None => (body.split("<|").next().unwrap_or(""), false),
+        };
+        let push = |s: &mut String| {
+            if !body.is_empty() {
+                if !s.is_empty() {
+                    s.push_str("\n\n");
+                }
+                s.push_str(body);
+            }
+        };
+        match kind {
+            "text" => push(&mut r.content),
+            "thinking" => push(&mut r.reasoning),
+            // A call cut off is not a call: its JSON does not parse.
+            "invoke_tool_json" if done || closed => {
+                if let Ok(Value::Object(mut call)) = serde_json::from_str(body)
+                    && let Some(Value::String(name)) = call.remove("name")
+                {
+                    let args = call.remove("args").unwrap_or_else(|| json!({}));
+                    r.tool_calls.push((name, args));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !done {
+        r.tool_calls.clear();
+    }
+    r
+}
+
 /// The value at the start of `s` in Gemma 4's notation, taken off `s`:
 /// `<|"|>text<|"|>`, `{key:value,...}`, `[value,...]`, or a bare JSON scalar.
 fn gemma_value(s: &mut &str) -> Option<Value> {
@@ -320,8 +389,8 @@ pub fn parse_reply(text: &str, tools: &Value, thinking: bool) -> Reply {
 const HIDDEN_CAP: usize = 4096;
 
 /// The token limit of a reply. Only answer tokens count: not gpt-oss
-/// `analysis` messages or message headers, not Qwen thinking and not Gemma 4
-/// thought channels.
+/// `analysis` messages or message headers, not Qwen thinking, not Gemma 4
+/// thought channels and not Inkling 2 thinking or headers.
 pub struct Limit {
     max: usize,
     answer: usize,
@@ -330,6 +399,10 @@ pub struct Limit {
     thinking: bool,
     /// A Gemma 4 reply, which reasons in channels.
     channels: bool,
+    /// An Inkling 2 reply: typed messages.
+    messages: bool,
+    /// The prompt opened the first of them as an answer, as a raw one can.
+    opened: bool,
     /// Whether the next token is part of the answer.
     body: bool,
 }
@@ -338,6 +411,8 @@ impl Limit {
     pub fn new(max: usize, prompt: &str) -> Self {
         let harmony = prompt.ends_with("<|start|>assistant");
         let channels = prompt.starts_with("<|turn>");
+        let messages = prompt.starts_with("<|message_");
+        let opened = messages && opens_answer(prompt);
         let thinking = match channels {
             true => opens_channel(prompt),
             false => opens_thinking(prompt),
@@ -349,7 +424,9 @@ impl Limit {
             harmony,
             thinking,
             channels,
-            body: !harmony && !thinking,
+            messages,
+            opened,
+            body: opened || !harmony && !thinking && !messages,
         }
     }
 
@@ -357,13 +434,21 @@ impl Limit {
     /// True when the reply must stop.
     pub fn push(&mut self, text: &str) -> bool {
         // The token that opens a channel is not part of the answer.
-        if self.body && !(self.channels && text.ends_with("<|channel>")) {
+        let opens = self.channels && text.ends_with("<|channel>")
+            || self.messages && text.ends_with("<|end_message|>");
+        if self.body && !opens {
             self.answer += 1;
         } else {
             self.hidden += 1;
         }
         self.harmony = self.harmony || !self.channels && is_harmony(text);
-        if self.channels {
+        if self.messages {
+            self.body = opens_answer(text)
+                || self.opened
+                    && !["<|end_message|>", "<|message_"]
+                        .iter()
+                        .any(|t| text.contains(t));
+        } else if self.channels {
             self.body = match (text.rfind("<|channel>"), text.rfind("<channel|>")) {
                 (open, Some(close)) => open.is_none_or(|o| close > o),
                 (Some(_), None) => false,
@@ -391,6 +476,15 @@ impl Limit {
     pub fn no_answer(&self) -> Option<usize> {
         (self.answer == 0 && self.hidden >= self.max.max(HIDDEN_CAP)).then_some(self.hidden)
     }
+}
+
+/// Whether Inkling 2 `text` ends inside a text or tool call message.
+fn opens_answer(text: &str) -> bool {
+    let tail = text.rsplit("<|message_model|>").next().unwrap_or(text);
+    !tail.contains("<|end_message|>")
+        && ["<|content_text|>", "<|content_invoke_tool_json|>"]
+            .iter()
+            .any(|t| tail.contains(t))
 }
 
 /// The `functions.NAME` recipient and the channel of a harmony message header.
@@ -569,10 +663,10 @@ impl PrefixCache {
 /// the starts of its last two messages. The last is the header of the reply:
 /// the next request repeats all before it even if it re-renders the reply. The
 /// one before it may be a note that a router adds to one request only.
-fn snapshot_points(ids: &[u32], start: Option<u32>, done: usize) -> Vec<usize> {
+fn snapshot_points(ids: &[u32], starts: &[u32], done: usize) -> Vec<usize> {
     let mut v: Vec<usize> = (done + 1..ids.len())
         .rev()
-        .filter(|&i| Some(ids[i]) == start)
+        .filter(|&i| starts.contains(&ids[i]))
         .take(2)
         .collect();
     v.reverse();
@@ -636,10 +730,15 @@ impl Engine {
         let tok = Tokenizer::from_gguf(&model.g)?;
         let template = ChatTemplate::from_model(&model)?;
         let stop = stop_tokens(&model, &tok);
-        let turn_end = ["<|im_end|>", "<turn|>", "<|tool_response>"]
-            .iter()
-            .filter_map(|s| tok.token_id(s))
-            .collect();
+        let turn_end = [
+            "<|im_end|>",
+            "<turn|>",
+            "<|tool_response>",
+            "<|content_model_end_sampling|>",
+        ]
+        .iter()
+        .filter_map(|s| tok.token_id(s))
+        .collect();
         Ok(Self {
             model,
             tok,
@@ -683,12 +782,20 @@ impl Engine {
             None => (self.model.new_state(), 0),
         };
         s.cached_tokens = done;
-        let im_start = self
-            .tok
-            .token_id("<|im_start|>")
-            .or_else(|| self.tok.token_id("<|start|>"))
-            .or_else(|| self.tok.token_id("<|turn>"));
-        let points = snapshot_points(&ids, im_start, done);
+        // Inkling 2 has a start token for each role.
+        let mut starts: Vec<u32> = ["<|message_user|>", "<|message_tool|>"]
+            .iter()
+            .filter_map(|s| self.tok.token_id(s))
+            .collect();
+        if starts.is_empty() {
+            starts.extend(
+                self.tok
+                    .token_id("<|im_start|>")
+                    .or_else(|| self.tok.token_id("<|start|>"))
+                    .or_else(|| self.tok.token_id("<|turn>")),
+            );
+        }
+        let points = snapshot_points(&ids, &starts, done);
         // The states kept for later requests, and the snapshots this one adds.
         // A longer reply grows its state as it goes.
         let positions = ids.len() + max_tokens.min(1024);
@@ -786,7 +893,12 @@ impl Engine {
         let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
         normalize_messages(&mut messages);
         let tools = req.get("tools").cloned().unwrap_or(json!([]));
-        let opts = template_opts(req);
+        let mut opts = template_opts(req);
+        let inkling = self.model.cfg.arch == Arch::Inkling;
+        // Inkling 2 has no switch: its lowest effort is the number 0.
+        if inkling && opts["enable_thinking"] == json!(false) {
+            opts["reasoning_effort"] = json!("none");
+        }
         let prompt = self.template.render(&messages, &tools, &opts)?;
         let gemma = self.model.cfg.arch == Arch::Gemma4;
         let thinking = match gemma {
@@ -837,21 +949,26 @@ impl Engine {
                 };
                 // A character split across tokens decodes as U+FFFD until its last byte.
                 let text = text.trim_end_matches('\u{fffd}');
-                let (r, c) = match gemma {
-                    true => {
-                        let r = parse_gemma(text, false, thinking);
-                        (r.reasoning, r.content)
-                    }
-                    false => streamable(text, thinking),
+                let (r, c) = if gemma {
+                    let r = parse_gemma(text, false, thinking);
+                    (r.reasoning, r.content)
+                } else if inkling {
+                    let r = parse_inkling(text, false);
+                    (r.reasoning, r.content)
+                } else {
+                    streamable(text, thinking)
                 };
                 send_new(&mut **sse, &chunk, "reasoning_content", &r, &mut sent_r)
                     & send_new(&mut **sse, &chunk, "content", &c, &mut sent_c)
             };
             self.complete(&prompt, max_tokens, &mut sampler, &stops, &mut on_text)?
         };
-        let reply = match gemma {
-            true => parse_gemma(&text, true, thinking),
-            false => parse_reply(&text, &tools, thinking),
+        let reply = if gemma {
+            parse_gemma(&text, true, thinking)
+        } else if inkling {
+            parse_inkling(&text, true)
+        } else {
+            parse_reply(&text, &tools, thinking)
         };
         let calls: Vec<Value> = reply
             .tool_calls
@@ -1674,13 +1791,13 @@ mod tests {
     fn snapshots_before_the_last_message_and_the_reply() {
         // 9 starts a message: two messages, a note, the reply's header.
         let ids = [9, 1, 9, 2, 2, 9, 3, 9, 4];
-        assert_eq!(snapshot_points(&ids, Some(9), 0), [5, 7]);
+        assert_eq!(snapshot_points(&ids, &[9], 0), [5, 7]);
         // The next request has no note: the first state is its prefix.
         assert!([9, 1, 9, 2, 2, 9, 4, 5].starts_with(&ids[..5]));
-        assert_eq!(snapshot_points(&ids, Some(9), 5), [7]);
-        assert_eq!(snapshot_points(&ids, Some(9), 7), [0; 0]);
-        assert_eq!(snapshot_points(&ids[..2], Some(9), 0), [0; 0]);
-        assert_eq!(snapshot_points(&ids, None, 0), [0; 0]);
+        assert_eq!(snapshot_points(&ids, &[9], 5), [7]);
+        assert_eq!(snapshot_points(&ids, &[9], 7), [0; 0]);
+        assert_eq!(snapshot_points(&ids[..2], &[9], 0), [0; 0]);
+        assert_eq!(snapshot_points(&ids, &[], 0), [0; 0]);
     }
 
     #[test]
@@ -1767,6 +1884,92 @@ mod tests {
             })
             .collect();
         assert_eq!(stopped, [false, false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn parses_inkling_replies() {
+        let text = "<|message_model|><|content_thinking|>Need it.<|end_message|>\
+                    <|message_model|><|content_text|>Reading a <b>.<|end_message|>\
+                    <|message_model|>read<|content_invoke_tool_json|>\
+                    {\"name\":\"read\",\"args\":{\"path\":\"a<|b\",\"n\":2}}<|end_message|>\
+                    <|content_model_end_sampling|>";
+        let r = parse_inkling(text, true);
+        assert_eq!(r.reasoning, "Need it.");
+        assert_eq!(r.content, "Reading a <b>.");
+        assert_eq!(
+            r.tool_calls,
+            vec![("read".into(), json!({"path": "a<|b", "n": 2}))]
+        );
+        // Streamed: each step only adds to what was sent, and no call yet.
+        let mut sent = (String::new(), String::new());
+        for (i, _) in text.char_indices().filter(|x| x.1 == '<') {
+            let r = parse_inkling(&text[..i], false);
+            assert!(r.reasoning.starts_with(&sent.0), "{}", &text[..i]);
+            assert!(r.content.starts_with(&sent.1), "{}", &text[..i]);
+            assert!(r.tool_calls.is_empty());
+            sent = (r.reasoning, r.content);
+        }
+        // Cut off: text is kept, a partial call is not one.
+        let cut = "<|message_model|><|content_text|>Hal";
+        assert_eq!(parse_inkling(cut, true).content, "Hal");
+        let cut = "<|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"ar";
+        assert_eq!(parse_inkling(cut, true), Reply::default());
+        assert_eq!(parse_inkling("<|message_model|>f", true), Reply::default());
+        // The end token came before `<|end_message|>`: a whole call still counts.
+        let open = "<|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{}}";
+        assert_eq!(parse_inkling(open, true).tool_calls.len(), 1);
+        // A raw prompt has no tags.
+        assert_eq!(parse_inkling("plain", false).content, "plain");
+    }
+
+    #[test]
+    fn inkling_tojson_arguments_render() {
+        let t = ChatTemplate::new(
+            "{#- <|content_invoke_tool_json|> -#}\
+             {{- tools|tojson(sort_keys=true, separators=(\",\", \":\")) -}}",
+        )
+        .unwrap();
+        let tools = json!([{"b": "<x>&'", "a": [1, 0.5]}]);
+        assert_eq!(
+            t.render(&json!([]), &tools, &json!({})).unwrap(),
+            r#"[{"a":[1,0.5],"b":"<x>&'"}]"#
+        );
+    }
+
+    #[test]
+    fn limit_counts_an_inkling_answer_that_the_prompt_opened() {
+        let head = "<|message_user|><|content_text|>hi<|end_message|><|message_model|>";
+        let mut limit = Limit::new(2, &format!("{head}<|content_text|>"));
+        assert!(!limit.push("a"));
+        assert!(limit.push("ab"));
+        // The end of that message does not count, nor does thinking.
+        let mut limit = Limit::new(2, &format!("{head}<|content_text|>"));
+        assert!(!limit.push("a"));
+        let mut text = "a<|end_message|>".to_string();
+        assert!(!limit.push(&text));
+        for t in ["<|message_model|>", "<|content_thinking|>", "x"] {
+            text += t;
+            assert!(!limit.push(&text), "{text}");
+        }
+        assert!(!Limit::new(2, &format!("{head}<|content_thinking|>")).body);
+    }
+
+    #[test]
+    fn limit_skips_inkling_thinking_and_headers() {
+        let prompt = "<|message_user|><|content_text|>Hi<|end_message|>";
+        let tokens = [
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "a",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "1",
+            "2",
+            "<|end_message|>",
+        ];
+        let mut limit = Limit::new(2, prompt);
+        assert_eq!(stops_at(&mut limit, tokens), Some(8));
     }
 
     #[test]

@@ -1769,6 +1769,10 @@ fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
             ("ffn_down", G_SHARED as u64, d),
             ("ffn_gate_inp", d, G_EXPERTS as u64),
         ] {
+            // As in 26B, whose full layers use the keys as values.
+            if name == "attn_v" && !G_SLIDES[l] {
+                continue;
+            }
             let name = format!("{p}.{name}.weight");
             tensor(name, vec![cols, rows], by_fan_in(cols as usize));
         }
@@ -1930,7 +1934,10 @@ fn gemma_reference(w: &Weights, tokens: &[u32]) -> Vec<Vec<f64>> {
             .collect();
         let v: Vec<Vec<f64>> = xs
             .iter()
-            .map(|x| heads(mul(&get(&n("attn_v")), x), None, None))
+            .map(|x| {
+                let m = if G_SLIDES[l] { "attn_v" } else { "attn_k" };
+                heads(mul(&get(&n(m)), x), None, None)
+            })
             .collect();
         for p in 0..tokens.len() {
             let lo = if G_SLIDES[l] {

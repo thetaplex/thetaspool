@@ -171,16 +171,18 @@ impl Model {
             let w = |n: &str| format!("{p}.{n}.weight");
             let (nkv, hd, theta) = self.attn_shape(l);
             let x = o.norm(&h, &w("attn_norm"));
+            // 26B's full layers have no value matrix: the values are the keys.
+            let own_v = self.g.get(&w("attn_v")).is_ok();
             let (q, k, v) = timed("attn qkv", || {
                 (
                     o.linear(&w("attn_q"), None, &x),
                     o.linear(&w("attn_k"), None, &x),
-                    o.linear(&w("attn_v"), None, &x),
+                    own_v.then(|| o.linear(&w("attn_v"), None, &x)),
                 )
             });
             let mut q = o.group_norm(&q, hd, Some(&self.vec(&w("attn_q_norm"))), c.eps);
+            let v = o.group_norm(v.as_ref().unwrap_or(&k), hd, None, c.eps);
             let mut k = o.group_norm(&k, hd, Some(&self.vec(&w("attn_k_norm"))), c.eps);
-            let v = o.group_norm(&v, hd, None, c.eps);
             let factors = (!c.swa_layers[l]).then_some(&*factors);
             o.rope_scaled(&mut q, hd, pos, theta, factors);
             o.rope_scaled(&mut k, hd, pos, theta, factors);

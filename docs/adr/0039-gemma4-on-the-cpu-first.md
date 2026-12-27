@@ -27,6 +27,8 @@ these ops.
   tested on Metal.
 - The expert cache reads a fused `ffn_gate_up_exps` tensor as two halves of
   each expert, so the file stays as published.
+- A layer without `attn_v` uses its keys, before their norm, as values. The full
+  layers of 26B are like this.
 - The tokenizer puts BOS before every text, as llama.cpp does.
 
 We rejected the dense and small Gemma 4 models (per-layer embeddings, shared

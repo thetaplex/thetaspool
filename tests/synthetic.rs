@@ -1169,7 +1169,9 @@ fn gpu_matches_cpu_gpt_oss_prompt() {
         // The second batch starts after earlier keys.
         let a = m.forward_batch(&mut st, &tokens[..20], None).unwrap();
         let b = m.forward_batch(&mut st, &tokens[20..], None).unwrap();
-        [a, b]
+        // A reply has its own kernel too.
+        let c = m.forward_batch(&mut st, &tokens[..1], None).unwrap();
+        [a, b, c]
     };
     let (a, b) = (logits(&gpu), logits(&cpu));
     for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {

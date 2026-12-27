@@ -2107,13 +2107,15 @@ extern "C" __global__ void norm_rope(const float *x, float *y, const float *w, u
 // With PART, the block takes the keys [blockIdx.z * chunk, + chunk) only and
 // leaves in out, for attention_join: [t][h][chunk] the unnormalised value
 // (hd), then the largest score and the sum of exp(score - largest).
-template <u32 G, u32 S, bool PART>
+// With OSS (gpt-oss), hd is at most 128, there is no gate, and when window > 0 a
+// token sees only its last `window` keys: the chunks count from the first of them.
+template <u32 G, u32 S, bool PART, bool OSS = false>
 __device__ void attend(const float *q, const float *K, const float *V, const float *gate,
                        float *out, const u32 *sel, const u32 *off, u32 hd, u32 nh, u32 nkv,
-                       u32 pos0, u32 use_sel, float scale, u32 chunk) {
-    __shared__ float qs[G][256];
-    __shared__ float sc[G][512];
-    __shared__ float part[G][512];
+                       u32 pos0, u32 use_sel, float scale, u32 chunk, u32 window = 0) {
+    __shared__ float qs[G][OSS ? 128 : 256];
+    __shared__ float sc[G][OSS ? 256 : 512];
+    __shared__ float part[G][OSS ? 256 : 512];
     __shared__ float tmp[32];
     u32 tid = threadIdx.x, ntg = blockDim.x, nw = (ntg + 31) / 32;
     u32 h0 = blockIdx.x * G, t = blockIdx.y, g = h0 / (nh / nkv);
@@ -2128,7 +2130,9 @@ __device__ void attend(const float *q, const float *K, const float *V, const flo
     float m[G], sum[G], acc[G];
 #pragma unroll
     for (u32 c = 0; c < G; c++) m[c] = NEG_INF, sum[c] = 0.0f, acc[c] = 0.0f;
-    u32 lo = PART ? blockIdx.z * chunk : 0, hi = PART ? min(n, lo + chunk) : n;
+    u32 lo = PART ? blockIdx.z * chunk : 0;
+    if (OSS && window > 0 && n > window) lo += n - window;
+    u32 hi = PART ? min(n, lo + chunk) : n;
     for (u32 b = lo; b < hi; b += ntg) {
         __syncthreads();
         u32 j = b + tid;
@@ -2240,15 +2244,27 @@ extern "C" __global__ void attention_part(const float *q, const float *K, const 
     attend<2, 2, true>(q, K, V, gate, out, sel, off, hd, nh, nkv, pos0, use_sel, scale, chunk);
 }
 
-// The softmax of attention_part's chunks as one, then the gate. Grid (nh, T);
-// at least hd threads.
-extern "C" __global__ void attention_join(const float *part, const float *gate, float *out,
-                                          u32 hd, u32 nh, u32 parts) {
+// `attention_part` for a few gpt-oss tokens: the 8 heads of a KV head. Grid
+// (nh / 8, T, chunks).
+extern "C" __global__ void attention_oss_part(const float *q, const float *K, const float *V,
+                                              float *out, u32 hd, u32 nh, u32 nkv, u32 pos0,
+                                              u32 window, float scale, u32 chunk) {
+    attend<8, 2, true, true>(q, K, V, nullptr, out, nullptr, nullptr, hd, nh, nkv, pos0, 0, scale,
+                             chunk, window);
+}
+
+// The softmax of the chunks as one, then the gate. With OSS no gate, and
+// `sinks` (nh, or null) are one more logit a head with no value.
+template <bool OSS>
+__device__ void join_parts(const float *part, const float *gate, const float *sinks, float *out,
+                           u32 hd, u32 nh, u32 parts) {
     u32 tid = threadIdx.x, h = blockIdx.x, t = blockIdx.y;
     if (tid >= hd) return;
     const float *p = part + ((u64)t * nh + h) * parts * (hd + 2);
-    float top = NEG_INF, sum = 0.0f, acc = 0.0f;
+    float sink = OSS && sinks ? sinks[h] : NEG_INF;
+    float top = sink, acc = 0.0f;
     for (u32 c = 0; c < parts; c++) top = fmaxf(top, p[c * (hd + 2) + hd]);
+    float sum = sink == NEG_INF ? 0.0f : expf(sink - top);
     for (u32 c = 0; c < parts; c++) {
         const float *x = p + c * (hd + 2);
         if (x[hd] == NEG_INF) continue;
@@ -2256,6 +2272,16 @@ extern "C" __global__ void attention_join(const float *part, const float *gate, 
         sum += x[hd + 1] * r;
         acc += x[tid] * r;
     }
-    float gt = gate[(u64)t * nh * 2 * hd + h * 2 * hd + hd + tid];
-    out[((u64)t * nh + h) * hd + tid] = acc / sum * sigm(gt);
+    float gt = OSS ? 1.0f : sigm(gate[(u64)t * nh * 2 * hd + h * 2 * hd + hd + tid]);
+    out[((u64)t * nh + h) * hd + tid] = acc / sum * gt;
+}
+
+// Grid (nh, T); at least hd threads.
+extern "C" __global__ void attention_join(const float *part, const float *gate, float *out,
+                                          u32 hd, u32 nh, u32 parts) {
+    join_parts<false>(part, gate, nullptr, out, hd, nh, parts);
+}
+extern "C" __global__ void attention_oss_join(const float *part, const float *sinks, float *out,
+                                              u32 hd, u32 nh, u32 parts) {
+    join_parts<true>(part, nullptr, sinks, out, hd, nh, parts);
 }

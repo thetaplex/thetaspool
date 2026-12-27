@@ -1,6 +1,6 @@
 //! MoE text models from a GGUF file, f32 activations. The architecture comes
 //! from `general.architecture`: Qwen4 (`qwen4exp`) here, gpt-oss in `oss.rs`,
-//! Gemma 4 in `gemma4.rs`.
+//! Gemma 4 in `gemma4.rs`, Inkling 2 in `inkling.rs`.
 //!
 //! For GGUF architecture `qwen4exp`, the file stores the DeltaNet value heads
 //! tiled (value head `j` reads key head `j % n_k`), `ssm_a` as `-exp(A_log)`,
@@ -31,6 +31,7 @@ mod cuda_ops;
 mod eagle;
 mod early;
 mod gemma4;
+mod inkling;
 mod ops;
 mod oss;
 
@@ -40,6 +41,7 @@ pub enum Arch {
     Qwen4,
     GptOss,
     Gemma4,
+    Inkling,
 }
 
 /// YaRN RoPE scaling (as ggml's `rope_yarn`).
@@ -103,6 +105,38 @@ pub struct Config {
     pub global: Option<Global>,
     /// The logits are `softcap * tanh(x / softcap)` when above 0.
     pub softcap: f32,
+    // inkling2_loop
+    pub inkling: Option<Inkling>,
+}
+
+/// [`Config::inkling`].
+#[derive(Debug, Clone, Copy)]
+pub struct Inkling {
+    /// Rows of the embedding and output matrices; `vocab` of them are used.
+    pub vocab_padded: usize,
+    /// Width of an expert.
+    pub ff: usize,
+    /// Relative-position bias: buckets per head, and distances with a bias
+    /// on global layers.
+    pub rel_buckets: usize,
+    pub rel_extent: usize,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    /// Taps of the short convolutions.
+    pub conv_len: usize,
+    pub situ_beta: f32,
+    pub situ_linear: f32,
+    pub weight_scale: f32,
+    /// Layers in one residual stream.
+    pub block: usize,
+    /// Layers `loop_start..loop_end` run `passes` times.
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub passes: usize,
+    /// Rank of the loop controllers.
+    pub rank: usize,
 }
 
 /// [`Config::global`].
@@ -118,6 +152,12 @@ fn bad(msg: impl Into<String>) -> io::Error {
 }
 
 impl Config {
+    /// Caches of keys and values: one for every time a layer runs.
+    pub(crate) fn slots(&self) -> usize {
+        let again = |k: Inkling| (k.passes - 1) * (k.loop_end - k.loop_start);
+        self.layers + self.inkling.map_or(0, again)
+    }
+
     pub fn from_gguf(g: &Gguf) -> io::Result<Self> {
         let arch = g
             .meta
@@ -128,9 +168,10 @@ impl Config {
             "qwen4exp" => {}
             "gpt-oss" => return oss::config(g),
             "gemma4" => return gemma4::config(g),
+            "inkling2_loop" => return inkling::config(g),
             _ => {
                 return Err(bad(format!(
-                    "architecture {arch:?} is not supported (qwen4exp, gpt-oss, gemma4)"
+                    "architecture {arch:?} is not supported (qwen4exp, gpt-oss, gemma4, inkling2_loop)"
                 )));
             }
         }
@@ -230,6 +271,37 @@ pub(crate) fn timed<T>(label: &'static str, f: impl FnOnce() -> T) -> T {
 /// exceed the "experts" wall time.
 pub fn profile_take() -> Vec<(&'static str, f64, u64)> {
     std::mem::take(&mut *PROFILE.lock().unwrap())
+}
+
+/// Whether a GPU was found, saying that architecture `name` does not use it.
+fn refuse_gpu(name: &str) -> bool {
+    #[allow(unused_mut)]
+    let mut found = false;
+    #[cfg(target_os = "macos")]
+    {
+        found |= crate::metal::Gpu::new().is_some();
+    }
+    #[cfg(feature = "cuda")]
+    {
+        found |= crate::cuda::Cuda::present();
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        found |= crate::vulkan::Vulkan::new().is_some();
+    }
+    if found {
+        eprintln!("{name} runs on the CPU only so far: not using the GPU");
+    }
+    found
+}
+
+/// `softcap * tanh(x / softcap)` on each value, when the cap is above 0.
+fn softcap(y: &mut [Vec<f32>], cap: f32) {
+    if cap > 0.0 {
+        y.iter_mut()
+            .flatten()
+            .for_each(|v| *v = cap * (*v / cap).tanh());
+    }
 }
 
 /// `(0..n).map(f)`, on all threads when there are several: a batch's tokens.
@@ -482,6 +554,9 @@ pub struct State {
     pub pos: usize,
     layers: Vec<LayerState>,
     ple: Vec<Option<PleState>>,
+    /// Inkling: the rows before this token of the four short convolutions of
+    /// each slot (keys, values, attention output, FFN output).
+    short: Vec<Vec<f32>>,
     /// The draft block's attention cache (MTP or EAGLE-3): one entry per
     /// (trunk output, next token) pair.
     mtp: LayerState,
@@ -700,6 +775,8 @@ struct Undo {
     lin: Vec<Option<LinUndo>>,
     /// Per PLE layer: (history, conv rows) after each token.
     ple: Vec<Option<Vec<PleUndo>>>,
+    /// Per [`State::short`]: its rows before the batch, then the batch's.
+    short: Vec<Vec<f32>>,
     /// Instead of `lin` on the CUDA GPU.
     #[cfg(feature = "cuda")]
     cuda: Vec<Option<cuda_layers::LinUndoCuda>>,
@@ -760,12 +837,13 @@ impl State {
                 LayerState::Attn { k, v, .. } => (k.len() + v.len()) * 4,
                 LayerState::Linear { .. } => 0,
             };
-        l + self
-            .ple
-            .iter()
-            .flatten()
-            .map(|p| f(&p.conv) + p.history.len() * 4)
-            .sum::<usize>()
+        l + self.short.iter().map(|x| x.len() * 4).sum::<usize>()
+            + self
+                .ple
+                .iter()
+                .flatten()
+                .map(|p| f(&p.conv) + p.history.len() * 4)
+                .sum::<usize>()
     }
 }
 
@@ -859,8 +937,13 @@ impl Model {
                     .collect();
             }
         }
-        // ponytail: no GPU backend has Gemma 4's ops yet: use the CPU.
-        let use_gpu = use_gpu && !(cfg.arch == Arch::Gemma4 && gemma4::refuse_gpu());
+        // ponytail: no GPU backend has Gemma 4's or Inkling's ops yet: use the CPU.
+        let cpu_only = match cfg.arch {
+            Arch::Gemma4 => Some("gemma4"),
+            Arch::Inkling => Some("inkling2_loop"),
+            _ => None,
+        };
+        let use_gpu = use_gpu && !cpu_only.is_some_and(refuse_gpu);
         // No GPU backend is compiled in on this target.
         #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "vulkan")))]
         let _ = use_gpu;
@@ -963,15 +1046,19 @@ impl Model {
     pub fn memory_shape(&self) -> budget::Shape {
         let c = &self.cfg;
         let linear = c.is_linear.iter().filter(|&&l| l).count() as u64;
-        let kv: usize = (0..c.layers)
-            .filter(|&l| !c.is_linear[l])
+        // Inkling's convolution state: keys, values and two hidden streams.
+        let short = c.inkling.map_or(0, |k| {
+            c.slots() * (k.conv_len - 1) * 2 * (self.kvdim() + c.hidden)
+        });
+        let kv: usize = (0..c.slots())
+            .filter(|&l| c.is_linear.get(l) != Some(&true))
             .map(|l| self.layer_kvdim(l))
             .sum();
         let indexed = c.idx_ratio.iter().filter(|&&r| r > 0).count() as u64;
         let conv = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let state = c.lin_nv * c.lin_dv * c.lin_dk + conv * c.conv_k.saturating_sub(1);
         budget::Shape {
-            fixed: linear * state as u64 * 4,
+            fixed: (linear * state as u64 + short as u64) * 4,
             // Keys and values, and the indexer's raw and pooled keys.
             per_position: kv as u64 * 8 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
             // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
@@ -1218,9 +1305,9 @@ impl Model {
     pub fn new_state(&self) -> State {
         let c = &self.cfg;
         let conv_dim = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
-        let layers = (0..c.layers)
+        let layers = (0..c.slots())
             .map(|l| {
-                if c.is_linear[l] {
+                if c.is_linear.get(l) == Some(&true) {
                     LayerState::Linear {
                         conv: Store::zeros(conv_dim * (c.conv_k - 1)),
                         ssm: Store::zeros(c.lin_nv * c.lin_dv * c.lin_dk),
@@ -1242,6 +1329,12 @@ impl Model {
             pos: 0,
             layers,
             ple,
+            short: c.inkling.map_or_else(Vec::new, |k| {
+                let widths = [self.kvdim(), self.kvdim(), c.hidden, c.hidden];
+                (0..c.slots())
+                    .flat_map(|_| widths.map(|w| vec![0.0; (k.conv_len - 1) * w]))
+                    .collect()
+            }),
             mtp: LayerState::empty_attn(),
             tapped: vec![],
             pending: None,
@@ -1257,7 +1350,11 @@ impl Model {
     /// stays as it is: not on the CPU, not Q8_0, on ARM (no coarse kernel
     /// there yet).
     pub fn split_head(&mut self) -> Option<u64> {
-        if !cfg!(target_arch = "x86_64") || self.backend() != "cpu" {
+        // Inkling's head is padded and softcapped, which `SplitHead` is not.
+        if !cfg!(target_arch = "x86_64")
+            || self.backend() != "cpu"
+            || self.cfg.arch == Arch::Inkling
+        {
             return None;
         }
         let bytes = self.g.get("output.weight").ok()?.nbytes;
@@ -1334,6 +1431,9 @@ impl Model {
         }
         if c.arch == Arch::Gemma4 {
             return self.gemma4_layers(st, tokens, undo);
+        }
+        if c.arch == Arch::Inkling {
+            return self.inkling_layers(st, tokens, probe, undo);
         }
         let mut hs: Vec<Vec<f32>> = tokens
             .iter()
@@ -1791,6 +1891,13 @@ impl Model {
                     (p.history, p.conv) = rec[keep - 1].clone();
                 }
             }
+            if let Some(k) = c.inkling {
+                for (s, rows) in st.short.iter_mut().zip(&u.short) {
+                    let width = s.len() / (k.conv_len - 1);
+                    let n = s.len();
+                    s.copy_from_slice(&rows[keep * width..][..n]);
+                }
+            }
             st.pos = u.pos + keep;
             // They were a rejected token's.
             st.routed = Default::default();
@@ -1804,6 +1911,9 @@ impl Model {
         }
         if self.cfg.arch == Arch::Gemma4 {
             return timed("head", || self.gemma4_head(hs));
+        }
+        if self.cfg.arch == Arch::Inkling {
+            return timed("head", || self.inkling_head(hs));
         }
         timed("head", || self.head_inner(hs))
     }

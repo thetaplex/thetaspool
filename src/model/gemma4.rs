@@ -5,32 +5,10 @@
 //! token embedding.
 
 use super::ops::{Act, Attn, CpuOps, Ffn, Ops};
-use super::{Arch, Config, Global, LayerState, Model, State, Undo, bad, timed};
+use super::{Arch, Config, Global, LayerState, Model, State, Undo, bad, softcap, timed};
 use crate::gguf::Gguf;
 use serde_json::Value;
 use std::io;
-
-/// Whether a GPU was found, saying that this model does not use it.
-pub(super) fn refuse_gpu() -> bool {
-    #[allow(unused_mut)]
-    let mut found = false;
-    #[cfg(target_os = "macos")]
-    {
-        found |= crate::metal::Gpu::new().is_some();
-    }
-    #[cfg(feature = "cuda")]
-    {
-        found |= crate::cuda::Cuda::present();
-    }
-    #[cfg(feature = "vulkan")]
-    {
-        found |= crate::vulkan::Vulkan::new().is_some();
-    }
-    if found {
-        eprintln!("gemma4 runs on the CPU only so far: not using the GPU");
-    }
-    found
-}
 
 pub(super) fn config(g: &Gguf) -> io::Result<Config> {
     let u = |k: &str| g.meta_u64(&format!("gemma4.{k}")).map(|v| v as usize);
@@ -136,12 +114,7 @@ impl Model {
         let h = o.load(hs);
         let x = o.norm(&h, "output_norm.weight");
         let mut y = o.linear("token_embd.weight", None, &x);
-        let cap = self.cfg.softcap;
-        if cap > 0.0 {
-            y.iter_mut()
-                .flatten()
-                .for_each(|v| *v = cap * (*v / cap).tanh());
-        }
+        softcap(&mut y, self.cfg.softcap);
         y
     }
 

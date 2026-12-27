@@ -212,6 +212,7 @@ mod tests {
             ("flash", "Qwen3.8-Flash-Next-Q4_K_M-00001-of-00003.gguf"),
             ("gpt", "gpt-oss-20b-MXFP4.gguf"),
             ("gemma4", "gemma-4-26B_q4_0-it.gguf"),
+            ("inkling", "thinkingmachines_Inkling-2-Mini-Q4_K_M.gguf"),
         ];
         assert_eq!(cases.len(), models.len());
         let matches = |q: &str, name: &str| name.to_lowercase().contains(&q.to_lowercase());
@@ -280,6 +281,13 @@ mod tests {
                     "q4_0",
                     None,
                     14.4
+                ),
+                row(
+                    "inkling",
+                    "bartowski/Inkling-2-Mini-GGUF",
+                    "Q4_K_M",
+                    None,
+                    18.7
                 ),
             ]
         );

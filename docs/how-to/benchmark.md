@@ -3,6 +3,9 @@
 How to measure ThetaSpool's cold, restart and warm speed, memory use and raw
 expert streaming.
 
+For the release comparison, see the [release benchmark definition](../reference/benchmarks/release-benchmark.md)
+and [how to run it](set-up-release-benchmarks.md).
+
 ## Prerequisites
 
 - A built release binary (`just setup`, or `cargo build --release --features cuda`
@@ -50,7 +53,8 @@ expert streaming.
      already cached.
 
    Pass `--budget-gb <GB>` to test a fixed expert cache size instead of the
-   default, or `--cpu` to measure CPU execution on macOS.
+   default, or `--cpu` to measure CPU execution on a machine with a GPU. Pass
+   `--ignore-eos` for replies of exactly `-n` tokens.
 
 4. **Raw expert streaming** (without compute):
 
@@ -83,7 +87,7 @@ use more CPU time without making inference faster. Report prefill and decode
 separately; the expert-cache hit rate measures cache entries, not whether
 every mapped page was still in RAM.
 
-For example, on WSL2 6.18.58.1 (Core i7-1265U, 9.7 GiB RAM, model files on
+For example, in a measurement before 0.1.0, on WSL2 6.18.58.1 (Core i7-1265U, 9.7 GiB RAM, model files on
 ext4), we ran the command above without `--repeat 2`, evicting only the GGUF
 pages from the Linux page cache before each run. For Qwen4 we used
 `models/qwen4-35b-a3b` and `THETASPOOL_PROFILE=1`, otherwise the same flags.

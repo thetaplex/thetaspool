@@ -47,6 +47,12 @@ On Metal, the next layer's experts are read ahead of the router, and reads go in
 file order. While all experts load at start, a layer waits only for the experts
 it uses (ADR 34).
 
+On the CPU, a streaming Qwen reply also reads ahead. It guesses the next layer's
+experts before that layer's router runs. It does this only while a layer lacks
+more than one expert on average (ADR 26). One-token passes run on their own
+thread team, because a pass has many very short parallel jobs (ADR 23; not
+gpt-oss on macOS, ADR 29).
+
 With `--direct-io`, and always on Windows, reads skip the page cache:
 
 | OS | Mechanism |
@@ -58,6 +64,9 @@ With `--direct-io`, and always on Windows, reads skip the page cache:
 Linux and Windows require sector-aligned offsets, lengths and buffers, so every
 read is widened to 4 KiB boundaries into an aligned buffer.
 
+On Windows, a mapped model file makes uncached reads go almost one at a time. So,
+on the CPU, once the trunk is copied, ThetaSpool unmaps the model files (ADR 25).
+
 ## The model
 
 Each of the 40 layers mixes four hyper-connection streams into one input,
@@ -67,6 +76,24 @@ attention in 10 layers. Past 2,048 tokens of context, the attention layers read
 only the key blocks that a small indexer picks (QSA). Every layer then runs a
 mixture of experts: 8 routed experts plus one shared expert. Layer 2 also adds
 hashed bigram and trigram embeddings.
+
+## Drafts
+
+With `--mtp`, a small draft model guesses the next tokens: the MTP block for
+Qwen, an EAGLE-3 model for gpt-oss (ADR 38). The full model then checks the
+drafts in one batch and keeps the ones it agrees with, so greedy text does not
+change. Qwen updates the draft cache without running the draft block's experts
+(ADR 31). EAGLE-3 runs on the CPU and Metal only.
+
+## GPU backends
+
+| Backend | What runs on the GPU |
+|---|---|
+| Metal (Apple silicon) | Whole layers (ADR 4). When all experts fit, they stay resident on the GPU (ADR 35) |
+| CUDA (NVIDIA) | Qwen4 layers (ADR 15), with experts split between GPU and CPU (ADR 22). gpt-oss: single operations (ADR 7) |
+| Vulkan (other GPUs) | The Q8_0 and Q4_K trunk matrices; experts stay on the CPU (ADR 17) |
+
+The GPU libraries load at run time. Without a GPU, the CPU path runs.
 
 ## Prompt-state caching
 

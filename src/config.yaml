@@ -25,3 +25,7 @@ models:
     quant: MXFP4
     mtp: eagle3-gpt-oss-20b-Q8_0.gguf
     size_gb: 12.1
+  gemma4:
+    repo: google/gemma-4-26B-A4B-it-qat-q4_0-gguf
+    quant: q4_0
+    size_gb: 14.4

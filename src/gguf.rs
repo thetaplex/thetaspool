@@ -121,7 +121,7 @@ pub struct GgufTensor {
 /// expert at a time. Their biases are trunk tensors: every pass reads them.
 fn is_expert_weight(name: &str) -> bool {
     name.strip_suffix("_exps.weight").is_some_and(|n| {
-        [".ffn_gate", ".ffn_up", ".ffn_down"]
+        [".ffn_gate", ".ffn_up", ".ffn_down", ".ffn_gate_up"]
             .iter()
             .any(|p| n.ends_with(p))
     })

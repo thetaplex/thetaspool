@@ -22,6 +22,14 @@ pub(super) enum Act {
     SwiGlu,
     /// gpt-oss: gate clamped above, up clamped both ways (`swiglu_oai`).
     SwiGluOai { alpha: f32, limit: f32 },
+    /// `gelu(gate) * up` (Gemma 4).
+    Gelu,
+}
+
+/// GELU by its tanh approximation, as ggml's.
+fn gelu(x: f32) -> f32 {
+    let s = std::f32::consts::FRAC_2_SQRT_PI * std::f32::consts::FRAC_1_SQRT_2;
+    0.5 * x * (1.0 + (s * x * (1.0 + 0.044715 * x * x)).tanh())
 }
 
 impl Act {
@@ -35,6 +43,7 @@ impl Act {
                 let x = g.min(limit);
                 *g = x / (1.0 + (-alpha * x).exp()) * (u.clamp(-limit, limit) + 1.0);
             }),
+            Act::Gelu => g.iter_mut().zip(u).for_each(|(g, u)| *g = gelu(*g) * u),
         }
     }
 }
@@ -45,6 +54,8 @@ pub(super) struct Ffn<'a> {
     pub p: &'a str,
     pub bias: bool,
     pub act: Act,
+    /// Tensor with one factor per expert, on its output (Gemma 4).
+    pub scale: Option<&'a str>,
 }
 
 /// One attention call: keys from position `pos - window + 1` (all when 0),
@@ -53,6 +64,9 @@ pub(super) struct Attn<'a> {
     pub window: usize,
     pub sinks: Option<&'a str>,
     pub scale: f32,
+    /// (KV heads, head size) when not the model's `n_kv` and `head_dim`.
+    /// Only `CpuOps` reads it so far.
+    pub kv: Option<(usize, usize)>,
 }
 
 pub(super) trait Ops {
@@ -92,6 +106,58 @@ pub(super) trait Ops {
         pos: usize,
         a: &Attn,
     ) -> Self::A;
+    // The four below are Gemma 4's. They run on the CPU rows; a GPU backend
+    // that wants the speed gives its own.
+    /// RMSNorm over each `group` values of each row, then times `w` (`group`
+    /// long) if any.
+    fn group_norm(&mut self, x: &Self::A, group: usize, w: Option<&[f32]>, eps: f32) -> Self::A {
+        let mut rows = self.read(x);
+        for c in rows.iter_mut().flat_map(|r| r.chunks_mut(group)) {
+            super::rms(c, eps);
+            if let Some(w) = w {
+                c.iter_mut().zip(w).for_each(|(v, w)| *v *= w);
+            }
+        }
+        self.load(&rows)
+    }
+    /// RoPE (NEOX order) over the whole of each `hd`-wide head, with base
+    /// `theta`; pair `i`'s angle is divided by `factors[i]`. Row `t` is at
+    /// position `pos + t`.
+    fn rope_scaled(
+        &mut self,
+        x: &mut Self::A,
+        hd: usize,
+        pos: usize,
+        theta: f32,
+        factors: Option<&[f32]>,
+    ) {
+        let mut rows = self.read(x);
+        for (t, row) in rows.iter_mut().enumerate() {
+            let p = (pos + t) as f32;
+            let angles: Vec<(f32, f32)> = (0..hd / 2)
+                .map(|i| {
+                    let freq = theta.powf(-(2.0 * i as f32) / hd as f32);
+                    (p * freq / factors.map_or(1.0, |f| f[i])).sin_cos()
+                })
+                .collect();
+            row.chunks_mut(hd).for_each(|h| rotate(h, &angles));
+        }
+        *x = self.load(&rows);
+    }
+    /// `gelu(g) * u`.
+    fn gated_gelu(&mut self, g: &Self::A, u: &Self::A) -> Self::A {
+        let (mut g, u) = (self.read(g), self.read(u));
+        g.iter_mut()
+            .zip(&u)
+            .for_each(|(g, u)| Act::Gelu.apply(g, u));
+        self.load(&g)
+    }
+    /// `x *= s`.
+    fn scale(&mut self, x: &mut Self::A, s: f32) {
+        let mut rows = self.read(x);
+        rows.iter_mut().flatten().for_each(|v| *v *= s);
+        *x = self.load(&rows);
+    }
     /// The top-k experts of each row by router `logits`, their outputs
     /// summed by routing weights (softmax over the chosen logits).
     fn moe(&mut self, layer: usize, x: &Self::A, logits: &Self::A, f: &Ffn) -> io::Result<Self::A>;
@@ -383,7 +449,8 @@ impl Ops for CpuOps<'_> {
         a: &Attn,
     ) -> Self::A {
         let c = &self.0.cfg;
-        let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
+        let nh = c.n_heads;
+        let (nkv, hd) = a.kv.unwrap_or((c.n_kv, c.head_dim));
         let sinks = a.sinks.map(|s| self.0.vec(s));
         for (k, v) in k.iter().zip(v) {
             kc.extend_from_slice(k);
@@ -419,7 +486,15 @@ impl Ops for CpuOps<'_> {
     ) -> io::Result<Self::A> {
         let m = self.0;
         let (d, top_k) = (m.cfg.hidden, m.cfg.top_k);
-        let routes = &routes(self, logits, top_k);
+        let mut routes = routes(self, logits, top_k);
+        if let Some(s) = f.scale {
+            // The sum stays that of the unscaled weights.
+            let s = m.vec(s);
+            for (ids, ws, _) in &mut routes {
+                ws.iter_mut().zip(ids).for_each(|(w, &mut e)| *w *= s[e]);
+            }
+        }
+        let routes = &routes;
         let (experts, users) = m.route_experts_pending(layer, routes);
         let ids = expert_ids(routes);
         let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));

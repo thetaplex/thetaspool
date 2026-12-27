@@ -737,11 +737,13 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
 }
 
 /// Text to print from a generated reply. GPT-OSS normally emits Harmony
-/// messages; show only user-facing content unless the caller asks for the
-/// complete protocol stream.
+/// messages, and Gemma 4 thought channels; show only user-facing content
+/// unless the caller asks for the complete protocol stream.
 fn run_output(arch: Arch, text: &str, raw_output: bool) -> String {
     if arch == Arch::GptOss && !raw_output {
         thetaspool::server::parse_reply(text, &serde_json::Value::Null, false).content
+    } else if arch == Arch::Gemma4 && !raw_output {
+        thetaspool::server::parse_gemma(text, false, false).content
     } else {
         text.to_string()
     }
@@ -1281,6 +1283,9 @@ mod tests {
         assert_eq!(run_output(Arch::GptOss, text, false), "Answer.");
         assert_eq!(run_output(Arch::GptOss, text, true), text);
         assert_eq!(run_output(Arch::Qwen4, text, false), text);
+        let text = "<|channel>thought\nHidden.<channel|>Answer.";
+        assert_eq!(run_output(Arch::Gemma4, text, false), "Answer.");
+        assert_eq!(run_output(Arch::Gemma4, text, true), text);
     }
 
     #[test]

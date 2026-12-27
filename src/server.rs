@@ -6,7 +6,7 @@
 //! layers are recurrent), so snapshots are taken where the next request is
 //! likely to diverge: at the start of the reply, and after the reply ends.
 
-use crate::model::{Model, State};
+use crate::model::{Arch, Model, State};
 use crate::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -142,6 +142,128 @@ pub fn opens_thinking(prompt: &str) -> bool {
     prompt.rfind("<think>") > prompt.rfind("</think>")
 }
 
+/// Whether a Gemma 4 prompt leaves the reply inside an open channel.
+pub fn opens_channel(prompt: &str) -> bool {
+    prompt.rfind("<|channel>") > prompt.rfind("<channel|>")
+}
+
+/// A Gemma 4 reply: `<|channel>thought\n...<channel|>` is reasoning,
+/// `<|tool_call>call:NAME{...}<tool_call|>` a tool call, the rest content.
+/// `thinking`: the text starts inside a thought channel (see
+/// [`opens_channel`]). With `done` false a call may be cut off and is not
+/// taken yet.
+pub fn parse_gemma(text: &str, done: bool, thinking: bool) -> Reply {
+    let mut r = Reply::default();
+    let mut rest = text;
+    let thought = |t: &str, r: &mut Reply| {
+        let t = t.trim();
+        if !t.is_empty() {
+            if !r.reasoning.is_empty() {
+                r.reasoning.push_str("\n\n");
+            }
+            r.reasoning.push_str(t);
+        }
+    };
+    if thinking {
+        let (t, after) = rest.split_once("<channel|>").unwrap_or((rest, ""));
+        thought(t, &mut r);
+        rest = after;
+    }
+    loop {
+        let next = ["<|channel>", "<|tool_call>"]
+            .iter()
+            .filter_map(|&tag| Some((rest.find(tag)?, tag)))
+            .min();
+        let Some((i, tag)) = next else {
+            break;
+        };
+        r.content.push_str(&rest[..i]);
+        let body = &rest[i + tag.len()..];
+        if tag == "<|channel>" {
+            let (t, after) = body.split_once("<channel|>").unwrap_or((body, ""));
+            // The channel's name, or its start while it streams.
+            let t = match t.split_once('\n') {
+                Some((_, t)) => t,
+                None if "thought".starts_with(t) => "",
+                None => t,
+            };
+            thought(t, &mut r);
+            rest = after;
+        } else {
+            // A string may hold the end tag: the arguments say where they end.
+            let call = body.strip_prefix("call:").and_then(|b| {
+                let open = b.find('{')?;
+                let mut args = &b[open..];
+                let v = gemma_value(&mut args)?;
+                Some((b[..open].trim().to_string(), v, args))
+            });
+            match call {
+                Some((name, args, after)) => {
+                    r.tool_calls.push((name, args));
+                    rest = after.strip_prefix("<tool_call|>").unwrap_or(after);
+                }
+                // Cut off, or not a call: drop it up to its end tag.
+                None => rest = body.split_once("<tool_call|>").map_or("", |x| x.1),
+            }
+        }
+    }
+    r.content.push_str(rest);
+    r.content = r.content.trim().to_string();
+    if !done {
+        r.tool_calls.clear();
+    }
+    r
+}
+
+/// The value at the start of `s` in Gemma 4's notation, taken off `s`:
+/// `<|"|>text<|"|>`, `{key:value,...}`, `[value,...]`, or a bare JSON scalar.
+fn gemma_value(s: &mut &str) -> Option<Value> {
+    const Q: &str = "<|\"|>";
+    // Deeper than any tool's arguments, and shallow enough for the stack.
+    fn value(s: &mut &str, depth: usize) -> Option<Value> {
+        let depth = depth.checked_sub(1)?;
+        *s = s.trim_start();
+        if let Some(t) = s.strip_prefix(Q) {
+            let (v, after) = t.split_once(Q)?;
+            *s = after;
+            return Some(v.into());
+        }
+        let close = match s.chars().next()? {
+            '{' => '}',
+            '[' => ']',
+            _ => {
+                let end = s.find([',', '}', ']'])?;
+                let (v, after) = s.split_at(end);
+                *s = after;
+                let v = v.trim();
+                return Some(serde_json::from_str(v).unwrap_or_else(|_| v.into()));
+            }
+        };
+        *s = &s[1..];
+        let (mut map, mut list) = (serde_json::Map::new(), vec![]);
+        loop {
+            *s = s.trim_start_matches([',', ' ', '\n']);
+            if let Some(after) = s.strip_prefix(close) {
+                *s = after;
+                return Some(if close == '}' {
+                    map.into()
+                } else {
+                    list.into()
+                });
+            }
+            if close == '}' {
+                let (k, after) = s.split_once(':')?;
+                *s = after;
+                let k = k.trim().trim_start_matches(Q).trim_end_matches(Q);
+                map.insert(k.to_string(), value(s, depth)?);
+            } else {
+                list.push(value(s, depth)?);
+            }
+        }
+    }
+    value(s, 64)
+}
+
 /// Split generated text into reasoning, content and Qwen-style tool calls.
 /// `thinking`: the text starts inside `<think>` (see [`opens_thinking`]);
 /// otherwise it is all content and tool calls. Tool calls look like
@@ -198,13 +320,16 @@ pub fn parse_reply(text: &str, tools: &Value, thinking: bool) -> Reply {
 const HIDDEN_CAP: usize = 4096;
 
 /// The token limit of a reply. Only answer tokens count: not gpt-oss
-/// `analysis` messages or message headers, and not Qwen thinking.
+/// `analysis` messages or message headers, not Qwen thinking and not Gemma 4
+/// thought channels.
 pub struct Limit {
     max: usize,
     answer: usize,
     hidden: usize,
     harmony: bool,
     thinking: bool,
+    /// A Gemma 4 reply, which reasons in channels.
+    channels: bool,
     /// Whether the next token is part of the answer.
     body: bool,
 }
@@ -212,13 +337,18 @@ pub struct Limit {
 impl Limit {
     pub fn new(max: usize, prompt: &str) -> Self {
         let harmony = prompt.ends_with("<|start|>assistant");
-        let thinking = opens_thinking(prompt);
+        let channels = prompt.starts_with("<|turn>");
+        let thinking = match channels {
+            true => opens_channel(prompt),
+            false => opens_thinking(prompt),
+        };
         Self {
             max,
             answer: 0,
             hidden: 0,
             harmony,
             thinking,
+            channels,
             body: !harmony && !thinking,
         }
     }
@@ -226,13 +356,20 @@ impl Limit {
     /// Count one generated token; `text` is the whole reply including it.
     /// True when the reply must stop.
     pub fn push(&mut self, text: &str) -> bool {
-        if self.body {
+        // The token that opens a channel is not part of the answer.
+        if self.body && !(self.channels && text.ends_with("<|channel>")) {
             self.answer += 1;
         } else {
             self.hidden += 1;
         }
-        self.harmony = self.harmony || is_harmony(text);
-        if self.harmony {
+        self.harmony = self.harmony || !self.channels && is_harmony(text);
+        if self.channels {
+            self.body = match (text.rfind("<|channel>"), text.rfind("<channel|>")) {
+                (open, Some(close)) => open.is_none_or(|o| close > o),
+                (Some(_), None) => false,
+                (None, None) => !self.thinking,
+            };
+        } else if self.harmony {
             let tail = text.rsplit("<|start|>").next().unwrap_or(text);
             self.body = tail
                 .split_once("<|message|>")
@@ -445,10 +582,12 @@ fn snapshot_points(ids: &[u32], start: Option<u32>, done: usize) -> Vec<usize> {
 /// Tokens that end a reply: the GGUF's EOS and the end-of-turn tokens of
 /// the supported chat formats.
 pub fn stop_tokens(model: &Model, tok: &Tokenizer) -> Vec<u32> {
-    let mut v: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>"]
-        .iter()
-        .filter_map(|s| tok.token_id(s))
-        .collect();
+    let mut ends = vec!["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>"];
+    if model.cfg.arch == Arch::Gemma4 {
+        // Its publishers give different EOS tokens.
+        ends.extend(["<turn|>", "<eos>", "<|tool_response>"]);
+    }
+    let mut v: Vec<u32> = ends.iter().filter_map(|s| tok.token_id(s)).collect();
     if let Some(e) = model
         .g
         .meta
@@ -473,7 +612,8 @@ pub struct Engine {
     /// MTP draft tokens per step (0: no drafting).
     pub draft: usize,
     stop: Vec<u32>,
-    im_end: Option<u32>,
+    /// The end tokens after which the next request goes on.
+    turn_end: Vec<u32>,
 }
 
 /// What one completion did, for `usage` and logs.
@@ -496,7 +636,10 @@ impl Engine {
         let tok = Tokenizer::from_gguf(&model.g)?;
         let template = ChatTemplate::from_model(&model)?;
         let stop = stop_tokens(&model, &tok);
-        let im_end = tok.token_id("<|im_end|>");
+        let turn_end = ["<|im_end|>", "<turn|>", "<|tool_response>"]
+            .iter()
+            .filter_map(|s| tok.token_id(s))
+            .collect();
         Ok(Self {
             model,
             tok,
@@ -506,7 +649,7 @@ impl Engine {
             name,
             draft: 0,
             stop,
-            im_end,
+            turn_end,
         })
     }
 
@@ -543,7 +686,8 @@ impl Engine {
         let im_start = self
             .tok
             .token_id("<|im_start|>")
-            .or_else(|| self.tok.token_id("<|start|>"));
+            .or_else(|| self.tok.token_id("<|start|>"))
+            .or_else(|| self.tok.token_id("<|turn>"));
         let points = snapshot_points(&ids, im_start, done);
         // The states kept for later requests, and the snapshots this one adds.
         // A longer reply grows its state as it goes.
@@ -577,7 +721,7 @@ impl Engine {
             q += 1;
             if self.stop.contains(&next) {
                 s.finish = "stop";
-                if Some(next) == self.im_end {
+                if self.turn_end.contains(&next) {
                     // Keep the state after the whole reply for the next turn.
                     self.model.forward(&mut st, next, None)?;
                     let mut all = ids.clone();
@@ -644,7 +788,11 @@ impl Engine {
         let tools = req.get("tools").cloned().unwrap_or(json!([]));
         let opts = template_opts(req);
         let prompt = self.template.render(&messages, &tools, &opts)?;
-        let thinking = opens_thinking(&prompt);
+        let gemma = self.model.cfg.arch == Arch::Gemma4;
+        let thinking = match gemma {
+            true => opens_channel(&prompt),
+            false => opens_thinking(&prompt),
+        };
         let max_tokens = req
             .get("max_completion_tokens")
             .or_else(|| req.get("max_tokens"))
@@ -688,13 +836,23 @@ impl Engine {
                     return true;
                 };
                 // A character split across tokens decodes as U+FFFD until its last byte.
-                let (r, c) = streamable(text.trim_end_matches('\u{fffd}'), thinking);
+                let text = text.trim_end_matches('\u{fffd}');
+                let (r, c) = match gemma {
+                    true => {
+                        let r = parse_gemma(text, false, thinking);
+                        (r.reasoning, r.content)
+                    }
+                    false => streamable(text, thinking),
+                };
                 send_new(&mut **sse, &chunk, "reasoning_content", &r, &mut sent_r)
                     & send_new(&mut **sse, &chunk, "content", &c, &mut sent_c)
             };
             self.complete(&prompt, max_tokens, &mut sampler, &stops, &mut on_text)?
         };
-        let reply = parse_reply(&text, &tools, thinking);
+        let reply = match gemma {
+            true => parse_gemma(&text, true, thinking),
+            false => parse_reply(&text, &tools, thinking),
+        };
         let calls: Vec<Value> = reply
             .tool_calls
             .iter()
@@ -1559,6 +1717,56 @@ mod tests {
             r.tool_calls,
             vec![("read".into(), json!({"path": "42", "lines": 10}))]
         );
+    }
+
+    #[test]
+    fn parses_gemma_replies() {
+        let text = "<|channel>thought\nNeed the file.\n<channel|>Reading.<|tool_call>call:read{lines:[1,2],opts:{deep:true,name:<|\"|>a,}<tool_call|>\n<|\"|>,none:null},path:<|\"|>x y<|\"|>}<tool_call|><|tool_call>call:ls{}<tool_call|>";
+        let want = json!({"lines": [1, 2], "path": "x y",
+            "opts": {"deep": true, "name": "a,}<tool_call|>\n", "none": null}});
+        let r = parse_gemma(text, true, false);
+        assert_eq!(r.reasoning, "Need the file.");
+        assert_eq!(r.content, "Reading.");
+        assert_eq!(
+            r.tool_calls,
+            vec![("read".into(), want), ("ls".into(), json!({}))]
+        );
+        // A prompt that ends inside the channel: no opening tag.
+        let r = parse_gemma("Hm.<channel|>4", true, true);
+        assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Hm.", "4"));
+        // Streaming: an open channel, its name, and a cut-off call.
+        assert_eq!(parse_gemma("<|channel>", false, false), Reply::default());
+        assert_eq!(
+            parse_gemma("<|channel>thought", false, false),
+            Reply::default()
+        );
+        let r = parse_gemma("<|channel>thought\nHm", false, false);
+        assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Hm", ""));
+        let cut = "Ok<|tool_call>call:read{path:<|\"|>x";
+        for done in [false, true] {
+            let r = parse_gemma(cut, done, false);
+            assert_eq!((r.content.as_str(), r.tool_calls.len()), ("Ok", 0));
+        }
+        let deep = format!("<|tool_call>call:f{}", "{a:".repeat(100_000));
+        assert_eq!(parse_gemma(&deep, true, false), Reply::default());
+        assert!(opens_channel("<|turn>model\n<|channel>thought\n"));
+        assert!(!opens_channel(
+            "<|turn>model\n<|channel>thought\n<channel|>"
+        ));
+    }
+
+    #[test]
+    fn limit_skips_gemma_reasoning() {
+        let mut l = Limit::new(2, "<|turn>user\nhi<turn|>\n<|turn>model\n");
+        let mut text = String::new();
+        let stopped: Vec<bool> = ["<|channel>", "thought", "\n", "Hm", "<channel|>", "4", "2"]
+            .iter()
+            .map(|t| {
+                text += t;
+                l.push(&text)
+            })
+            .collect();
+        assert_eq!(stopped, [false, false, false, false, false, false, true]);
     }
 
     #[test]

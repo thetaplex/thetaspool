@@ -29,6 +29,7 @@ fn glu(act: ops::Act) -> Glu {
     match act {
         ops::Act::SwiGlu => Glu::SwiGlu,
         ops::Act::SwiGluOai { alpha, limit } => Glu::SwiGluOai { alpha, limit },
+        ops::Act::Gelu => unreachable!("gemma4 runs on the CPU"),
     }
 }
 
@@ -177,6 +178,7 @@ pub(super) fn activation(b: &mut Batch, act: ops::Act, g: &Buf, u: &Buf, n: usiz
             [n.div_ceil(256), 1, 1],
             256,
         ),
+        ops::Act::Gelu => unreachable!("gemma4 runs on the CPU"),
     }
 }
 

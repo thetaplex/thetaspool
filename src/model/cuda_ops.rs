@@ -242,6 +242,7 @@ impl Ops for CudaOps<'_> {
         let act = match f.act {
             Act::SwiGlu => Glu::SwiGlu,
             Act::SwiGluOai { alpha, limit } => Glu::SwiGluOai { alpha, limit },
+            Act::Gelu => unreachable!("gemma4 runs on the CPU"),
         };
         let Some(yb) = g.experts(layer, &ids, &m.experts, &toks, x.buf.ptr(), act, bias, 0)? else {
             // No kernel or no room for these experts: the layer's MoE on the CPU.

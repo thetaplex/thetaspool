@@ -148,6 +148,7 @@ impl Model {
                 window: if c.swa_layers[l] { c.swa } else { 0 },
                 sinks: Some(&w("attn_sinks")),
                 scale: 1.0 / (hd as f32).sqrt(),
+                kv: None,
             };
             let a = timed("attention", || o.attention(&q, &k, &v, kc, vc, pos, &spec));
             let y = timed("attn output", || {
@@ -162,6 +163,7 @@ impl Model {
                 p: &p,
                 bias: true,
                 act: ffn_act,
+                scale: None,
             };
             let y = timed("experts", || o.moe(l, &x, &lg, &ffn))?;
             o.add(&mut h, &y);

@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Gemma 4 26B A4B (`gemma4`), text only, on the CPU: a GPU is not used for it yet. The short name `gemma4` is Google's QAT Q4_0 file (14.4 GB). An existing `config.yaml` needs the new entry (ADR 39).
+
 ### Changed
 
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.

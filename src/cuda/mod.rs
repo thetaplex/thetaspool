@@ -679,6 +679,13 @@ impl Cuda {
         }
     }
 
+    /// Whether a driver finds a device, without setting one up.
+    pub fn present() -> bool {
+        Lib::open(DRIVER)
+            .and_then(|l| Driver::load(l).ok())
+            .is_some_and(|d| unsafe { (d.cuInit)(0) } == 0)
+    }
+
     fn init(
         d: Driver,
         expert_bytes: usize,

@@ -3,7 +3,8 @@
 //!
 //! GGUF stores a layer's experts stacked: `blk.L.ffn_{gate,up,down}_exps.weight`
 //! with ggml dims `[cols, rows, n_expert]`, so one expert is one contiguous
-//! slice of each of the 3 tensors.
+//! slice of each of the 3 tensors. Gemma 4 fuses gate and up into
+//! `ffn_gate_up_exps`, gate rows first: each is half of an expert's slice.
 
 use crate::budget;
 use crate::gguf::{GgmlType, Gguf};
@@ -27,6 +28,14 @@ struct Slice {
     ty: GgmlType,
     rows: usize,
     cols: usize,
+}
+
+impl Slice {
+    /// Bytes of one expert's matrix: `stride`, or half of it in a fused tensor.
+    fn len(&self) -> u64 {
+        let (be, bb) = self.ty.block().expect("a supported type");
+        (self.rows * self.cols / be * bb) as u64
+    }
 }
 
 /// Where each expert of each layer lives on disk.
@@ -129,7 +138,8 @@ impl ExpertStore {
         let mut num_experts = 0;
         for l in 0..num_layers {
             let name = |p: &str| format!("blk.{l}.ffn_{p}_exps.weight");
-            if !g.tensors.contains_key(&name("gate")) {
+            let fused = g.tensors.contains_key(&name("gate_up"));
+            if !fused && !g.tensors.contains_key(&name("gate")) {
                 layers.push(None);
                 continue;
             }
@@ -142,23 +152,27 @@ impl ExpertStore {
                 cols: 0,
             }; 3];
             for (i, p) in PROJ.iter().enumerate() {
-                let t = g.get(&name(p))?;
+                let half = fused && i < 2;
+                let t = g.get(&name(if half { "gate_up" } else { p }))?;
                 num_experts = t.dims[2] as usize;
                 s[i] = Slice {
                     shard: t.shard,
                     base: t.offset,
                     stride: t.nbytes / t.dims[2],
                     ty: t.ty,
-                    rows: t.dims[1] as usize,
+                    rows: t.dims[1] as usize / if half { 2 } else { 1 },
                     cols: t.dims[0] as usize,
                 };
+                if half && i == 1 {
+                    s[i].base += s[i].len();
+                }
             }
             layers.push(Some(s));
         }
         let expert_bytes = layers
             .iter()
             .flatten()
-            .map(|s| s.iter().map(|x| x.stride as usize).sum())
+            .map(|s| s.iter().map(|x| x.len() as usize).sum())
             .max()
             .unwrap_or(0);
         Ok(Self {
@@ -172,7 +186,7 @@ impl ExpertStore {
 
     /// Bytes read from the file for one expert of `layer`.
     pub(crate) fn layer_expert_bytes(&self, layer: usize) -> u64 {
-        self.layers[layer].iter().flatten().map(|x| x.stride).sum()
+        self.layers[layer].iter().flatten().map(Slice::len).sum()
     }
 
     /// Bytes of all experts of all layers.
@@ -181,7 +195,7 @@ impl ExpertStore {
             .layers
             .iter()
             .flatten()
-            .map(|s| s.iter().map(|x| x.stride).sum::<u64>())
+            .map(|s| s.iter().map(Slice::len).sum::<u64>())
             .sum();
         per_expert as usize * self.num_experts
     }
@@ -195,7 +209,9 @@ impl ExpertStore {
         name.strip_prefix("blk.")
             .and_then(|n| n.split_once(".ffn_"))
             .is_some_and(|(l, rest)| {
-                PROJ.iter().any(|p| rest == format!("{p}_exps.weight"))
+                PROJ.iter()
+                    .chain(&["gate_up"])
+                    .any(|p| rest == format!("{p}_exps.weight"))
                     && l.parse().is_ok_and(|l| self.has_experts(l))
             })
     }
@@ -209,7 +225,7 @@ impl ExpertStore {
     /// layer has experts.
     fn range(&self, (layer, e): Key, p: usize) -> (usize, u64, usize) {
         let s = self.layers[layer as usize].expect("a layer with experts")[p];
-        (s.shard, s.base + s.stride * e as u64, s.stride as usize)
+        (s.shard, s.base + s.stride * e as u64, s.len() as usize)
     }
 
     pub fn load(&self, key: Key) -> io::Result<Expert> {

@@ -6,6 +6,9 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
 ### Fixed
 
 - `serve` with gpt-oss failed with "cannot perform a containment check on this value" when a chat had an assistant message with null `content`, as clients send after a tool call. It also failed on `content` given as a list of text parts.

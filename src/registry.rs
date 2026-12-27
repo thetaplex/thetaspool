@@ -211,6 +211,7 @@ mod tests {
             ("qwen4", "Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf"),
             ("flash", "Qwen3.8-Flash-Next-Q4_K_M-00001-of-00003.gguf"),
             ("gpt", "gpt-oss-20b-MXFP4.gguf"),
+            ("gemma4", "gemma-4-26B_q4_0-it.gguf"),
         ];
         assert_eq!(cases.len(), models.len());
         let matches = |q: &str, name: &str| name.to_lowercase().contains(&q.to_lowercase());
@@ -246,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn default_config_holds_the_three_models_in_order() {
+    fn default_config_holds_the_models_in_order() {
         let got: Vec<_> = defaults()
             .into_iter()
             .map(|e| (e.name, e.repo, e.quant, e.mtp, e.size_gb))
@@ -272,6 +273,13 @@ mod tests {
                     "MXFP4",
                     Some("eagle3-gpt-oss-20b-Q8_0.gguf"),
                     12.1
+                ),
+                row(
+                    "gemma4",
+                    "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+                    "q4_0",
+                    None,
+                    14.4
                 ),
             ]
         );

@@ -8,7 +8,7 @@ For every command, `<model>` accepts four forms:
 
 - A folder with one model, such as `models/gpt-oss-20b`.
 - A `.gguf` file. A split part brings its sibling parts.
-- A short name from the [config file](#config-file). The default names are `qwen4`, `flash` and `gpt`. Case does not matter.
+- A short name from the [config file](#config-file). The default names are `qwen4`, `flash`, `gpt` and `gemma4`. Case does not matter.
 - A Hugging Face repo in the local cache: `owner/repo`, or `owner/repo:QUANT` to pick one file.
 
 ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPOOL_MODELS`), and then in the Hugging Face cache.
@@ -25,7 +25,7 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `--direct-io` | off | Read experts with uncached reads (skip the OS page cache); always on Windows |
 | `--no-lock` | off | On the CPU and on Metal, ThetaSpool keeps the trunk weights in memory by default. It locks them. On the CPU, if the lock fails (for example, a low memory-lock limit, `ulimit -l`, or on Windows), it copies them into private memory when they fit. `run` and `serve` also hold a Q8_0 output head in private memory, split in two halves, so that a greedy pick (`run`, or temperature 0) reads about half of it; this needs x86-64. This switch turns off all of it. It does not turn off the lock of cached experts on macOS. |
 | `--raw` | off | Send the prompt as is, without the chat template |
-| `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content |
+| `--raw-output` | off | Print the full generated output, including GPT-OSS Harmony channels; by default `run` prints only GPT-OSS user-facing content, and no Gemma 4 thought channel |
 | `--think` | off | Let the model think (default: empty think block) |
 | `--ignore-eos` | off | Meant for benchmarks: never pick an end token, so the reply has exactly `-n` tokens |
 | `--mtp [FILE]` | off | Turn on drafting with the model's draft model. Alone, it finds the file next to the model: `mtp-*.gguf` for Qwen4, `eagle3-*.gguf` for gpt-oss. With FILE, it uses that GGUF (for Qwen4: `mtp-Qwen4-35B-A3B-Q8_0.gguf`, for gpt-oss-20b: `eagle3-gpt-oss-20b-Q8_0.gguf`). gpt-oss drafts run on the CPU and on Metal. With CUDA or Vulkan, add `--cpu`. |

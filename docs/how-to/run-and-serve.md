@@ -21,6 +21,7 @@ thetaspool pull gpt
 | `qwen4` | Qwen4-35B-A3B Q4_K_M, plus the MTP file for faster replies | 32.9 + 2.0 GB |
 | `gpt` | gpt-oss-20b MXFP4, plus the EAGLE-3 file for drafts | 12.1 + 0.9 GB |
 | `gemma4` | Gemma 4 26B A4B QAT Q4_0. CPU only for now | 14.4 GB |
+| `inkling` | Inkling 2 Mini Q4_K_M, text only. CPU only for now | 18.7 GB |
 
 Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to put them in another folder.
@@ -28,9 +29,9 @@ To delete a model, delete its folder.
 
 ## Add your own model
 
-Only models with the `qwen4exp`, `gpt-oss` or `gemma4` architecture run. A `gemma4` model must be a MoE model
+Only models with the `qwen4exp`, `gpt-oss`, `gemma4` or `inkling2_loop` architecture run. A `gemma4` model must be a MoE model
 such as 26B A4B, and it runs on the CPU only for now: with a GPU, ThetaSpool
-says so and uses the CPU.
+says so and uses the CPU. An `inkling2_loop` model also runs on the CPU only.
 
 1. Run `thetaspool list` once. This writes `~/.thetaspool/config.yaml` if it is absent.
 2. Add an entry under `models`. The [CLI reference](../reference/cli.md#config-file) explains each field.

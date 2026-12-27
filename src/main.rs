@@ -152,7 +152,7 @@ fn main() {
                 .replace(' ', "-");
             let name = a.get("alias", default_name);
             let bt = batch(&a, &model);
-            let engine = thetaspool::server::Engine::new(model, a.get("states", 3), bt, name)
+            let engine = thetaspool::server::Engine::new(model, a.get("states", 4), bt, name)
                 .unwrap_or_else(|e| die(e));
             let mut engine = engine;
             engine.draft = if engine.model.mtp {

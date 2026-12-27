@@ -565,6 +565,20 @@ impl PrefixCache {
     }
 }
 
+/// Where to keep the state of prompt `ids`, `done` tokens of which are read:
+/// the starts of its last two messages. The last is the header of the reply:
+/// the next request repeats all before it even if it re-renders the reply. The
+/// one before it may be a note that a router adds to one request only.
+fn snapshot_points(ids: &[u32], start: Option<u32>, done: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = (done + 1..ids.len())
+        .rev()
+        .filter(|&i| Some(ids[i]) == start)
+        .take(2)
+        .collect();
+    v.reverse();
+    v
+}
+
 /// Tokens that end a reply: the GGUF's EOS and the end-of-turn tokens of
 /// the supported chat formats.
 pub fn stop_tokens(model: &Model, tok: &Tokenizer) -> Vec<u32> {
@@ -669,32 +683,27 @@ impl Engine {
             None => (self.model.new_state(), 0),
         };
         s.cached_tokens = done;
-        // The states kept for later requests, and the snapshot this one adds.
-        // A longer reply grows its state as it goes.
-        let positions = ids.len() + max_tokens.min(1024);
-        let shape = self.model.memory_shape();
-        let kept = self.cache.bytes() as u64 + ids.len() as u64 * shape.per_position + shape.fixed;
-        self.model
-            .admit(&mut st, ids.len() - done, positions, self.batch, kept);
-        // Snapshot at the start of the last message: the next request repeats
-        // everything before it even if it re-renders this reply differently.
         let im_start = self
             .tok
             .token_id("<|im_start|>")
             .or_else(|| self.tok.token_id("<|start|>"))
             .or_else(|| self.tok.token_id("<|turn>"));
-        let turn = ids
-            .iter()
-            .rposition(|&t| Some(t) == im_start)
-            .filter(|&b| b > done);
-        let logits = match turn {
-            Some(b) => {
-                self.prefill(&mut st, &ids[done..b])?;
-                self.cache.insert(ids[..b].to_vec(), st.clone());
-                self.prefill(&mut st, &ids[b..])?
-            }
-            None => self.prefill(&mut st, &ids[done..])?,
-        };
+        let points = snapshot_points(&ids, im_start, done);
+        // The states kept for later requests, and the snapshots this one adds.
+        // A longer reply grows its state as it goes.
+        let positions = ids.len() + max_tokens.min(1024);
+        let shape = self.model.memory_shape();
+        let kept = self.cache.bytes() as u64
+            + points.len().max(1) as u64 * (ids.len() as u64 * shape.per_position + shape.fixed);
+        self.model
+            .admit(&mut st, ids.len() - done, positions, self.batch, kept);
+        let mut at = done;
+        for b in points {
+            self.prefill(&mut st, &ids[at..b])?;
+            self.cache.insert(ids[..b].to_vec(), st.clone());
+            at = b;
+        }
+        let logits = self.prefill(&mut st, &ids[at..])?;
         s.prefill_s = t0.elapsed().as_secs_f64();
         let b1 = self.model.experts.stats().loaded_bytes;
         s.expert_prompt_bytes = b1 - b0;
@@ -955,6 +964,7 @@ fn message_text(content: Option<&Value>) -> String {
 }
 
 /// Normalize OpenAI-format `messages` for strict GGUF chat templates:
+/// - Make null content and content of text parts a string.
 /// - Parse JSON-stringified tool-call arguments into objects.
 /// - Merge any multiple or non-leading `system` messages into a single leading
 ///   `system` message (templates like Qwen reject `system` past index 0).
@@ -963,6 +973,15 @@ fn normalize_messages(messages: &mut Value) {
         return;
     };
     for m in arr.iter_mut() {
+        // Clients send null content beside tool calls, and text as a list of
+        // parts; gpt-oss's template takes only a string.
+        let text_only = |c: &Value| match c {
+            Value::Array(parts) => parts.iter().all(|p| p["text"].is_string()),
+            c => c.is_null(),
+        };
+        if let Some(c) = m.get_mut("content").filter(|c| text_only(c)) {
+            *c = message_text(Some(c)).into();
+        }
         for c in m
             .get_mut("tool_calls")
             .and_then(Value::as_array_mut)
@@ -1650,6 +1669,41 @@ pub fn serve(engine: Engine, addr: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_before_the_last_message_and_the_reply() {
+        // 9 starts a message: two messages, a note, the reply's header.
+        let ids = [9, 1, 9, 2, 2, 9, 3, 9, 4];
+        assert_eq!(snapshot_points(&ids, Some(9), 0), [5, 7]);
+        // The next request has no note: the first state is its prefix.
+        assert!([9, 1, 9, 2, 2, 9, 4, 5].starts_with(&ids[..5]));
+        assert_eq!(snapshot_points(&ids, Some(9), 5), [7]);
+        assert_eq!(snapshot_points(&ids, Some(9), 7), [0; 0]);
+        assert_eq!(snapshot_points(&ids[..2], Some(9), 0), [0; 0]);
+        assert_eq!(snapshot_points(&ids, None, 0), [0; 0]);
+    }
+
+    #[test]
+    fn null_and_text_part_content_renders() {
+        // As gpt-oss's template tests every assistant message.
+        let t = ChatTemplate::new(
+            "{%- for m in messages -%}{%- if 'content' in m and '<|channel|>' in m.content -%}\
+             bad{%- endif -%}[{{ m.role }}:{{ m.content }}]{%- endfor -%}",
+        )
+        .unwrap();
+        let mut messages = json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "H"}, {"type": "text", "text": "i"}]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"function": {"name": "f", "arguments": "{}"}}]},
+        ]);
+        assert!(t.render(&messages, &json!([]), &json!({})).is_err());
+        normalize_messages(&mut messages);
+        assert_eq!(
+            t.render(&messages, &json!([]), &json!({})).unwrap(),
+            "[user:Hi][assistant:]"
+        );
+    }
 
     #[test]
     fn parses_reasoning_content_and_tool_calls() {

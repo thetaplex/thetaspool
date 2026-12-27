@@ -1820,6 +1820,74 @@ mod tests {
     }
 
     #[test]
+    fn parses_inkling_replies() {
+        let text = "<|message_model|><|content_thinking|>Need it.<|end_message|>\
+                    <|message_model|><|content_text|>Reading a <b>.<|end_message|>\
+                    <|message_model|>read<|content_invoke_tool_json|>\
+                    {\"name\":\"read\",\"args\":{\"path\":\"a<|b\",\"n\":2}}<|end_message|>\
+                    <|content_model_end_sampling|>";
+        let r = parse_inkling(text, true);
+        assert_eq!(r.reasoning, "Need it.");
+        assert_eq!(r.content, "Reading a <b>.");
+        assert_eq!(
+            r.tool_calls,
+            vec![("read".into(), json!({"path": "a<|b", "n": 2}))]
+        );
+        // Streamed: each step only adds to what was sent, and no call yet.
+        let mut sent = (String::new(), String::new());
+        for (i, _) in text.char_indices().filter(|x| x.1 == '<') {
+            let r = parse_inkling(&text[..i], false);
+            assert!(r.reasoning.starts_with(&sent.0), "{}", &text[..i]);
+            assert!(r.content.starts_with(&sent.1), "{}", &text[..i]);
+            assert!(r.tool_calls.is_empty());
+            sent = (r.reasoning, r.content);
+        }
+        // Cut off: text is kept, a partial call is not one.
+        let cut = "<|message_model|><|content_text|>Hal";
+        assert_eq!(parse_inkling(cut, true).content, "Hal");
+        let cut = "<|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"ar";
+        assert_eq!(parse_inkling(cut, true), Reply::default());
+        assert_eq!(parse_inkling("<|message_model|>f", true), Reply::default());
+        // The end token came before `<|end_message|>`: a whole call still counts.
+        let open = "<|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{}}";
+        assert_eq!(parse_inkling(open, true).tool_calls.len(), 1);
+        // A raw prompt has no tags.
+        assert_eq!(parse_inkling("plain", false).content, "plain");
+    }
+
+    #[test]
+    fn inkling_tojson_arguments_render() {
+        let t = ChatTemplate::new(
+            "{#- <|content_invoke_tool_json|> -#}\
+             {{- tools|tojson(sort_keys=true, separators=(\",\", \":\")) -}}",
+        )
+        .unwrap();
+        let tools = json!([{"b": "<x>&'", "a": [1, 0.5]}]);
+        assert_eq!(
+            t.render(&json!([]), &tools, &json!({})).unwrap(),
+            r#"[{"a":[1,0.5],"b":"<x>&'"}]"#
+        );
+    }
+
+    #[test]
+    fn limit_skips_inkling_thinking_and_headers() {
+        let prompt = "<|message_user|><|content_text|>Hi<|end_message|>";
+        let tokens = [
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "a",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "1",
+            "2",
+            "<|end_message|>",
+        ];
+        let mut limit = Limit::new(2, prompt);
+        assert_eq!(stops_at(&mut limit, tokens), Some(8));
+    }
+
+    #[test]
     fn parses_harmony_replies() {
         let text = "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Paris\"}";
         let r = parse_reply(text, &Value::Null, false);

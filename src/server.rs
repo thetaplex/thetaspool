@@ -401,6 +401,8 @@ pub struct Limit {
     channels: bool,
     /// An Inkling 2 reply: typed messages.
     messages: bool,
+    /// The prompt opened the first of them as an answer, as a raw one can.
+    opened: bool,
     /// Whether the next token is part of the answer.
     body: bool,
 }
@@ -410,6 +412,7 @@ impl Limit {
         let harmony = prompt.ends_with("<|start|>assistant");
         let channels = prompt.starts_with("<|turn>");
         let messages = prompt.starts_with("<|message_");
+        let opened = messages && opens_answer(prompt);
         let thinking = match channels {
             true => opens_channel(prompt),
             false => opens_thinking(prompt),
@@ -422,7 +425,8 @@ impl Limit {
             thinking,
             channels,
             messages,
-            body: !harmony && !thinking && !messages,
+            opened,
+            body: opened || !harmony && !thinking && !messages,
         }
     }
 
@@ -439,11 +443,11 @@ impl Limit {
         }
         self.harmony = self.harmony || !self.channels && is_harmony(text);
         if self.messages {
-            let tail = text.rsplit("<|message_model|>").next().unwrap_or(text);
-            self.body = !tail.contains("<|end_message|>")
-                && ["<|content_text|>", "<|content_invoke_tool_json|>"]
-                    .iter()
-                    .any(|t| tail.contains(t));
+            self.body = opens_answer(text)
+                || self.opened
+                    && !["<|end_message|>", "<|message_"]
+                        .iter()
+                        .any(|t| text.contains(t));
         } else if self.channels {
             self.body = match (text.rfind("<|channel>"), text.rfind("<channel|>")) {
                 (open, Some(close)) => open.is_none_or(|o| close > o),
@@ -472,6 +476,15 @@ impl Limit {
     pub fn no_answer(&self) -> Option<usize> {
         (self.answer == 0 && self.hidden >= self.max.max(HIDDEN_CAP)).then_some(self.hidden)
     }
+}
+
+/// Whether Inkling 2 `text` ends inside a text or tool call message.
+fn opens_answer(text: &str) -> bool {
+    let tail = text.rsplit("<|message_model|>").next().unwrap_or(text);
+    !tail.contains("<|end_message|>")
+        && ["<|content_text|>", "<|content_invoke_tool_json|>"]
+            .iter()
+            .any(|t| tail.contains(t))
 }
 
 /// The `functions.NAME` recipient and the channel of a harmony message header.
@@ -1867,6 +1880,24 @@ mod tests {
             t.render(&json!([]), &tools, &json!({})).unwrap(),
             r#"[{"a":[1,0.5],"b":"<x>&'"}]"#
         );
+    }
+
+    #[test]
+    fn limit_counts_an_inkling_answer_that_the_prompt_opened() {
+        let head = "<|message_user|><|content_text|>hi<|end_message|><|message_model|>";
+        let mut limit = Limit::new(2, &format!("{head}<|content_text|>"));
+        assert!(!limit.push("a"));
+        assert!(limit.push("ab"));
+        // The end of that message does not count, nor does thinking.
+        let mut limit = Limit::new(2, &format!("{head}<|content_text|>"));
+        assert!(!limit.push("a"));
+        let mut text = "a<|end_message|>".to_string();
+        assert!(!limit.push(&text));
+        for t in ["<|message_model|>", "<|content_thinking|>", "x"] {
+            text += t;
+            assert!(!limit.push(&text), "{text}");
+        }
+        assert!(!Limit::new(2, &format!("{head}<|content_thinking|>")).body);
     }
 
     #[test]

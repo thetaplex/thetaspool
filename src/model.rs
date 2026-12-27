@@ -1,5 +1,6 @@
 //! MoE text models from a GGUF file, f32 activations. The architecture comes
-//! from `general.architecture`: Qwen4 (`qwen4exp`) here, gpt-oss in `oss.rs`.
+//! from `general.architecture`: Qwen4 (`qwen4exp`) here, gpt-oss in `oss.rs`,
+//! Gemma 4 in `gemma4.rs`.
 //!
 //! For GGUF architecture `qwen4exp`, the file stores the DeltaNet value heads
 //! tiled (value head `j` reads key head `j % n_k`), `ssm_a` as `-exp(A_log)`,
@@ -29,6 +30,7 @@ mod cuda_layers;
 mod cuda_ops;
 mod eagle;
 mod early;
+mod gemma4;
 mod ops;
 mod oss;
 
@@ -37,6 +39,7 @@ pub enum Arch {
     #[default]
     Qwen4,
     GptOss,
+    Gemma4,
 }
 
 /// YaRN RoPE scaling (as ggml's `rope_yarn`).
@@ -94,6 +97,20 @@ pub struct Config {
     /// Sliding-window size, and which layers use it.
     pub swa: usize,
     pub swa_layers: Vec<bool>,
+    // gemma4
+    /// The attention shape of the layers without a window, when it is not
+    /// `n_kv`, `head_dim` and `rope_theta`.
+    pub global: Option<Global>,
+    /// The logits are `softcap * tanh(x / softcap)` when above 0.
+    pub softcap: f32,
+}
+
+/// [`Config::global`].
+#[derive(Debug, Clone, Copy)]
+pub struct Global {
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub rope_theta: f32,
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -110,9 +127,10 @@ impl Config {
         match arch {
             "qwen4exp" => {}
             "gpt-oss" => return oss::config(g),
+            "gemma4" => return gemma4::config(g),
             _ => {
                 return Err(bad(format!(
-                    "architecture {arch:?} is not supported (qwen4exp, gpt-oss)"
+                    "architecture {arch:?} is not supported (qwen4exp, gpt-oss, gemma4)"
                 )));
             }
         }
@@ -809,9 +827,6 @@ impl Model {
         io_threads: usize,
         use_gpu: bool,
     ) -> io::Result<Self> {
-        // No GPU backend is compiled in on this target.
-        #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "vulkan")))]
-        let _ = use_gpu;
         let mut g = Gguf::open(path)?;
         let mut cfg = Config::from_gguf(&g)?;
         let mut eagle = None;
@@ -844,6 +859,11 @@ impl Model {
                     .collect();
             }
         }
+        // ponytail: no GPU backend has Gemma 4's ops yet: use the CPU.
+        let use_gpu = use_gpu && !(cfg.arch == Arch::Gemma4 && gemma4::refuse_gpu());
+        // No GPU backend is compiled in on this target.
+        #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "vulkan")))]
+        let _ = use_gpu;
         let store = Arc::new(ExpertStore::open(&g, cfg.layers + mtp.is_some() as usize)?);
         // Matrices the GPU multiplies besides the experts; the embedding
         // tables are only read row by row, on the CPU.
@@ -943,15 +963,17 @@ impl Model {
     pub fn memory_shape(&self) -> budget::Shape {
         let c = &self.cfg;
         let linear = c.is_linear.iter().filter(|&&l| l).count() as u64;
-        let attn = c.layers as u64 - linear;
+        let kv: usize = (0..c.layers)
+            .filter(|&l| !c.is_linear[l])
+            .map(|l| self.layer_kvdim(l))
+            .sum();
         let indexed = c.idx_ratio.iter().filter(|&&r| r > 0).count() as u64;
         let conv = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let state = c.lin_nv * c.lin_dv * c.lin_dk + conv * c.conv_k.saturating_sub(1);
         budget::Shape {
             fixed: linear * state as u64 * 4,
             // Keys and values, and the indexer's raw and pooled keys.
-            per_position: attn * self.kvdim() as u64 * 8
-                + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
+            per_position: kv as u64 * 8 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
             // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
             // EAGLE-3 keeps 3 streams and `g` besides.
             per_batch_token: (80 + 4 * self.eagle.is_some() as u64) * c.hidden as u64,
@@ -973,10 +995,10 @@ impl Model {
         if self.backend() != "cpu" {
             return 0;
         }
-        for layer in &mut st.layers {
+        for (l, layer) in st.layers.iter_mut().enumerate() {
             if let LayerState::Attn { k, v, .. } = layer {
-                k.reserve_total(positions * self.kvdim());
-                v.reserve_total(positions * self.kvdim());
+                k.reserve_total(positions * self.layer_kvdim(l));
+                v.reserve_total(positions * self.layer_kvdim(l));
             }
         }
         let need = self.memory_shape().need(positions, batch.min(new)) + kept;
@@ -1310,6 +1332,9 @@ impl Model {
         if c.arch == Arch::GptOss {
             return self.oss_layers(st, tokens, undo);
         }
+        if c.arch == Arch::Gemma4 {
+            return self.gemma4_layers(st, tokens, undo);
+        }
         let mut hs: Vec<Vec<f32>> = tokens
             .iter()
             .map(|&t| {
@@ -1436,6 +1461,21 @@ impl Model {
 
     fn kvdim(&self) -> usize {
         self.cfg.n_kv * self.cfg.head_dim
+    }
+
+    /// (KV heads, head size, RoPE base) of the attention of layer `l`.
+    fn attn_shape(&self, l: usize) -> (usize, usize, f32) {
+        let c = &self.cfg;
+        match c.global.filter(|_| !c.swa_layers[l]) {
+            Some(g) => (g.n_kv, g.head_dim, g.rope_theta),
+            None => (c.n_kv, c.head_dim, c.rope_theta),
+        }
+    }
+
+    /// [`Self::kvdim`] of layer `l`.
+    fn layer_kvdim(&self, l: usize) -> usize {
+        let (nkv, hd, _) = self.attn_shape(l);
+        nkv * hd
     }
 
     /// With `rows`, return the streams and logits needed for the next draft.
@@ -1713,7 +1753,6 @@ impl Model {
     /// Keep the first `keep` tokens of the batch `u` recorded.
     fn rewind(&self, st: &mut State, u: Undo, keep: usize) {
         let c = &self.cfg;
-        let kvdim = self.kvdim();
         if keep < u.t {
             let ratio = |l: usize| c.idx_ratio.get(l).copied().unwrap_or(0);
             // The DeltaNet states are tens of MB: copy them on all cores.
@@ -1735,7 +1774,9 @@ impl Model {
                             copies.push((dst, &hist[i..i + s]));
                         }
                     }
-                    LayerState::Attn { .. } => ls.truncate(u.pos + keep, kvdim, ratio(l)),
+                    LayerState::Attn { .. } => {
+                        ls.truncate(u.pos + keep, self.layer_kvdim(l), ratio(l))
+                    }
                 }
             }
             if team::engaged() {
@@ -1760,6 +1801,9 @@ impl Model {
     fn head(&self, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         if self.cfg.arch == Arch::GptOss {
             return self.oss_head(hs);
+        }
+        if self.cfg.arch == Arch::Gemma4 {
+            return timed("head", || self.gemma4_head(hs));
         }
         timed("head", || self.head_inner(hs))
     }

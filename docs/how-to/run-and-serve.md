@@ -28,7 +28,7 @@ To delete a model, delete its folder.
 
 ## Add your own model
 
-Only models with the Qwen4 (`qwen4exp`) or `gpt-oss` or `gemma4` architecture run. A `gemma4` model must be a MoE model
+Only models with the `qwen4exp`, `gpt-oss` or `gemma4` architecture run. A `gemma4` model must be a MoE model
 such as 26B A4B, and it runs on the CPU only for now: with a GPU, ThetaSpool
 says so and uses the CPU.
 

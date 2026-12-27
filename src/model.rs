@@ -859,8 +859,12 @@ impl Model {
                     .collect();
             }
         }
-        // ponytail: no GPU backend has Gemma 4's ops yet: use the CPU.
-        let use_gpu = use_gpu && !(cfg.arch == Arch::Gemma4 && gemma4::refuse_gpu());
+        // CUDA and Vulkan do not take Gemma 4 yet.
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        let other_gpu = use_gpu && cfg.arch != Arch::Gemma4;
+        if use_gpu && cfg.arch == Arch::Gemma4 {
+            gemma4::refuse_gpu();
+        }
         // No GPU backend is compiled in on this target.
         #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "vulkan")))]
         let _ = use_gpu;
@@ -905,13 +909,13 @@ impl Model {
                 None
             },
             #[cfg(feature = "cuda")]
-            cuda: if use_gpu {
+            cuda: if other_gpu {
                 crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new)
             } else {
                 None
             },
             #[cfg(feature = "vulkan")]
-            vulkan: if use_gpu {
+            vulkan: if other_gpu {
                 crate::vulkan::Vulkan::new()
             } else {
                 None

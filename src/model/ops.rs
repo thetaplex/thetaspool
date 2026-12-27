@@ -65,7 +65,7 @@ pub(super) struct Attn<'a> {
     pub sinks: Option<&'a str>,
     pub scale: f32,
     /// (KV heads, head size) when not the model's `n_kv` and `head_dim`.
-    /// Only `CpuOps` reads it so far.
+    /// `CudaOps` does not read it: no model that sets it runs there.
     pub kv: Option<(usize, usize)>,
 }
 
@@ -107,7 +107,7 @@ pub(super) trait Ops {
         a: &Attn,
     ) -> Self::A;
     // The four below are Gemma 4's. They run on the CPU rows; a GPU backend
-    // that wants the speed gives its own.
+    // that wants the speed gives its own, as `GpuOps` does.
     /// RMSNorm over each `group` values of each row, then times `w` (`group`
     /// long) if any.
     fn group_norm(&mut self, x: &Self::A, group: usize, w: Option<&[f32]>, eps: f32) -> Self::A {
@@ -134,12 +134,7 @@ pub(super) trait Ops {
         let mut rows = self.read(x);
         for (t, row) in rows.iter_mut().enumerate() {
             let p = (pos + t) as f32;
-            let angles: Vec<(f32, f32)> = (0..hd / 2)
-                .map(|i| {
-                    let freq = theta.powf(-(2.0 * i as f32) / hd as f32);
-                    (p * freq / factors.map_or(1.0, |f| f[i])).sin_cos()
-                })
-                .collect();
+            let angles = rope_angles(hd, theta, p, factors);
             row.chunks_mut(hd).for_each(|h| rotate(h, &angles));
         }
         *x = self.load(&rows);
@@ -361,6 +356,16 @@ fn yarn_angles(dims: usize, base: f32, pos: f32, y: &Yarn) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// `(sin, cos)` per pair for [`Ops::rope_scaled`] at position `pos`.
+fn rope_angles(hd: usize, theta: f32, pos: f32, factors: Option<&[f32]>) -> Vec<(f32, f32)> {
+    (0..hd / 2)
+        .map(|i| {
+            let freq = theta.powf(-(2.0 * i as f32) / hd as f32);
+            (pos * freq / factors.map_or(1.0, |f| f[i])).sin_cos()
+        })
+        .collect()
+}
+
 /// Rotate one head by its row's angles.
 fn rotate(x: &mut [f32], angles: &[(f32, f32)]) {
     let half = angles.len();
@@ -488,11 +493,7 @@ impl Ops for CpuOps<'_> {
         let (d, top_k) = (m.cfg.hidden, m.cfg.top_k);
         let mut routes = routes(self, logits, top_k);
         if let Some(s) = f.scale {
-            // The sum stays that of the unscaled weights.
-            let s = m.vec(s);
-            for (ids, ws, _) in &mut routes {
-                ws.iter_mut().zip(ids).for_each(|(w, &mut e)| *w *= s[e]);
-            }
+            scale_routes(&mut routes, &m.vec(s));
         }
         let routes = &routes;
         let (experts, users) = m.route_experts_pending(layer, routes);
@@ -593,6 +594,14 @@ impl Ops for CpuOps<'_> {
     }
 }
 
+/// Each routed weight times its expert's factor in `s`. The sum stays that of
+/// the unscaled weights.
+fn scale_routes(routes: &mut [Route], s: &[f32]) {
+    for (ids, ws, _) in routes {
+        ws.iter_mut().zip(ids).for_each(|(w, &mut e)| *w *= s[e]);
+    }
+}
+
 /// The expert ids `routes` use, in `route_experts` order.
 fn expert_ids(routes: &[Route]) -> Vec<usize> {
     let mut uniq: Vec<usize> = routes.iter().flat_map(|r| r.0.iter().copied()).collect();
@@ -668,6 +677,7 @@ mod gpu_ops {
                 let b = |n: &str| m.gv(g, &format!("{}.ffn_{n}_exps.bias", f.p));
                 [b("gate"), b("up"), b("down")]
             });
+            let scale = f.scale.map(|s| m.gv(g, s));
             self.barrier();
             let Some((yb, rows, wt)) = m.experts_resident(
                 g,
@@ -678,6 +688,7 @@ mod gpu_ops {
                 t,
                 f.act,
                 bias.as_ref(),
+                scale.as_ref(),
                 &mut |_, _| {},
             )?
             else {
@@ -791,6 +802,78 @@ mod gpu_ops {
             y
         }
 
+        fn group_norm(&mut self, x: &G, group: usize, w: Option<&[f32]>, eps: f32) -> G {
+            let y = self.new_act(x.t, x.n);
+            // Without weights, one 1.0 that every value takes.
+            let w = w.unwrap_or(&[1.0]);
+            let wl = w.len();
+            // Not the buffer's length, which is at least 4.
+            let w = self.g.upload(&[w]);
+            self.dep(&[x.buf.at(0)], &[y.buf.at(0)]);
+            self.b.call(
+                "rms_norm",
+                &[
+                    x.buf.at(0).into(),
+                    y.buf.at(0).into(),
+                    w.at(0).into(),
+                    group.into(),
+                    x.n.into(),
+                    group.into(),
+                    x.n.into(),
+                    group.into(),
+                    wl.into(),
+                    eps.into(),
+                ],
+                [x.n / group, x.t, 1],
+                group.next_power_of_two().clamp(32, 1024),
+            );
+            y
+        }
+
+        fn rope_scaled(
+            &mut self,
+            x: &mut G,
+            hd: usize,
+            pos: usize,
+            theta: f32,
+            factors: Option<&[f32]>,
+        ) {
+            let angles: Vec<Vec<f32>> = (0..x.t)
+                .map(|t| {
+                    rope_angles(hd, theta, (pos + t) as f32, factors)
+                        .into_iter()
+                        .flat_map(|(s, c)| [s, c])
+                        .collect()
+                })
+                .collect();
+            let sc = self.g.upload(&angles);
+            self.dep(&[x.buf.at(0)], &[x.buf.at(0)]);
+            self.b.call(
+                "rotate_rows",
+                &[x.buf.at(0).into(), sc.at(0).into(), hd.into(), x.n.into()],
+                [hd / 2, x.n / hd, x.t],
+                (hd / 2).min(256),
+            );
+        }
+
+        fn gated_gelu(&mut self, g: &G, u: &G) -> G {
+            let y = self.copy(g);
+            self.dep(&[u.buf.at(0)], &[y.buf.at(0)]);
+            let n = y.t * y.n;
+            super::super::gpu::activation(&mut self.b, Act::Gelu, &y.buf, &u.buf, n);
+            y
+        }
+
+        fn scale(&mut self, x: &mut G, s: f32) {
+            self.dep(&[x.buf.at(0)], &[x.buf.at(0)]);
+            self.b.call(
+                "scale_rows",
+                &[x.buf.at(0).into(), s.into(), x.n.into()],
+                Self::grid(x.n, x.t),
+                256,
+            );
+        }
+
         fn linear(&mut self, w: &str, bias: Option<&str>, x: &G) -> G {
             let mat = self.m.m(w);
             let bv = bias.map(|b| self.m.gv(self.g, b));
@@ -856,8 +939,9 @@ mod gpu_ops {
             a: &Attn,
         ) -> G {
             let c = &self.m.cfg;
-            let (nh, nkv, hd) = (c.n_heads, c.n_kv, c.head_dim);
-            assert!(hd <= 256 && hd.is_multiple_of(4));
+            let nh = c.n_heads;
+            let (nkv, hd) = a.kv.unwrap_or((c.n_kv, c.head_dim));
+            assert!(hd <= 512 && hd.is_multiple_of(4));
             let (t, kvdim) = (q.t, nkv * hd);
             kc.resize((pos + t) * kvdim);
             vc.resize((pos + t) * kvdim);
@@ -890,7 +974,7 @@ mod gpu_ops {
                 );
                 return out;
             }
-            if t >= 8 && [64, 128, 256].contains(&hd) {
+            if t >= 8 && [64, 128, 256, 512].contains(&hd) {
                 let s = sinks.as_ref().map_or(q.buf.at(0), |s| s.at(0));
                 let bufs = [
                     q.buf.at(0),
@@ -941,7 +1025,11 @@ mod gpu_ops {
             if let Some(y) = self.moe_resident(layer, x, logits, f)? {
                 return Ok(y);
             }
-            let routes = &routes(self, logits, top_k);
+            let mut routes = routes(self, logits, top_k);
+            if let Some(s) = f.scale {
+                scale_routes(&mut routes, &m.vec(s));
+            }
+            let routes = &routes;
             let (experts, users) = m.route_experts(layer, routes)?;
             let ids = expert_ids(routes);
             let toks: Vec<Vec<usize>> = users

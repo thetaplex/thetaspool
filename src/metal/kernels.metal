@@ -25,7 +25,7 @@ struct MmArgs {
     uint use_idx;  // X row of token t is idx[t] instead of t
     uint has_bias; // Y[t][r] += bias[r] (mvid: bias row bid[matrix])
     // mv/mvid only. glu: Y = act(W.X + bias, W2.X + bias2) with act 1 =
-    // SwiGLU, 2 = gpt-oss SwiGLU (alpha, limit).
+    // SwiGLU, 2 = gpt-oss SwiGLU (alpha, limit), 3 = gelu(g) * u.
     uint glu;
     float alpha;
     float limit;
@@ -39,8 +39,17 @@ struct MmArgs {
 
 static inline float silu1(float x) { return x / (1.0f + exp(-x)); }
 
+// GELU by its tanh approximation, as ggml's and `ops::gelu`. The clamp:
+// `tanh` under fast math gives NaN for a large argument, and is 1 from 10.
+static inline float gelu1(float x) {
+    float s = M_2_SQRTPI_F * M_SQRT1_2_F;
+    float a = clamp(s * x * (1.0f + 0.044715f * x * x), -20.0f, 20.0f);
+    return 0.5f * x * (1.0f + tanh(a));
+}
+
 static inline float glu_act(uint kind, float g, float u, float alpha, float lim) {
     if (kind == 1) return g / (1.0f + exp(-g)) * u;
+    if (kind == 3) return gelu1(g) * u;
     float x = min(g, lim);
     return x / (1.0f + exp(-alpha * x)) * (clamp(u, -lim, lim) + 1.0f);
 }
@@ -693,6 +702,42 @@ kernel void swiglu(device float *g [[buffer(0)]], device const float *u [[buffer
     g[i] = x / (1.0f + exp(-x)) * u[i];
 }
 
+// g[i] = gelu(g[i]) * u[i]
+kernel void gelu_glu(device float *g [[buffer(0)]], device const float *u [[buffer(1)]],
+                     constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    g[i] = gelu1(g[i]) * u[i];
+}
+
+// x[t][i] *= s, i < n. Grid (n, T).
+kernel void scale_rows(device float *x [[buffer(0)]], constant float &s [[buffer(1)]],
+                       constant uint &n [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= n) return;
+    x[(ulong)p.y * n + p.x] *= s;
+}
+
+// wt[i] *= s[id[i]], i < n: each routed expert's factor on its weight.
+kernel void scale_weights(device float *wt [[buffer(0)]], device const float *s [[buffer(1)]],
+                          device const uint *id [[buffer(2)]], constant uint &n [[buffer(3)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    wt[i] *= s[id[i]];
+}
+
+// RoPE (NEOX order) on each hd-wide head by the (sin, cos) of row t's pairs,
+// made on the CPU: sc[t][i], i < hd / 2. Grid (hd / 2, heads, T).
+kernel void rotate_rows(device float *x [[buffer(0)]], device const float2 *sc [[buffer(1)]],
+                        constant uint &hd [[buffer(2)]], constant uint &xs [[buffer(3)]],
+                        uint3 p [[thread_position_in_grid]]) {
+    uint half_ = hd / 2, i = p.x;
+    if (i >= half_) return;
+    float2 a = sc[(ulong)p.z * half_ + i];
+    device float *h = x + (ulong)p.z * xs + p.y * hd;
+    float u = h[i], v = h[i + half_];
+    h[i] = u * a.y - v * a.x;
+    h[i + half_] = u * a.x + v * a.y;
+}
+
 // ---------- layer kernels ----------
 // Scalars come one per buffer index (`constant` refs), set by `Batch::call`.
 
@@ -970,7 +1015,7 @@ kernel void attention(device const float *q [[buffer(0)]], device const float *K
                       uint2 gp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                       uint2 ntg2 [[threads_per_threadgroup]]) {
     uint ntg = ntg2.x;
-    threadgroup float qs[256];
+    threadgroup float qs[512];
     threadgroup float sc[256];
     threadgroup float tmp[32];
     uint h = gp.x, t = gp.y, g = h / (nh / nkv);
@@ -1210,7 +1255,7 @@ kernel void attn(device const float *q [[buffer(0)]], device const float *K [[bu
                  uint2 gp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                  uint2 ntg2 [[threads_per_threadgroup]]) {
     uint ntg = ntg2.x;
-    threadgroup float qs[256];
+    threadgroup float qs[512];
     threadgroup float sc[1024];
     threadgroup float tmp[32];
     uint h = gp.x, t = gp.y, g = h / (nh / nkv);
@@ -1604,6 +1649,7 @@ kernel void fattn(device const float *q [[buffer(0)]], device const float *K [[b
 FATTN(64)
 FATTN(128)
 FATTN(256)
+FATTN(512)
 
 
 // QSA attention for 8 tokens at once over the union of their key lists. One

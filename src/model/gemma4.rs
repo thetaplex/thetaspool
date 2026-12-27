@@ -4,20 +4,20 @@
 //! values; a shared gated GELU beside a top-k MoE; and an output tied to the
 //! token embedding.
 
+#[cfg(target_os = "macos")]
+use super::ops::GpuOps;
 use super::ops::{Act, Attn, CpuOps, Ffn, Ops};
 use super::{Arch, Config, Global, LayerState, Model, State, Undo, bad, timed};
 use crate::gguf::Gguf;
 use serde_json::Value;
 use std::io;
 
-/// Whether a GPU was found, saying that this model does not use it.
-pub(super) fn refuse_gpu() -> bool {
+/// Say that a CUDA or Vulkan GPU, when found, is not used: this model runs on
+/// Metal or the CPU.
+// ponytail: neither backend has Gemma 4's ops yet.
+pub(super) fn refuse_gpu() {
     #[allow(unused_mut)]
     let mut found = false;
-    #[cfg(target_os = "macos")]
-    {
-        found |= crate::metal::Gpu::new().is_some();
-    }
     #[cfg(feature = "cuda")]
     {
         found |= crate::cuda::Cuda::present();
@@ -29,7 +29,6 @@ pub(super) fn refuse_gpu() -> bool {
     if found {
         eprintln!("gemma4 runs on the CPU only so far: not using the GPU");
     }
-    found
 }
 
 pub(super) fn config(g: &Gguf) -> io::Result<Config> {
@@ -128,14 +127,28 @@ impl Model {
             u.lin = vec![None; self.cfg.layers];
             u.ple = vec![None; self.cfg.layers];
         }
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            let mut o = GpuOps::new(self, g);
+            let h = self.gemma4_forward(&mut o, st, tokens)?;
+            return Ok(o.read(&h));
+        }
         self.gemma4_forward(&mut CpuOps(self), st, tokens)
     }
 
     pub(super) fn gemma4_head(&self, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let mut o = CpuOps(self);
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.gpu {
+            return self.gemma4_logits(&mut GpuOps::new(self, g), hs);
+        }
+        self.gemma4_logits(&mut CpuOps(self), hs)
+    }
+
+    fn gemma4_logits<O: Ops>(&self, o: &mut O, hs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let h = o.load(hs);
         let x = o.norm(&h, "output_norm.weight");
-        let mut y = o.linear("token_embd.weight", None, &x);
+        let y = o.linear("token_embd.weight", None, &x);
+        let mut y = o.read(&y);
         let cap = self.cfg.softcap;
         if cap > 0.0 {
             y.iter_mut()

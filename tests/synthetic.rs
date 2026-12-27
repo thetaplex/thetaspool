@@ -4,7 +4,9 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use thetaspool::gguf::Gguf;
 use thetaspool::model::{Model, pick};
+use thetaspool::tokenizer::Tokenizer;
 
 // Tiny dimensions; layer 3 is full attention, the rest DeltaNet.
 const D: u64 = 64; // hidden
@@ -32,6 +34,7 @@ enum Meta {
     ArrBool(Vec<bool>),
     ArrU64(Vec<u64>),
     Bool(bool),
+    ArrStr(Vec<String>),
 }
 
 fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, Vec<f32>)]) {
@@ -80,6 +83,12 @@ fn write_gguf(path: &Path, meta: &[(&str, Meta)], tensors: &[(String, Vec<u64>, 
                 b.extend(10u32.to_le_bytes());
                 b.extend((a.len() as u64).to_le_bytes());
                 a.iter().for_each(|x| b.extend(x.to_le_bytes()));
+            }
+            Meta::ArrStr(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(8u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                a.iter().for_each(|x| s(&mut b, x));
             }
         }
     }
@@ -1707,5 +1716,440 @@ fn passes_of_a_few_tokens_give_the_same_logits_and_rewind() {
             }
         }
     }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+// ---------- gemma4 ----------
+
+// Three layers: sliding, full, sliding. Heads are wider in the full one.
+const G_D: usize = 64;
+const G_HEADS: usize = 4;
+const G_HD: usize = 32; // sliding
+const G_HD_FULL: usize = 64;
+const G_KV: [usize; 3] = [2, 1, 2];
+const G_SLIDES: [bool; 3] = [true, false, true];
+const G_WINDOW: usize = 5;
+const G_SHARED: usize = 48;
+const G_FF: usize = 32;
+const G_EXPERTS: usize = 16;
+const G_TOP: usize = 4;
+const G_VOCAB: usize = 50;
+/// Unrotated pairs of the full layer's heads, after these.
+const G_ROTATED: usize = 8;
+const G_CAP: f32 = 4.0;
+const G_EPS: f32 = 1e-6;
+
+type Weights = std::collections::HashMap<String, Vec<f32>>;
+
+/// A tiny gemma4 model and its weights. `fused`: gate and up in
+/// `ffn_gate_up_exps`, gate rows first. `q8`: the experts as Q8_0.
+fn build_gemma(dir: &Path, fused: bool, q8: bool) -> (PathBuf, Weights) {
+    let mut seed = 0x2468_ACE0_1357_9BDF;
+    let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    let d = G_D as u64;
+    let mut tensor = |name: String, dims: Vec<u64>, scale: f32| {
+        let n = dims.iter().product();
+        let data = rand(n, scale, &mut seed);
+        t.push((name, dims, data));
+    };
+    let by_fan_in = |cols: usize| 1.5 / (cols as f32).sqrt();
+    tensor("token_embd.weight".into(), vec![d, G_VOCAB as u64], 0.2);
+    tensor("output_norm.weight".into(), vec![d], 2.0);
+    for l in 0..3 {
+        let p = format!("blk.{l}");
+        let hd = if G_SLIDES[l] { G_HD } else { G_HD_FULL } as u64;
+        let (q, kv) = (G_HEADS as u64 * hd, G_KV[l] as u64 * hd);
+        for (name, cols, rows) in [
+            ("attn_q", d, q),
+            ("attn_k", d, kv),
+            ("attn_v", d, kv),
+            ("attn_output", q, d),
+            ("ffn_gate", d, G_SHARED as u64),
+            ("ffn_up", d, G_SHARED as u64),
+            ("ffn_down", G_SHARED as u64, d),
+            ("ffn_gate_inp", d, G_EXPERTS as u64),
+        ] {
+            let name = format!("{p}.{name}.weight");
+            tensor(name, vec![cols, rows], by_fan_in(cols as usize));
+        }
+        for name in [
+            "attn_norm",
+            "post_attention_norm",
+            "ffn_norm",
+            "post_ffw_norm",
+            "post_ffw_norm_1",
+            "post_ffw_norm_2",
+            "pre_ffw_norm_2",
+        ] {
+            tensor(format!("{p}.{name}.weight"), vec![d], 1.5);
+        }
+        tensor(format!("{p}.attn_q_norm.weight"), vec![hd], 2.0);
+        tensor(format!("{p}.attn_k_norm.weight"), vec![hd], 2.0);
+        tensor(format!("{p}.layer_output_scale.weight"), vec![1], 1.5);
+        tensor(format!("{p}.ffn_gate_inp.scale"), vec![d], 8.0);
+        tensor(
+            format!("{p}.ffn_down_exps.scale"),
+            vec![G_EXPERTS as u64],
+            3.0,
+        );
+    }
+    let (ff, e) = (G_FF as u64, G_EXPERTS as u64);
+    let q = if q8 { "#q8" } else { "" };
+    for l in 0..3 {
+        let p = format!("blk.{l}.ffn_");
+        let gate = rand(d * ff * e, by_fan_in(G_D), &mut seed);
+        let up = rand(d * ff * e, by_fan_in(G_D), &mut seed);
+        if fused {
+            let rows = d as usize * G_FF;
+            let both = gate
+                .chunks(rows)
+                .zip(up.chunks(rows))
+                .flat_map(|(g, u)| [g, u].concat())
+                .collect();
+            t.push((
+                format!("{p}gate_up_exps.weight{q}"),
+                vec![d, 2 * ff, e],
+                both,
+            ));
+        } else {
+            t.push((format!("{p}gate_exps.weight{q}"), vec![d, ff, e], gate));
+            t.push((format!("{p}up_exps.weight{q}"), vec![d, ff, e], up));
+        }
+        let down = rand(ff * d * e, by_fan_in(G_FF), &mut seed);
+        t.push((format!("{p}down_exps.weight{q}"), vec![ff, d, e], down));
+    }
+    let mut factors = vec![1.0; G_HD_FULL / 2];
+    factors[G_ROTATED..].fill(1e30);
+    t.push((
+        "rope_freqs.weight".into(),
+        vec![G_HD_FULL as u64 / 2],
+        factors,
+    ));
+    let k = |name: &str| -> &'static str { format!("gemma4.{name}").leak() };
+    let u = |x: usize| Meta::U32(x as u32);
+    let meta = vec![
+        ("general.architecture", Meta::Str("gemma4")),
+        (k("block_count"), u(3)),
+        (k("embedding_length"), u(G_D)),
+        (k("attention.head_count"), u(G_HEADS)),
+        (
+            k("attention.head_count_kv"),
+            Meta::ArrU32(G_KV.iter().map(|&x| x as u32).collect()),
+        ),
+        (k("attention.key_length"), u(G_HD_FULL)),
+        (k("attention.key_length_swa"), u(G_HD)),
+        (k("attention.layer_norm_rms_epsilon"), Meta::F32(G_EPS)),
+        (k("attention.sliding_window"), u(G_WINDOW)),
+        (
+            k("attention.sliding_window_pattern"),
+            Meta::ArrBool(G_SLIDES.to_vec()),
+        ),
+        (k("rope.freq_base"), Meta::F32(1e6)),
+        (k("rope.freq_base_swa"), Meta::F32(1e4)),
+        (k("rope.dimension_count"), u(G_HD_FULL)),
+        (k("rope.dimension_count_swa"), u(G_HD)),
+        (k("expert_count"), u(G_EXPERTS)),
+        (k("expert_used_count"), u(G_TOP)),
+        (k("final_logit_softcapping"), Meta::F32(G_CAP)),
+    ];
+    let path = dir.join(format!("gemma-{fused}-{q8}.gguf"));
+    write_gguf(&path, &meta, &t);
+    let weights = t.into_iter().map(|(n, _, d)| (n, d)).collect();
+    (path, weights)
+}
+
+/// The logits after each of `tokens`, computed plainly in f64 from the F32
+/// weights: the whole sequence at once, no caches.
+fn gemma_reference(w: &Weights, tokens: &[u32]) -> Vec<Vec<f64>> {
+    let get = |n: &str| -> Vec<f64> { w[n].iter().map(|&x| x as f64).collect() };
+    let mul = |m: &[f64], x: &[f64]| -> Vec<f64> {
+        m.chunks(x.len())
+            .map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum())
+            .collect()
+    };
+    let rms = |x: &[f64]| -> Vec<f64> {
+        let ms = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+        x.iter().map(|v| v / (ms + G_EPS as f64).sqrt()).collect()
+    };
+    let times =
+        |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(a, b)| a * b).collect() };
+    let plus = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(a, b)| a + b).collect() };
+    let norm = |x: &[f64], n: &str| times(&rms(x), &get(n));
+    let gelu = |x: f64| {
+        let k = (2.0 / std::f64::consts::PI).sqrt();
+        0.5 * x * (1.0 + (k * x * (1.0 + 0.044715 * x * x)).tanh())
+    };
+    let ffn = |g: &[f64], u: &[f64], down: &[f64], x: &[f64]| {
+        let a: Vec<f64> = mul(g, x)
+            .iter()
+            .zip(mul(u, x))
+            .map(|(&g, u)| gelu(g) * u)
+            .collect();
+        mul(down, &a)
+    };
+    let embd = get("token_embd.weight");
+    let mut h: Vec<Vec<f64>> = tokens
+        .iter()
+        .map(|&t| {
+            let row = &embd[t as usize * G_D..][..G_D];
+            row.iter().map(|v| v * (G_D as f64).sqrt()).collect()
+        })
+        .collect();
+    for l in 0..3 {
+        let n = |name: &str| format!("blk.{l}.{name}.weight");
+        let hd = if G_SLIDES[l] { G_HD } else { G_HD_FULL };
+        let (nkv, theta) = (G_KV[l], if G_SLIDES[l] { 1e4f64 } else { 1e6 });
+        // RMS per head, weighted when `weight` is, then RoPE when a query or key.
+        let heads = |x: Vec<f64>, weight: Option<&str>, p: Option<usize>| -> Vec<f64> {
+            x.chunks(hd)
+                .flat_map(|c| {
+                    let mut c = rms(c);
+                    if let Some(weight) = weight {
+                        c = times(&c, &get(&n(weight)));
+                    }
+                    for i in 0..hd / 2 {
+                        let Some(p) = p else { break };
+                        if !G_SLIDES[l] && i >= G_ROTATED {
+                            break;
+                        }
+                        let angle = p as f64 * theta.powf(-(2.0 * i as f64) / hd as f64);
+                        let (s, co) = angle.sin_cos();
+                        let (a, b) = (c[i], c[i + hd / 2]);
+                        (c[i], c[i + hd / 2]) = (a * co - b * s, a * s + b * co);
+                    }
+                    c
+                })
+                .collect()
+        };
+        let xs: Vec<Vec<f64>> = h.iter().map(|h| norm(h, &n("attn_norm"))).collect();
+        let q: Vec<Vec<f64>> = (xs.iter().enumerate())
+            .map(|(p, x)| heads(mul(&get(&n("attn_q")), x), Some("attn_q_norm"), Some(p)))
+            .collect();
+        let k: Vec<Vec<f64>> = (xs.iter().enumerate())
+            .map(|(p, x)| heads(mul(&get(&n("attn_k")), x), Some("attn_k_norm"), Some(p)))
+            .collect();
+        let v: Vec<Vec<f64>> = xs
+            .iter()
+            .map(|x| heads(mul(&get(&n("attn_v")), x), None, None))
+            .collect();
+        for p in 0..tokens.len() {
+            let lo = if G_SLIDES[l] {
+                (p + 1).saturating_sub(G_WINDOW)
+            } else {
+                0
+            };
+            let mut out = vec![0.0; G_HEADS * hd];
+            for (head, o) in out.chunks_mut(hd).enumerate() {
+                let g = head / (G_HEADS / nkv);
+                let qh = &q[p][head * hd..][..hd];
+                let sc: Vec<f64> = (lo..=p)
+                    .map(|j| times(qh, &k[j][g * hd..][..hd]).iter().sum())
+                    .collect();
+                let max = sc.iter().cloned().fold(f64::MIN, f64::max);
+                let sum: f64 = sc.iter().map(|s| (s - max).exp()).sum();
+                for (j, s) in (lo..=p).zip(&sc) {
+                    let a = (s - max).exp() / sum;
+                    o.iter_mut()
+                        .zip(&v[j][g * hd..][..hd])
+                        .for_each(|(o, v)| *o += a * v);
+                }
+            }
+            let y = norm(
+                &mul(&get(&n("attn_output")), &out),
+                &n("post_attention_norm"),
+            );
+            h[p] = plus(&h[p], &y);
+        }
+        for h in &mut h {
+            let shared = ffn(
+                &get(&n("ffn_gate")),
+                &get(&n("ffn_up")),
+                &get(&n("ffn_down")),
+                &norm(h, &n("ffn_norm")),
+            );
+            let shared = norm(&shared, &n("post_ffw_norm_1"));
+            let x = norm(h, &n("pre_ffw_norm_2"));
+            let scale = get(&format!("blk.{l}.ffn_gate_inp.scale"));
+            let r: Vec<f64> = times(&rms(h), &scale)
+                .iter()
+                .map(|v| v / (G_D as f64).sqrt())
+                .collect();
+            let logits = mul(&get(&n("ffn_gate_inp")), &r);
+            let mut order: Vec<usize> = (0..G_EXPERTS).collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let top = &order[..G_TOP];
+            let sum: f64 = top.iter().map(|&e| logits[e].exp()).sum();
+            let down_scale = get(&format!("blk.{l}.ffn_down_exps.scale"));
+            let part = |name: &str, rows: usize, cols: usize, e: usize| -> Vec<f64> {
+                match w.get(&format!("blk.{l}.ffn_{name}_exps.weight")) {
+                    Some(t) => t[e * rows * cols..][..rows * cols]
+                        .iter()
+                        .map(|&x| x as f64)
+                        .collect(),
+                    None => {
+                        let at = e * 2 * rows * cols + if name == "up" { rows * cols } else { 0 };
+                        get(&format!("blk.{l}.ffn_gate_up_exps.weight"))[at..][..rows * cols]
+                            .to_vec()
+                    }
+                }
+            };
+            let mut moe = vec![0.0; G_D];
+            for &e in top {
+                let y = ffn(
+                    &part("gate", G_FF, G_D, e),
+                    &part("up", G_FF, G_D, e),
+                    &part("down", G_D, G_FF, e),
+                    &x,
+                );
+                let weight = logits[e].exp() / sum * down_scale[e];
+                moe.iter_mut().zip(y).for_each(|(m, y)| *m += weight * y);
+            }
+            let y = plus(&shared, &norm(&moe, &n("post_ffw_norm_2")));
+            let y = plus(h, &norm(&y, &n("post_ffw_norm")));
+            let s = get(&n("layer_output_scale"))[0];
+            *h = y.iter().map(|v| v * s).collect();
+        }
+    }
+    let cap = G_CAP as f64;
+    h.iter()
+        .map(|h| {
+            let logits = mul(&embd, &norm(h, "output_norm.weight"));
+            logits.iter().map(|v| cap * (v / cap).tanh()).collect()
+        })
+        .collect()
+}
+
+fn gemma_tokens() -> Vec<u32> {
+    // Past the window, more than once.
+    (0..17).map(|i| (i * 7 + 3) % G_VOCAB as u32).collect()
+}
+
+#[test]
+fn gemma4_matches_a_plain_reference() {
+    let dir = tmpdir("gemma-ref");
+    let tokens = gemma_tokens();
+    for fused in [true, false] {
+        let (path, weights) = build_gemma(&dir, fused, false);
+        let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        let got = model.forward_all(&mut model.new_state(), &tokens).unwrap();
+        let want = gemma_reference(&weights, &tokens);
+        for (p, (got, want)) in got.iter().zip(&want).enumerate() {
+            for (g, w) in got.iter().zip(want) {
+                assert!((*g as f64 - w).abs() < 2e-3, "position {p}: {g} != {w}");
+            }
+        }
+        // No GPU backend takes this model.
+        let any = Model::open(&path, None, 1 << 30, 2).unwrap();
+        assert_eq!(any.backend(), "cpu");
+        // The reference tells logits apart, so the check above means something.
+        let spread = want[3].iter().cloned().fold(f64::MIN, f64::max)
+            - want[3].iter().cloned().fold(f64::MAX, f64::min);
+        assert!(spread > 0.5, "{spread}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Fused gate and up read the same as two tensors, with quantised blocks
+/// and a cache too small to keep an expert.
+#[test]
+fn gemma4_fused_experts_match_split_ones() {
+    let dir = tmpdir("gemma-fused");
+    let tokens = gemma_tokens();
+    let logits = |fused, budget| {
+        let (path, _) = build_gemma(&dir, fused, true);
+        let model = Model::open_cpu(&path, None, budget, 2).unwrap();
+        run(&model, &tokens)
+    };
+    let want = logits(false, 1 << 30);
+    assert_eq!(logits(true, 1 << 30), want);
+    assert_eq!(logits(true, 1), want);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn gemma4_batches_snapshots_and_rewinds() {
+    let dir = tmpdir("gemma-state");
+    let (path, _) = build_gemma(&dir, true, true);
+    let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+    let tokens = gemma_tokens();
+    let one = run(&model, &tokens);
+    let mut st = model.new_state();
+    model.forward_batch(&mut st, &tokens[..9], None).unwrap();
+    let snapshot = st.clone();
+    for _ in 0..2 {
+        let mut st = snapshot.clone();
+        let last = model.forward_batch(&mut st, &tokens[9..], None).unwrap();
+        assert_eq!(&last, one.last().unwrap());
+    }
+    // A wrong draft is taken back: the next token sees no trace of it.
+    let mut seq = model.new_state();
+    for &t in &tokens {
+        model.forward(&mut seq, t, None).unwrap();
+    }
+    let mut st = snapshot.clone();
+    model.forward_batch(&mut st, &tokens[9..16], None).unwrap();
+    let kept = model
+        .verify(&mut st, tokens[16], &[1, 2, 3], &mut |_| 0, &|_| false)
+        .unwrap();
+    assert_eq!(kept, [0]);
+    assert_eq!(st.pos, seq.pos);
+    assert_eq!(
+        model.forward(&mut st, 7, None).unwrap(),
+        model.forward(&mut seq, 7, None).unwrap()
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn gemma4_tokenizer_round_trips() {
+    let dir = tmpdir("gemma-tok");
+    // (token, type): control 3, user-defined 4, normal 1, byte 6.
+    let mut vocab: Vec<(String, u32)> = [
+        ("<pad>", 3),
+        ("<eos>", 3),
+        ("<bos>", 3),
+        ("<unk>", 3),
+        ("<turn|>", 3),
+        ("<|channel>", 4),
+        ("\u{2581}", 1),
+        ("H", 1),
+        ("i", 1),
+        ("Hi", 1),
+        ("\u{2581}H", 1),
+        ("\u{2581}Hi", 1),
+        ("\n", 1),
+        ("\n\n", 1),
+    ]
+    .map(|(t, ty)| (t.to_string(), ty))
+    .to_vec();
+    let bytes = vocab.len() as u32;
+    vocab.extend((0..=255u8).map(|b| (format!("<0x{b:02X}>"), 6)));
+    let merges = ["\u{2581} H", "\u{2581}H i", "H i", "\n \n"];
+    let meta = vec![
+        ("tokenizer.ggml.model", Meta::Str("gemma4")),
+        (
+            "tokenizer.ggml.tokens",
+            Meta::ArrStr(vocab.iter().map(|x| x.0.clone()).collect()),
+        ),
+        (
+            "tokenizer.ggml.token_type",
+            Meta::ArrU32(vocab.iter().map(|x| x.1).collect()),
+        ),
+        (
+            "tokenizer.ggml.merges",
+            Meta::ArrStr(merges.map(String::from).to_vec()),
+        ),
+        ("tokenizer.ggml.bos_token_id", Meta::U32(2)),
+    ];
+    let path = dir.join("tok.gguf");
+    write_gguf(&path, &meta, &[("t".into(), vec![1], vec![0.0])]);
+    let tok = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    // Space becomes `▁`, newlines split, `é` is two bytes, special tokens
+    // match whole, and BOS comes once.
+    let text = "Hi Hi\n\né<turn|><|channel>";
+    let want = vec![2, 9, 11, 13, bytes + 0xC3, bytes + 0xA9, 4, 5];
+    assert_eq!(tok.encode(text).unwrap(), want);
+    assert_eq!(tok.encode(&format!("<bos>{text}")).unwrap(), want);
+    assert_eq!(tok.decode(&want[1..]), text);
     std::fs::remove_dir_all(dir).ok();
 }

@@ -34,7 +34,7 @@ Supported models, text only (the architecture is read from the GGUF):
 | Qwen4-35B-A3B | `qwen4exp` | ggml-org Q4_K_M, optional MTP file for faster replies |
 | Qwen3.8-Flash-Next | `qwen4exp` | bartowski Q4_K_M (119.6 GB); CPU, Metal and CUDA |
 | gpt-oss-20b | `gpt-oss` | ggml-org MXFP4 |
-| Gemma 4 26B A4B | `gemma4` | Google QAT Q4_0 (14.4 GB); CPU only for now |
+| Gemma 4 26B A4B | `gemma4` | Google QAT Q4_0 (14.4 GB); Metal and CPU |
 
 ## Install
 

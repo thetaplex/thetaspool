@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

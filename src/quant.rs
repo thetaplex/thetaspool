@@ -2644,13 +2644,7 @@ mod simd {
         /// Rows `r0..r0 + n` against every token in `xs`, output token-major,
         /// as `rows_q8_body`. Tokens go 4 pairs at a time.
         #[inline(always)]
-        fn body(
-            m: &QMatrix,
-            ty: GgmlType,
-            r0: usize,
-            pairs: &Pairs,
-            out: &mut [f32],
-        ) {
+        fn body(m: &QMatrix, ty: GgmlType, r0: usize, pairs: &Pairs, out: &mut [f32]) {
             let Pairs { pairs, nt } = pairs;
             let nt = *nt;
             let n = out.len() / nt;

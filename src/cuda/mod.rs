@@ -739,6 +739,7 @@ impl Cuda {
                     .then_some([
                         "mmq_q8_0_t2",
                         "mmq_q4_k_t128",
+                        "mmq_mxfp4_t128",
                         "mm_bf16_h",
                         "mm_bf16_b",
                         "mm_q8_0_b",
@@ -1641,7 +1642,7 @@ impl Cuda {
                 && rows > 64
                 && rows.div_ceil(128) * most.div_ceil(64) * nmat >= self.sms;
             // And 128 users a block, past 64 of them.
-            let long = m.ty == GgmlType::Q4K && most > 64;
+            let long = matches!(m.ty, GgmlType::Q4K | GgmlType::MXFP4) && most > 64;
             let (few, nt, nr) = if tiled && self.tensor {
                 let t = match (wide, long) {
                     (true, _) => "_t2",
@@ -3479,6 +3480,64 @@ mod tests {
             };
             let (a, b) = (run("mmq_q4_k_t", 64), run("mmq_q4_k_t128", 128));
             assert!(a == b, "{users} users");
+        }
+    }
+
+    #[test]
+    fn mxfp4_tiles_round_alike() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        // Partial blocks of rows, users and rounds; rows of 170 bytes from an
+        // odd address, so that they start anywhere in a word.
+        let (rows, cols, users) = (200usize, 320usize, 150usize);
+        let bytes = cols / 32 * 17;
+        let mut seed = 7u32;
+        let mut data: Vec<u8> = (0..rows * bytes + 17)
+            .map(|_| {
+                seed = seed.wrapping_mul(48271) % 0x7fffffff;
+                (seed >> 11) as u8
+            })
+            .collect();
+        data.chunks_mut(17).for_each(|b| b[0] = 118 + b[0] % 12);
+        let x: Vec<f32> = (0..users * cols)
+            .map(|i| ((i * 29 % 101) as f32 - 50.0) / 17.0)
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|r| r as f32 / 7.0).collect();
+        let (w, x, bias) = (g.upload(&data), g.upload(&x), g.upload(&bias));
+        for n in [65, users] {
+            let run = |name: &str, nu: usize| {
+                let y = g.buf(n * rows * 4);
+                let quant = g.quant(x.ptr, n * cols / 32, false);
+                let [q, d, s] = &*quant;
+                g.launch(
+                    name,
+                    [rows.div_ceil(64), n.div_ceil(nu), 1],
+                    256,
+                    &[
+                        (w.ptr + 17).into(),
+                        0u64.into(),
+                        0u64.into(),
+                        q.into(),
+                        d.into(),
+                        s.into(),
+                        0u64.into(),
+                        y.ptr.into(),
+                        bias.ptr.into(),
+                        0u64.into(),
+                        rows.into(),
+                        cols.into(),
+                        bytes.into(),
+                        n.into(),
+                    ],
+                );
+                let out = g.read(y.ptr, n * rows);
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            let want = run("mmq_mxfp4_t", 64);
+            assert!(want == run("mmq_mxfp4_t128", 128), "{n} users");
         }
     }
 

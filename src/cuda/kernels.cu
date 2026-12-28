@@ -628,6 +628,11 @@ __device__ __forceinline__ void mmq_body(const u8 *W, const u64 *wtab, const u32
         }
 }
 
+#define Q4K_ARGS                                                                                \
+    const u8 *W, const u64 *wtab, const u32 *off, const signed char *xq, const float *xd,       \
+        const int *xs, const u32 *idx, float *y, const float *bias, const u32 *bid, u32 rows,   \
+        u32 cols, u32 row_bytes, u32 ntok
+
 #if __CUDA_ARCH__ >= 750 // m8n8k16 on int8
 // Many users (a prompt): int8 x int8 on the tensor cores. A block is 64 rows
 // x 64 users, four subs at a time through shared memory; a warp takes 8 rows,
@@ -1281,6 +1286,92 @@ MMQ_T(mmq_q4_1, T_Q4_1)
 MMQ_T(mmq_q5_1, T_Q5_1)
 MMQ_T(mmq_iq4_xs, T_IQ4XS)
 MMQ_T(mmq_q5_k, T_Q5K)
+
+// Four MXFP4 nibbles, one a byte, as KV_MXFP4's values: a magnitude of 0-7 is
+// 0, 1, 2, 3, 4, 6, 8, 12. No table: a warp's lookups cost more than the sums.
+__device__ __forceinline__ u32 mxfp4_bytes(u32 w) {
+    const u32 one = 0x01010101;
+    u32 b1 = w >> 1, b2 = w >> 2;
+    u32 p = w & b2 & one, r = b1 & b2 & one;
+    u32 v = (w & 0x07070707) + p + 2 * r + 2 * (p & r);
+    // Negate the bytes with a sign, but not a zero: it would carry.
+    u32 neg = (w >> 3) & (w | b1 | b2) & one;
+    return (v ^ (neg * 255)) + neg;
+}
+
+// mmq_tile<T_MXFP4> for 128 users a block, with the same float operations. The
+// rows' 17-byte subs go to shared memory as they are, in words, and each thread
+// unpacks its own 8 weights of a sub for all the users.
+extern "C" __global__ void __launch_bounds__(256, 2) mmq_mxfp4_t128(Q4K_ARGS) {
+    constexpr u32 U = 128;
+    __shared__ u32 raw[64][18], xw[4][U][8];
+    __shared__ float xd1[4][U];
+    u32 z = blockIdx.z;
+    if (wtab) W = (const u8 *)wtab[z];
+    u32 u0 = off ? off[z] : 0, u1 = off ? off[z + 1] : ntok;
+    u32 t0 = u0 + blockIdx.y * U, r0 = blockIdx.x * 64;
+    if (t0 >= u1) return;
+    u32 nt = min(U, u1 - t0), nr = min(64u, rows - r0), nsub = cols / 32, nv = (nt + 7) / 8;
+    u32 t = threadIdx.x, lane = t & 31, i = lane >> 2, k = lane & 3, r = (t >> 5) * 8 + i;
+    // A thread loads for user t / 4 of each 64, and the scales of user t % 64.
+    u64 x_at[2], s_at[2];
+    for (u32 n = 0; n < 2; n++) {
+        u32 ux = t0 + min(64 * n + (t >> 2), nt - 1), us = t0 + min(64 * n + (t & 63), nt - 1);
+        x_at[n] = (u64)(idx ? idx[ux] : ux) * cols, s_at[n] = (u64)(idx ? idx[us] : us) * nsub;
+    }
+    // Four subs are 68 bytes: a row starts as far into a word in every round.
+    u32 skew = (u32)((u64)W + (u64)(r0 + min(r, nr - 1)) * row_bytes) & 3;
+    float acc[U / 8][2] = {};
+    for (u32 s0 = 0; s0 < nsub; s0 += 4) {
+        __syncthreads();
+        u32 subs = min(4u, nsub - s0);
+        for (u32 n = t; n < 64 * 18; n += 256) {
+            u32 row = n / 18, w = n % 18;
+            u64 b = (u64)W + (u64)(r0 + min(row, nr - 1)) * row_bytes + 17 * s0;
+            // Not past the round's last byte.
+            if (4 * w < (u32)(b & 3) + 17 * subs) raw[row][w] = ((const u32 *)(b & ~3ull))[w];
+        }
+#pragma unroll
+        for (u32 q = 0; q < 4; q++) {
+            if (q >= subs) continue;
+#pragma unroll
+            for (u32 n = 0; n < 2; n++) {
+                const u32 *px = (const u32 *)(xq + x_at[n] + 32 * (s0 + q)) + 2 * (t & 3);
+                u32 to = 64 * n + (t >> 2);
+                xw[q][to][2 * (t & 3)] = px[0], xw[q][to][2 * (t & 3) + 1] = px[1];
+                if (t < 64) xd1[q][64 * n + t] = xd[s_at[n] + s0 + q];
+            }
+        }
+        __syncthreads();
+        float part[U / 8][2] = {};
+        for (u32 q = 0; q < subs; q++) {
+            const u32 *p = raw[r];
+            u32 at = skew + 17 * q, to = at + 1 + 4 * k;
+            float a = e8m0_half((p[at >> 2] >> (8 * (at & 3))) & 255);
+            u32 w = __funnelshift_r(p[to >> 2], p[(to >> 2) + 1], 8 * (to & 3));
+            u32 w0 = mxfp4_bytes(w & 0x0F0F0F0F), w1 = mxfp4_bytes((w >> 4) & 0x0F0F0F0F);
+#pragma unroll
+            for (u32 v = 0; v < U / 8; v++) {
+                if (v >= nv) continue;
+                u32 u = 8 * v + 2 * k;
+                int c0 = 0, c1 = 0;
+                mma8(w0, xw[q][8 * v + i][k], c0, c1);
+                mma8(w1, xw[q][8 * v + i][4 + k], c0, c1);
+                part[v][0] = fmaf(xd1[q][u], a * (float)c0, part[v][0]);
+                part[v][1] = fmaf(xd1[q][u + 1], a * (float)c1, part[v][1]);
+            }
+        }
+#pragma unroll
+        for (u32 v = 0; v < U / 8; v++) acc[v][0] += part[v][0], acc[v][1] += part[v][1];
+    }
+    if (r >= nr) return;
+    float bv = bias ? bias[(u64)(bid ? bid[z] : 0) * rows + r0 + r] : 0.0f;
+    for (u32 v = 0; v < nv; v++)
+        for (u32 e = 0; e < 2; e++) {
+            u32 u = 8 * v + 2 * k + e;
+            if (u < nt) y[(u64)(t0 + u) * rows + r0 + r] = acc[v][e] + bv;
+        }
+}
 #endif
 
 #define MMQ_N(name, TY, N)                                                                      \
@@ -1423,10 +1514,6 @@ __device__ __forceinline__ void q4k_body(const u8 *W, const u64 *wtab, const u32
         }
 }
 
-#define Q4K_ARGS                                                                                \
-    const u8 *W, const u64 *wtab, const u32 *off, const signed char *xq, const float *xd,       \
-        const int *xs, const u32 *idx, float *y, const float *bias, const u32 *bid, u32 rows,   \
-        u32 cols, u32 row_bytes, u32 ntok
 #define Q4K_N(name, N)                                                                          \
     extern "C" __global__ void __launch_bounds__(256) name(Q4K_ARGS) {                          \
         q4k_body<N>(W, wtab, off, xq, xd, xs, idx, y, bias, bid, rows, cols, row_bytes, ntok);  \

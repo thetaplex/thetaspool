@@ -50,8 +50,7 @@ it uses (ADR 34).
 On the CPU, a streaming Qwen reply also reads ahead. It guesses the next layer's
 experts before that layer's router runs. It does this only while a layer lacks
 more than one expert on average (ADR 26). One-token passes run on their own
-thread team, because a pass has many very short parallel jobs (ADR 23; not
-gpt-oss on macOS, ADR 29).
+thread team, because a pass has many very short parallel jobs (ADR 23, ADR 48).
 
 With `--direct-io`, and always on Windows, reads skip the page cache:
 

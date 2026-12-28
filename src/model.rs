@@ -1157,12 +1157,9 @@ impl Model {
         "cpu"
     }
 
-    /// Whether a CPU pass runs on the thread team. The team lost 11% of gpt-oss
-    /// reply speed on an M3 Pro (29.5 to 26.1 tok/s) while it gained 19 to 26%
-    /// on a Graviton3 (ADR 29); the cause is not known. Waiting time and thread
-    /// priority made no difference.
+    /// Whether a CPU pass runs on the thread team.
     fn takes_team(&self) -> bool {
-        self.backend() == "cpu" && !(cfg!(target_os = "macos") && self.cfg.arch == Arch::GptOss)
+        self.backend() == "cpu"
     }
 
     /// What Metal recommends the GPU keeps resident, in bytes.

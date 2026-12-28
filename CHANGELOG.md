@@ -21,6 +21,7 @@ All notable changes are recorded here. The format follows
 - Inkling 2 Mini attention on the CPU uses the shared attention code, so its prompt is faster: 28.4 to 36.0 tok/s (M3 Pro, one pair, a 1,474-token prompt). Scores are summed in another order, so the reply wording can differ.
 - The CPU keeps attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). Metal and CUDA keep f32.
 - On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
+- A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
 - A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.

@@ -530,6 +530,12 @@ impl Gpu {
             .clone()
     }
 
+    /// Whether the GPU runs kernel `name` with `threads` threads a threadgroup.
+    /// The limit depends on the GPU and on the kernel's size.
+    pub fn allows(&self, name: &'static str, threads: usize) -> bool {
+        threads <= max_threads(&self.pipe(name))
+    }
+
     /// The memory the GPU can keep resident without slowing down
     /// (`recommendedMaxWorkingSetSize`), in bytes.
     pub fn recommended_working_set(&self) -> u64 {
@@ -714,6 +720,11 @@ impl Gpu {
     }
 }
 
+/// The most threads a threadgroup of `pipe` may have.
+fn max_threads(pipe: &AnyObject) -> usize {
+    unsafe { msg_send![pipe, maxTotalThreadsPerThreadgroup] }
+}
+
 /// GPU work recorded into one command buffer; `run` submits it and waits.
 pub struct Batch<'g> {
     gpu: &'g Gpu,
@@ -744,11 +755,19 @@ impl Batch<'_> {
 
     fn dispatch(
         &mut self,
-        label: impl FnOnce() -> String,
+        label: impl Fn() -> String,
         pipe: &AnyObject,
         groups: [usize; 3],
         threads: usize,
     ) {
+        // Metal does not report this without its validation layer: the kernel
+        // then writes nothing, or wrong values.
+        let max = max_threads(pipe);
+        assert!(
+            threads <= max,
+            "Metal kernel {}: {threads} threads a threadgroup, the GPU allows {max}",
+            label()
+        );
         let g = MTLSize {
             width: groups[0],
             height: groups[1],
@@ -1693,15 +1712,20 @@ mod tests {
                 );
                 b.run();
                 check("attention", &y);
+                let union = match hd {
+                    64 => "fattn_union_64",
+                    128 => "fattn_union_128",
+                    _ => "fattn_union_256",
+                };
+                // A GPU that allows too few threads never runs it.
+                if !gpu.allows(union, 4 * hd) {
+                    continue;
+                }
                 let y = out();
                 let mut b = gpu.batch();
                 let pos0 = if use_sel { u32::MAX } else { pos as u32 };
                 b.call(
-                    match hd {
-                        64 => "fattn_union_64",
-                        128 => "fattn_union_128",
-                        _ => "fattn_union_256",
-                    },
+                    union,
                     &[
                         qb.at(0).into(),
                         kb.at(0).into(),

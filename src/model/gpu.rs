@@ -1739,15 +1739,15 @@ impl Model {
         let scale = 1.0 / (hd as f32).sqrt();
         let dummy = g.buf(4);
         let (sb, ob) = sel.as_ref().map_or((&dummy, &dummy), |(s, o)| (s, o));
-        if t >= 8 && nh == 8 * nkv && [64, 128, 256].contains(&hd) {
-            let name = match hd {
-                64 => "fattn_union_64",
-                128 => "fattn_union_128",
-                _ => "fattn_union_256",
-            };
+        let union = match hd {
+            64 => "fattn_union_64",
+            128 => "fattn_union_128",
+            _ => "fattn_union_256",
+        };
+        if t >= 8 && nh == 8 * nkv && [64, 128, 256].contains(&hd) && g.allows(union, 4 * hd) {
             let pos0 = if sel.is_some() { u32::MAX } else { pos as u32 };
             b.call(
-                name,
+                union,
                 &[
                     q.at(0).into(),
                     kw.at(0).into(),

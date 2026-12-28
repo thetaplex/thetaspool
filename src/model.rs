@@ -1062,12 +1062,18 @@ impl Model {
         let conv = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let state = c.lin_nv * c.lin_dv * c.lin_dk + conv * c.conv_k.saturating_sub(1);
         budget::Shape {
+            // The tokenizer and the GGUF metadata, loaded after the budget is
+            // set: 950 to 1,340 bytes a token (peak of `tokenize` with Gemma 4,
+            // gpt-oss, Qwen4 and Inkling 2 files).
+            once: c.vocab as u64 * 1350,
             fixed: (linear * state as u64 + short as u64) * 4,
             // Keys and values, and the indexer's raw and pooled keys.
             per_position: kv as u64 * 8 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
-            // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
-            // EAGLE-3 keeps 3 streams and `g` besides.
-            per_batch_token: (80 + 4 * self.eagle.is_some() as u64) * c.hidden as u64,
+            // Private memory on Linux (CPU), batches of 64 against 1,300:
+            // 90 (gpt-oss), 99 (Qwen4), 136 (Gemma 4) and 159 (Inkling 2)
+            // bytes of hidden size.
+            // EAGLE-3 keeps 3 streams and `g` of floats besides.
+            per_batch_token: (180 + 16 * self.eagle.is_some() as u64) * c.hidden as u64,
         }
     }
 

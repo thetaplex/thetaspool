@@ -22,6 +22,9 @@ pub const CALM: u32 = 20;
 /// What a model's requests take besides the experts, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
+    /// Allocated once, after the budget is set, whatever the sequences: the
+    /// tokenizer.
+    pub once: u64,
     /// State that any sequence holds, whatever its length.
     pub fixed: u64,
     /// State per position: attention keys, values and indexer keys.
@@ -33,7 +36,8 @@ pub struct Shape {
 impl Shape {
     /// For a sequence of `positions`, run in batches of up to `batch` tokens.
     pub fn need(&self, positions: usize, batch: usize) -> u64 {
-        self.fixed
+        self.once
+            + self.fixed
             + positions as u64 * self.per_position
             + batch.min(positions) as u64 * self.per_batch_token
     }
@@ -100,6 +104,7 @@ mod tests {
     #[test]
     fn short_requests_keep_the_budget_and_long_ones_give_up_the_excess() {
         let s = Shape {
+            once: 0,
             fixed: 0,
             per_position: 100_000,
             per_batch_token: 200_000,
@@ -115,6 +120,38 @@ mod tests {
         // The floor, and a budget below it.
         assert_eq!(limit(2 * G, 5 * G, u64::MAX, FLOOR), FLOOR);
         assert_eq!(limit(FLOOR / 2, 5 * G, 0, FLOOR), FLOOR / 2);
+    }
+
+    /// With `avail` bytes free and a trunk already locked (so not counted),
+    /// the experts that stay in RAM and all the bytes then held.
+    fn held(avail: u64, experts: u64, need: u64) -> (u64, u64) {
+        let base = avail - G / 2;
+        let cache = limit(base, need, u64::MAX, FLOOR).min(experts);
+        (cache, cache + need)
+    }
+
+    #[test]
+    fn a_model_near_the_ram_size_gives_up_experts_and_a_small_one_does_not() {
+        // A large vocabulary, 1,400 prompt tokens and 500 more of reply.
+        let s = Shape {
+            once: 262_144 * 1350,
+            fixed: 0,
+            per_position: 450_000,
+            per_batch_token: 160 * 2816,
+        };
+        let need = s.need(1900, 1400);
+        let avail = 14 * G;
+        // Experts 1.1 GB less than the free memory: they fit at the start, but
+        // not with the request, which takes about 1.8 GB.
+        let (cache, all) = held(avail, avail - G, need);
+        assert!(cache < avail - G, "{cache}");
+        assert!(all <= avail - G / 2 + ALLOWANCE, "{all}");
+        // Much smaller: every expert stays.
+        assert_eq!(held(avail, 8 * G, need).0, 8 * G);
+        // Much larger: the cache is what the request leaves.
+        let (cache, all) = held(avail, 40 * G, need);
+        assert_eq!(cache, avail - G / 2 - (need - ALLOWANCE));
+        assert!(all <= avail - G / 2 + ALLOWANCE, "{all}");
     }
 
     #[test]

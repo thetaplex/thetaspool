@@ -2044,14 +2044,25 @@ fn gemma_tokens() -> Vec<u32> {
     (0..17).map(|i| (i * 7 + 3) % G_VOCAB as u32).collect()
 }
 
+/// f16 keys and values move the logits of these random weights a little: one
+/// value that rounds the other way is enough for 3e-2 (ADR 45).
+fn near_f16(half: &[Vec<f32>], full: &[Vec<f32>]) {
+    for (a, b) in half.iter().flatten().zip(full.iter().flatten()) {
+        assert!((a - b).abs() < 0.1, "f16 {a}, f32 {b}");
+    }
+}
+
 #[test]
 fn gemma4_matches_a_plain_reference() {
     let dir = tmpdir("gemma-ref");
     let tokens = gemma_tokens();
     for fused in [true, false] {
         let (path, weights) = build_gemma(&dir, fused, false);
-        let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        let mut model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        let half = model.forward_all(&mut model.new_state(), &tokens).unwrap();
+        model.keep_f32_kv();
         let got = model.forward_all(&mut model.new_state(), &tokens).unwrap();
+        near_f16(&half, &got);
         let want = gemma_reference(&weights, &tokens);
         for (p, (got, want)) in got.iter().zip(&want).enumerate() {
             for (g, w) in got.iter().zip(want) {
@@ -2136,7 +2147,9 @@ fn gemma4_gpu_matches_cpu() {
     };
     for (swa_hd, full_hd) in [(256, 512), (G_HD, G_HD_FULL)] {
         let (path, _) = build_gemma_sized(&dir, true, false, swa_hd, full_hd);
-        let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        let mut cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        // Metal keeps f32 keys and values: compare like with like.
+        cpu.keep_f32_kv();
         for budget in [1 << 30, 1] {
             let gpu = Model::open(&path, None, budget, 2).unwrap();
             if gpu.backend() != "metal" {
@@ -2734,9 +2747,12 @@ fn inkling_matches_a_plain_reference() {
         let out = t.iter_mut().find(|t| t.0 == "output.weight").unwrap();
         out.2[I_VOCAB * I_D..].iter_mut().for_each(|v| *v *= 1e3);
     });
-    let model = Model::open(&path, None, 1 << 30, 2).unwrap();
+    let mut model = Model::open(&path, None, 1 << 30, 2).unwrap();
     // No GPU backend takes this model.
     assert_eq!(model.backend(), "cpu");
+    // The reference is f32. There is no f16 check here: these random weights
+    // turn one value that rounds the other way into 0.5 of a logit.
+    model.keep_f32_kv();
     let got = model.forward_all(&mut model.new_state(), &tokens).unwrap();
     let want = InklingRef(&weights).logits(&tokens);
     for (p, (got, want)) in got.iter().zip(&want).enumerate() {
@@ -2813,7 +2829,8 @@ fn inkling_batches_snapshots_rewinds_and_evicts() {
     }
     // A key and a value in each of the 16 slots: 8 layers, 4 of them twice more.
     let shape = model.memory_shape();
-    assert_eq!(shape.per_position, 16 * (I_KV * I_HD) as u64 * 8);
+    // 2 bytes a value on the CPU.
+    assert_eq!(shape.per_position, 16 * (I_KV * I_HD) as u64 * 4);
     assert_eq!(
         shape.fixed,
         16 * (I_CONV - 1) as u64 * 2 * (I_KV * I_HD + I_D) as u64 * 4

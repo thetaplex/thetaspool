@@ -8,6 +8,7 @@ use super::{
     split_fused, timed,
 };
 use crate::cuda::{Arg, Cuda, DevBuf, Glu};
+use crate::kv::Kv;
 use crate::store::Store;
 use rayon::prelude::*;
 use std::io;
@@ -1132,13 +1133,13 @@ impl Model {
         x: &DevBuf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
     ) -> (u64, u64) {
         let kvdim = self.kvdim();
         let (ks, _) = self.cuda_mm(g, &format!("{p}.attn_k.weight"), x, t);
-        let kp = kc.cuda_append(g, pos * kvdim, t * kvdim);
-        let vp = vc.cuda_append(g, pos * kvdim, t * kvdim);
+        let kp = kc.full_mut().cuda_append(g, pos * kvdim, t * kvdim);
+        let vp = vc.full_mut().cuda_append(g, pos * kvdim, t * kvdim);
         let vm = self.m(&format!("{p}.attn_v.weight"));
         let vw = g.weight(&vm).expect("checked in can_run_cuda");
         g.mm(
@@ -1210,8 +1211,8 @@ impl Model {
         x: &DevBuf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         idx_raw: &mut Vec<Vec<f32>>,
         idx_blocks: &mut Blocks,
         deferred: &mut Option<(DevBuf, usize)>,

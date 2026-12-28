@@ -80,6 +80,10 @@ pub(super) trait Ops {
     type A;
     /// Rows from the CPU.
     fn load(&mut self, rows: &[Vec<f32>]) -> Self::A;
+    /// [`Ops::load`] of rows the caller is done with.
+    fn take(&mut self, rows: Vec<Vec<f32>>) -> Self::A {
+        self.load(&rows)
+    }
     /// Rows to the CPU (on the GPU, waits for the work so far).
     fn read(&mut self, x: &Self::A) -> Vec<Vec<f32>>;
     /// `x` as it is here, whatever later ops write to it.
@@ -119,13 +123,16 @@ pub(super) trait Ops {
     /// long) if any.
     fn group_norm(&mut self, x: &Self::A, group: usize, w: Option<&[f32]>, eps: f32) -> Self::A {
         let mut rows = self.read(x);
-        for c in rows.iter_mut().flat_map(|r| r.chunks_mut(group)) {
-            super::rms(c, eps);
-            if let Some(w) = w {
-                c.iter_mut().zip(w).for_each(|(v, w)| *v *= w);
+        // Whole groups, at least `PIECE` values a part.
+        each_part(&mut rows, group * PIECE.div_ceil(group), |_, _, part| {
+            for c in part.chunks_mut(group) {
+                super::rms(c, eps);
+                if let Some(w) = w {
+                    c.iter_mut().zip(w).for_each(|(v, w)| *v *= w);
+                }
             }
-        }
-        self.load(&rows)
+        });
+        self.take(rows)
     }
     /// RoPE (NEOX order) over the whole of each `hd`-wide head, with base
     /// `theta`; pair `i`'s angle is divided by `factors[i]`. Row `t` is at
@@ -139,30 +146,61 @@ pub(super) trait Ops {
         factors: Option<&[f32]>,
     ) {
         let mut rows = self.read(x);
-        for (t, row) in rows.iter_mut().enumerate() {
-            let p = (pos + t) as f32;
-            let angles = rope_angles(hd, theta, p, factors);
+        each_part(&mut rows, usize::MAX, |t, _, row| {
+            let angles = rope_angles(hd, theta, (pos + t) as f32, factors);
             row.chunks_mut(hd).for_each(|h| rotate(h, &angles));
-        }
-        *x = self.load(&rows);
+        });
+        *x = self.take(rows);
     }
     /// `gelu(g) * u`.
     fn gated_gelu(&mut self, g: &Self::A, u: &Self::A) -> Self::A {
         let (mut g, u) = (self.read(g), self.read(u));
-        g.iter_mut()
-            .zip(&u)
-            .for_each(|(g, u)| Act::Gelu.apply(g, u));
-        self.load(&g)
+        each_part(&mut g, PIECE, |t, at, g| {
+            Act::Gelu.apply(g, &u[t][at..at + g.len()]);
+        });
+        self.take(g)
     }
     /// `x *= s`.
     fn scale(&mut self, x: &mut Self::A, s: f32) {
         let mut rows = self.read(x);
-        rows.iter_mut().flatten().for_each(|v| *v *= s);
-        *x = self.load(&rows);
+        each_part(&mut rows, usize::MAX, |_, _, r| {
+            r.iter_mut().for_each(|v| *v *= s)
+        });
+        *x = self.take(rows);
     }
     /// The top-k experts of each row by router `logits`, their outputs
     /// summed by routing weights (softmax over the chosen logits).
     fn moe(&mut self, layer: usize, x: &Self::A, logits: &Self::A, f: &Ffn) -> io::Result<Self::A>;
+}
+
+/// The fewest values worth a thread of their own in [`each_part`].
+const PIECE: usize = 512;
+
+/// `f(row, offset, part)` on parts of `piece` values of every row, on all
+/// threads when there are several. The parts do not depend on each other.
+pub(super) fn each_part(
+    rows: &mut [Vec<f32>],
+    piece: usize,
+    f: impl Fn(usize, usize, &mut [f32]) + Sync,
+) {
+    let mut parts: Vec<(usize, usize, &mut [f32])> = rows
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(t, r)| {
+            let piece = piece.min(r.len()).max(1);
+            r.chunks_mut(piece)
+                .enumerate()
+                .map(move |(i, p)| (t, i * piece, p))
+        })
+        .collect();
+    let one = |(t, at, p): &mut (usize, usize, &mut [f32])| f(*t, *at, p);
+    if parts.len() < 2 {
+        parts.iter_mut().for_each(one);
+    } else if team::engaged() {
+        team::for_each_chunk_mut(&mut parts, 1, |_, p| one(&mut p[0]));
+    } else {
+        parts.par_iter_mut().for_each(one);
+    }
 }
 
 /// Router: `logits` -> top-k routes, picked on the CPU.
@@ -392,6 +430,10 @@ impl Ops for CpuOps<'_> {
 
     fn read(&mut self, x: &Self::A) -> Vec<Vec<f32>> {
         x.clone()
+    }
+
+    fn take(&mut self, rows: Vec<Vec<f32>>) -> Self::A {
+        rows
     }
 
     fn norm(&mut self, x: &Self::A, w: &str) -> Self::A {
@@ -1258,5 +1300,34 @@ mod tests {
                 h.join().unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod each_part_tests {
+    use super::*;
+
+    #[test]
+    fn covers_every_value_once_at_its_offset() {
+        let mut rows: Vec<Vec<f32>> = [0, 1, 700, 2048, 3]
+            .map(|n| (0..n).map(|i| i as f32).collect())
+            .to_vec();
+        let want: Vec<Vec<f32>> = rows
+            .iter()
+            .enumerate()
+            .map(|(t, r)| r.iter().map(|v| v + (t * 10_000) as f32 + v).collect())
+            .collect();
+        for team in [false, true] {
+            let _team = team.then(crate::team::enter);
+            let mut got = rows.clone();
+            each_part(&mut got, PIECE, |t, at, part| {
+                for (i, v) in part.iter_mut().enumerate() {
+                    *v += (t * 10_000 + at + i) as f32;
+                }
+            });
+            assert_eq!(got, want);
+        }
+        rows.clear();
+        each_part(&mut rows, PIECE, |_, _, _| unreachable!("no rows"));
     }
 }

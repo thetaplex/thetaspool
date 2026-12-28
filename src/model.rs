@@ -300,9 +300,10 @@ fn refuse_gpu(name: &str, metal: bool) {
 /// `softcap * tanh(x / softcap)` on each value, when the cap is above 0.
 fn softcap(y: &mut [Vec<f32>], cap: f32) {
     if cap > 0.0 {
-        y.iter_mut()
-            .flatten()
-            .for_each(|v| *v = cap * (*v / cap).tanh());
+        // The whole output matrix's rows: worth all threads.
+        ops::each_part(y, 4096, |_, _, part| {
+            part.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+        });
     }
 }
 

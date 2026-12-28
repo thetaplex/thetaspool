@@ -316,18 +316,20 @@ impl Shared {
     /// false when every share is empty.
     fn steal(&self, own: &AtomicU64) -> bool {
         loop {
-            let left = |s: &&Share| {
-                let (lo, hi) = unpack(s.0.load(Ordering::Relaxed));
+            let left = |&(_, range): &(&Share, u64)| {
+                let (lo, hi) = unpack(range);
                 hi.saturating_sub(lo)
             };
-            let Some(from) = self.shares.iter().max_by_key(left) else {
+            // Each share is loaded once, so "empty" below is what was seen.
+            let seen = self.shares.iter().map(|s| (s, s.0.load(Ordering::Relaxed)));
+            let Some(largest) = seen.max_by_key(left) else {
                 return false;
             };
-            let range = from.0.load(Ordering::Relaxed);
-            let (lo, hi) = unpack(range);
-            if lo >= hi {
+            if left(&largest) == 0 {
                 return false;
             }
+            let (from, range) = largest;
+            let (lo, hi) = unpack(range);
             let mid = lo + (hi - lo) / 2;
             let kept = pack(lo, mid);
             if from

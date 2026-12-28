@@ -90,7 +90,7 @@ struct State {
     /// Copies of the layers' keys and values.
     mirrors: HashMap<usize, attention::Mirror>,
     /// Attention pipelines by head size, made on first use.
-    attention: Vec<(usize, attention::Tuned)>,
+    attention: Vec<(usize, Option<attention::Tuned>)>,
     /// The routed experts held in the GPU's memory.
     slots: experts::Slots,
     /// Inputs, activations and results of one submission, grown as needed.
@@ -859,12 +859,14 @@ impl Vulkan {
     }
 
     /// One submission of each of `ms` over its own rows of `xs`, listed in
-    /// `users`, as experts are run; for `examples/vkbench.rs`.
+    /// `users`, as experts are run; with one token each, by the one-token
+    /// kernel. For `examples/vkbench.rs`.
     #[doc(hidden)]
     pub fn matmul_users(&self, ms: &[QMatrix], xs: &[&[f32]], users: &[Vec<u32>]) -> Option<()> {
+        let tokens = users.iter().map(Vec::len).max().unwrap_or(0);
         let kernels = ms
             .iter()
-            .map(|m| self.kernel(m.ty, m.cols, m.data.len(), 2))
+            .map(|m| self.kernel(m.ty, m.cols, m.data.len(), tokens))
             .collect::<Option<Vec<_>>>()?;
         let mut st = self.st.lock().unwrap();
         let st = &mut *st;
@@ -1073,7 +1075,7 @@ impl Drop for Vulkan {
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
             let attention = self.st.get_mut().unwrap().attention.iter();
-            let attention = attention.map(|t| t.1.pipeline);
+            let attention = attention.filter_map(|t| t.1.map(|t| t.pipeline));
             let tuned = self.tuned.iter().filter_map(|t| t.get().copied().flatten());
             for p in tuned
                 .flat_map(|t| t.kernels.map(|k| k.pipeline))

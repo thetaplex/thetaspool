@@ -231,11 +231,18 @@ impl Vulkan {
         })
     }
 
-    /// The pipeline for head size `hd`, timed on the first call.
+    /// The pipeline for head size `hd`, timed on the first call. A failure is
+    /// kept too, so that it is not timed again.
     fn attention_tuned(&self, hd: usize) -> Option<Tuned> {
         if let Some(t) = self.st.lock().unwrap().attention.iter().find(|t| t.0 == hd) {
-            return Some(t.1);
+            return t.1;
         }
+        let tuned = self.tune_attention(hd);
+        self.st.lock().unwrap().attention.push((hd, tuned));
+        tuned
+    }
+
+    fn tune_attention(&self, hd: usize) -> Option<Tuned> {
         // Before the lock, which timing it takes too.
         let latency = if self.single { 0.0 } else { self.latency() };
         let mut st = self.st.lock().unwrap();
@@ -254,7 +261,6 @@ impl Vulkan {
         // Tests time nothing: the forced shape or the first.
         if self.single {
             tuned.pipeline = make(self.attention_shape.unwrap_or(SHAPES[0]))?;
-            st.attention.push((hd, tuned));
             return Some(tuned);
         }
         // gpt-oss's 8 query heads a key head, fewer of both.
@@ -312,7 +318,6 @@ impl Vulkan {
                 );
             }
         }
-        st.attention.push((hd, tuned));
         Some(tuned)
     }
 
@@ -370,7 +375,9 @@ impl Vulkan {
     fn force_attention(&mut self, shape: (u32, u32)) {
         self.attention_shape = Some(shape);
         for (_, t) in self.st.get_mut().unwrap().attention.drain(..) {
-            unsafe { self.device.destroy_pipeline(t.pipeline, None) };
+            if let Some(t) = t {
+                unsafe { self.device.destroy_pipeline(t.pipeline, None) };
+            }
         }
     }
 }

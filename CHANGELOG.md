@@ -17,7 +17,7 @@ All notable changes are recorded here. The format follows
 - Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which takes a reply token from 55 to 53 ms and a prompt from 66 to 70 tok/s (M3 Pro, 6 pairs). The text does not change.
 - Inkling 2 Mini on the CPU is faster: prompt 21.9 to 43.8 tok/s and reply 8.7 to 11.5 tok/s (M3 Pro, mean of 3 runs, a 1,474-token prompt and a 512-token reply). The reply wording can differ from earlier versions.
 - Q5_K, Q4_1, Q5_1 and IQ4_XS weights use 8-bit activations, as the other quantised types do (ADR 44). Greedy text of models with Q5_K tensors (Inkling 2 Mini, Qwen4 Flash) can differ.
-- The CPU keeps attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). Metal and CUDA keep f32.
+- The CPU and Metal keep attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). CUDA keeps f32.
 - On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
 - A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
 - A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.

@@ -20,7 +20,10 @@ f16, loses 15 ms a token when told to use f32 (58 against 43 ms, M3 Pro).
    is there, and a scalar path otherwise. There is no f32 copy of a cache.
 3. A value outside the f16 range is kept as the largest f16 of its sign.
    llama.cpp makes it infinity, which spoils every later token.
-4. Metal and CUDA keep f32: their kernels read and write the caches as f32.
+4. Metal keeps f16 too. Its kernels read it and keep their sums in f32. A
+   GPU pass computes new keys and values in f32, and a kernel narrows them
+   into the cache; the CPU draft blocks narrow on the CPU.
+   CUDA keeps f32: its kernels read and write the caches as f32.
    The type of a cache follows the backend, not the model.
 5. Recurrent state (DeltaNet, Inkling's short convolutions) stays f32, as
    llama.cpp's does: its rounding errors would add up from token to token.
@@ -30,8 +33,8 @@ f16, loses 15 ms a token when told to use f32 (58 against 43 ms, M3 Pro).
 
 ## Consequences
 
-- Attention state is half the size on the CPU.
-- CPU logits differ slightly from the f32 ones, and so can a reply's wording.
-  They also differ from the Metal ones.
-- Two element types in the attention code. A GPU backend that moves to f16
-  drops one of them.
+- Attention state is half the size on the CPU and Metal.
+- CPU and Metal logits differ slightly from the f32 ones, and so can a reply's
+  wording. The CPU's and Metal's still differ from each other: a sum that
+  differs in its last bits can round to another f16.
+- Two element types in the attention code, while CUDA keeps f32.

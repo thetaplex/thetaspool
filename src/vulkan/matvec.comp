@@ -68,11 +68,13 @@ uint byte_at(uint o) {
 // The 4-bit codes of 4 weights as values. By arithmetic: a constant table read
 // at a run-time index goes to memory on many drivers.
 #if defined(MXFP4)
-// E2M1 times 2; the block scale is halved to match. The magnitudes of codes 0
-// to 7 are the nibbles of the constant, bit 3 is the sign.
+// E2M1 times 2; the block scale is halved to match. A code is a tiny float,
+// so its bits go into an f32 (codes 0 and 1 are E2M1's subnormals), bit 3 is
+// the sign.
 vec4 values(uvec4 n) {
-    uvec4 size = (uvec4(0xC8643210u) >> (4u * (n & 7u))) & 15u;
-    return vec4(ivec4(size) * (1 - ivec4((n & 8u) >> 2)));
+    vec4 f = uintBitsToFloat(((n & 7u) << 22) + 0x3F800000u);
+    vec4 v = mix(f, f + f - 2.0, lessThan(n & 7u, uvec4(2u)));
+    return uintBitsToFloat(floatBitsToUint(v) ^ ((n & 8u) << 28));
 }
 #elif defined(IQ4NL)
 // -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 as

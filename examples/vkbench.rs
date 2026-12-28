@@ -25,6 +25,9 @@ fn main() {
                 .collect()
         })
         .collect();
+    // Weights of the expert cases, ordinary numbers in every type, enough for
+    // 96 matrices of 3072 x 3072 Q8_0.
+    let weights: &'static [u8] = vec![0x3c; 96 * 3072 * 3072 / 32 * 34].leak();
     let shapes = [1, 4, 16, 32, 64].map(|l| (l, 1)).into_iter();
     for (lanes, tile) in shapes.chain([1, 4, 16, 64].map(|l| (l, 4))) {
         let v = Vulkan::with_shape(lanes, tile).expect("no Vulkan");
@@ -80,14 +83,51 @@ fn main() {
                 );
             }
         }
+        // As the experts of a reply token: 4 of 32, gate, up and down, others
+        // each time so that no cache holds them.
+        for ty in types {
+            let (be, bb) = ty.block().unwrap();
+            let n = cols(ty);
+            let size = n * n / be * bb;
+            let ms: Vec<QMatrix> = weights
+                .chunks(size)
+                .take(96)
+                .map(|d| QMatrix::new(ty, n, n, d))
+                .collect();
+            let x = vec![0.5f32; n];
+            let users = vec![vec![0u32]; 12];
+            let mut next = 0;
+            let mut run = || {
+                let four: Vec<QMatrix> = (0..12).map(|i| ms[(next + i) % 96]).collect();
+                next = (next + 12) % 96;
+                v.matmul_users(&four, &[&x], &users).expect("gpu");
+            };
+            // The first runs copy the weights.
+            (0..8).for_each(|_| run());
+            let t0 = Instant::now();
+            let (mut best, mut k) = (f64::MAX, 0);
+            while k < 8 || t0.elapsed().as_secs_f64() < 0.5 {
+                let t = Instant::now();
+                run();
+                best = best.min(t.elapsed().as_secs_f64());
+                k += 1;
+            }
+            println!(
+                "lanes {lanes:<2} tile {tile} {:<6} experts 1 token {:7.1} GB/s {:7.1} GMAC/s {:8.2} ms",
+                format!("{ty:?}"),
+                (12 * size) as f64 / best / 1e9,
+                (12 * n * n) as f64 / best / 1e9,
+                best * 1e3
+            );
+        }
         // As the experts of a prompt: 32 matrices, each times its own rows of
         // 1,302 tokens, 160 on average and uneven.
         for ty in types {
             let (be, bb) = ty.block().unwrap();
             let (rows, cols) = (2048, cols(ty));
-            let data: &'static [u8] = vec![0x3c; 32 * rows * cols / be * bb].leak();
-            let ms: Vec<QMatrix> = data
+            let ms: Vec<QMatrix> = weights
                 .chunks(rows * cols / be * bb)
+                .take(32)
                 .map(|d| QMatrix::new(ty, rows, cols, d))
                 .collect();
             let users: Vec<Vec<u32>> = (0..ms.len())

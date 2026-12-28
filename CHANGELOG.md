@@ -22,6 +22,7 @@ All notable changes are recorded here. The format follows
 - With f16 keys and values, gpt-oss-20b on CUDA (Tesla T4, means of warm runs) reads a 1,302-token prompt at 723 tok/s where it read 719 and replies at 51.5 tok/s where it was 51.2, in 11.7 GB of graphics memory where it took 11.9. After a 6,514-token prompt: prompt 773 to 794 tok/s, reply 40.2 to 44.6 tok/s, attention state 653 to 326 MB.
 - gpt-oss prompts on CUDA run their MXFP4 expert products on larger tiles: 723 to 981 tok/s for the 1,302-token prompt and 794 to 1,100 tok/s for the 6,514-token one (Tesla T4). The text does not change.
 - On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
+- On x86-64, a prompt converts the f16 keys and values of one layer to f32 once, not once for every query, and the memory budget counts that copy. The text does not change. Speed not measured.
 - A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
 - A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
 - CPU replies are faster: each thread takes neighbouring work first (ADR 47). The text does not change.

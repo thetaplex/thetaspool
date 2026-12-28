@@ -1215,7 +1215,15 @@ impl Model {
                 v.reserve_total(positions * self.layer_kvdim(l));
             }
         }
-        let need = self.memory_shape().need(positions, batch.min(new)) + kept;
+        // Not state, so not in the shape: a CPU batch copies the keys and
+        // values of one layer at a time ([`attend::PACKED_BYTES`] a value).
+        let widest = (0..st.layers.len())
+            .filter(|&l| matches!(st.layers[l], LayerState::Attn { .. }))
+            .map(|l| self.layer_kvdim(l))
+            .max()
+            .unwrap_or(0);
+        let copy = (positions * widest * 2 * attend::PACKED_BYTES) as u64;
+        let need = self.memory_shape().need(positions, batch.min(new)) + copy + kept;
         self.experts.reserve(need);
         need
     }

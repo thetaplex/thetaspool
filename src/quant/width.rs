@@ -47,12 +47,13 @@ mod x86 {
         Float(GgmlType),
         /// The coarse pass of the split head.
         Coarse,
-        /// Attention scores of one or two query heads per KV head.
-        Transposed,
+        /// Attention scores of one or two query heads per KV head, on f16
+        /// rows (`true`: replies) or f32 ones (prompts).
+        Transposed(bool),
         /// Attention scores of more.
-        Dots,
+        Dots(bool),
         /// Attention value sums.
-        Values,
+        Values(bool),
     }
 
     const INTS: [GgmlType; 6] = [
@@ -63,7 +64,7 @@ mod x86 {
         GgmlType::Q4_0,
         GgmlType::IQ4NL,
     ];
-    const COUNT: usize = 2 * INTS.len() + 6;
+    const COUNT: usize = 2 * INTS.len() + 9;
 
     impl Kernel {
         /// None: the type has no 512-bit kernel.
@@ -76,9 +77,9 @@ mod x86 {
                 Self::Float(GgmlType::F32) => after + 1,
                 Self::Float(_) => return None,
                 Self::Coarse => after + 2,
-                Self::Transposed => after + 3,
-                Self::Dots => after + 4,
-                Self::Values => after + 5,
+                Self::Transposed(half) => after + 3 + half as usize,
+                Self::Dots(half) => after + 5 + half as usize,
+                Self::Values(half) => after + 7 + half as usize,
             })
         }
     }

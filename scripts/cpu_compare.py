@@ -1,9 +1,9 @@
-"""CPU comparison: ThetaSpool vs llama.cpp (and optionally a second ThetaSpool build).
+"""CPU comparison: ThetaSpool vs llama.cpp, a second ThetaSpool build, or both.
 
-    python scripts/cpu_compare.py --thetaspool PATH --llama PATH --model A.gguf [--model B.gguf]
-        [--n 32] [--pairs 2] [--cooldown 10] [--timeout 180] [--ts-threads N] [--llama-threads N]
-        [--budget-gb G] [--ts-baseline PATH] [--prompt TEXT | --prompt-tokens 40,500] [--seed N]
-        [--llama-repack off|on|both] [--warm] [--json PATH]
+    python scripts/cpu_compare.py --thetaspool PATH [--llama PATH] [--ts-baseline PATH]
+        --model A.gguf [--model B.gguf] [--n 32] [--pairs 2] [--cooldown 10] [--timeout 180]
+        [--ts-threads N] [--llama-threads N] [--llama-repack off|on|both] [--budget-gb G]
+        [--prompt TEXT | --prompt-tokens 40,500] [--seed N] [--warm] [--json PATH]
 
     python scripts/cpu_compare.py --self-test
 
@@ -13,6 +13,7 @@ exactly that prompt, and no other model, size or pair uses it. Every engine runs
 it writes --n reply tokens; a run that writes fewer is not ok. Before every run the file cache of
 all model files is dropped (cold start; `--warm` turns this off). Pairs alternate the engine order (ABBA with
 two engines, rotated with three or more), so drift in machine speed hits every engine evenly.
+Without --llama only the ThetaSpool builds run.
 Without --ts-threads or --llama-threads an engine chooses its own thread count.
 A `--model` given more than once is compared in turn. For split GGUF files, pass the first shard.
 
@@ -661,7 +662,7 @@ def print_report(results, outputs, groups, args, engines, llama_names):
         for engine in engines:
             print(f"{engine:<14}{fmt(mean_ok(grp, engine, 'prompt_tps')):>14}"
                   f"{fmt(mean_ok(grp, engine, 'reply_tps')):>14}{fmt_clock(mean_clock(grp, engine)):>8}")
-        for metric, label in (("prompt_tps", "prompt"), ("reply_tps", "reply")):
+        for metric, label in (("prompt_tps", "prompt"), ("reply_tps", "reply")) if llama_names else ():
             ref = faster_llama(grp, llama_names, metric)
             ts = mean_ok(grp, "thetaspool", metric)
             ll = mean_ok(grp, ref, metric)
@@ -872,6 +873,16 @@ def self_test():
     assert metric_verdict(group, 2, "prompt_tps", "thetaspool", "llama-repack") == "MIXED"
     assert metric_verdict(group, 2, "reply_tps", "thetaspool", "llama") == "LOSS"
 
+    # Without llama.cpp the report has the builds only.
+    group = [rec("thetaspool", 1, 3.0, 4.0), rec("baseline", 1, 2.0, 5.0)]
+    report = argparse.Namespace(pairs=1, n=32)
+    for names, expected in (([], False), (["llama"], True)):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            print_report(group, {}, [("m", 40)], report, names + ["thetaspool", "baseline"], names)
+        assert ("llama" in buf.getvalue()) is expected, buf.getvalue()
+        assert "prompt ratio thetaspool/baseline: 1.500x" in buf.getvalue(), buf.getvalue()
+
     # Engine order: ABBA with two engines, rotation with three or more.
     two = ["llama", "thetaspool"]
     assert engine_order(two, 1) == two and engine_order(two, 2) == two[::-1]
@@ -928,7 +939,7 @@ def parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true", help="check the parsing and verdict logic, then exit")
     ap.add_argument("--thetaspool", help="ThetaSpool executable")
-    ap.add_argument("--llama", help="llama.cpp llama-completion executable")
+    ap.add_argument("--llama", help="llama.cpp llama-completion executable (default: not run)")
     ap.add_argument("--model", action="append", help="GGUF file (repeatable; first shard for split files)")
     ap.add_argument("--n", type=int, default=32, help="reply tokens (default 32)")
     ap.add_argument("--pairs", type=int, default=2)
@@ -959,8 +970,10 @@ def main(argv=None):
         self_test()
         print("self-test ok")
         return 0
-    if not args.thetaspool or not args.llama or not args.model:
-        sys.exit("error: --thetaspool, --llama and at least one --model are required")
+    if not args.thetaspool or not args.model:
+        sys.exit("error: --thetaspool and at least one --model are required")
+    if not args.llama and (args.llama_threads is not None or args.llama_repack != "off"):
+        sys.exit("error: --llama-threads and --llama-repack need --llama")
     for m in args.model:
         if not pathlib.Path(m).is_file():
             sys.exit(f"error: model file not found: {m}")
@@ -983,7 +996,7 @@ def main(argv=None):
     names = [pathlib.Path(m).name for m in args.model]
     if len(set(names)) != len(names):
         sys.exit("error: --model file names must be unique (prompts and results are keyed by file name)")
-    llama_names = LLAMA_MODES[args.llama_repack]
+    llama_names = LLAMA_MODES[args.llama_repack] if args.llama else []
     engines = llama_names + ["thetaspool"] + (["baseline"] if args.ts_baseline else [])
     if args.prompt is not None:
         sizes, seed, plan = [None], None, {}

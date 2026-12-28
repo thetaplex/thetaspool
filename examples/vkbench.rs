@@ -80,5 +80,40 @@ fn main() {
                 );
             }
         }
+        // As the experts of a prompt: 32 matrices, each times its own rows of
+        // 1,302 tokens, 160 on average and uneven.
+        for ty in types {
+            let (be, bb) = ty.block().unwrap();
+            let (rows, cols) = (2048, cols(ty));
+            let data: &'static [u8] = vec![0x3c; 32 * rows * cols / be * bb].leak();
+            let ms: Vec<QMatrix> = data
+                .chunks(rows * cols / be * bb)
+                .map(|d| QMatrix::new(ty, rows, cols, d))
+                .collect();
+            let users: Vec<Vec<u32>> = (0..ms.len())
+                .map(|m| {
+                    let n = 40 + (m * 97) % 241;
+                    (0..n).map(|i| ((i * 131 + m * 7) % 1302) as u32).collect()
+                })
+                .collect();
+            let x = vec![0.5f32; cols];
+            let xs = vec![x.as_slice(); 1302];
+            let run = || v.matmul_users(&ms, &xs, &users).expect("gpu");
+            run();
+            let best = (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    run();
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min);
+            let pairs: usize = users.iter().map(Vec::len).sum();
+            println!(
+                "lanes {lanes:<2} tile {tile} {:<6} experts {:7.1} GMAC/s {:8.2} ms",
+                format!("{ty:?}"),
+                (pairs * rows * cols) as f64 / best / 1e9,
+                best * 1e3
+            );
+        }
     }
 }

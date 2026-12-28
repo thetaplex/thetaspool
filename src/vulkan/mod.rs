@@ -32,7 +32,7 @@ const NT: usize = 8;
 const WG: usize = 64;
 /// Bytes past each weight matrix, so the shader's unaligned word reads at the
 /// end of a row stay inside the buffer.
-const PAD: usize = 16;
+const PAD: usize = 32;
 /// Push constant bytes: the most any shader has, 9 words.
 const PUSH: usize = 36;
 /// No index list, or no bias (`NONE` in the shaders).
@@ -808,7 +808,7 @@ impl Vulkan {
 
     /// `data` in a new buffer in the GPU's memory, if the budget has room.
     fn upload(&self, st: &mut State, data: &[u8]) -> Option<Buf> {
-        let size = (data.len() + PAD).next_multiple_of(4);
+        let size = (data.len() + PAD).next_multiple_of(16);
         if st.weight_bytes + st.slots.bytes() + size > self.budget {
             return None;
         }
@@ -852,6 +852,24 @@ impl Vulkan {
         self.matmul_each(std::slice::from_ref(m), xs)?.pop()
     }
 
+    /// One submission of each of `ms` over its own rows of `xs`, listed in
+    /// `users`, as experts are run; for `examples/vkbench.rs`.
+    #[doc(hidden)]
+    pub fn matmul_users(&self, ms: &[QMatrix], xs: &[&[f32]], users: &[Vec<u32>]) -> Option<()> {
+        let kernels = ms
+            .iter()
+            .map(|m| self.kernel(m.ty, m.cols, m.data.len(), 2))
+            .collect::<Option<Vec<_>>>()?;
+        let mut st = self.st.lock().unwrap();
+        let st = &mut *st;
+        let jobs = ms
+            .iter()
+            .zip(kernels)
+            .map(|(m, k)| Some((k, self.weights(st, m)?)))
+            .collect::<Option<Vec<_>>>()?;
+        self.products(st, ms, &jobs, xs, Some(users)).map(drop)
+    }
+
     /// [`Self::matmul`] of the same `xs` by each of `ms`, in one submission;
     /// None unless all of them can run here.
     pub fn matmul_each(
@@ -886,7 +904,7 @@ impl Vulkan {
             .zip(kernels)
             .map(|(m, k)| Some((k, self.weights(st, m)?)))
             .collect::<Option<Vec<_>>>()?;
-        let y = timed(". vk matmul", || self.products(st, ms, &jobs, xs))?;
+        let y = timed(". vk matmul", || self.products(st, ms, &jobs, xs, None))?;
         let mut y = y.as_slice();
         Some(
             ms.iter()
@@ -907,15 +925,19 @@ impl Vulkan {
         ms: &[QMatrix],
         jobs: &[(Kernel, vk::DescriptorSet)],
         xs: &[impl AsRef<[f32]>],
+        users: Option<&[Vec<u32>]>,
     ) -> Option<Vec<f32>> {
         let (ntok, cols) = (xs.len(), ms[0].cols);
         let xn = ntok * cols;
-        let yn: usize = ms.iter().map(|m| ntok * m.rows).sum();
-        if (xn + yn) * 4 > self.max_range {
+        let count = |i: usize| users.map_or(ntok, |u| u[i].len());
+        let yn: usize = ms.iter().enumerate().map(|(i, m)| count(i) * m.rows).sum();
+        // The index lists go after x, the results after them.
+        let input = xn + users.map_or(0, |u| u.iter().map(Vec::len).sum());
+        if (input + yn) * 4 > self.max_range {
             return None;
         }
-        let (up, _, upp) = self.grow(&mut st.up, xn * 4, Kind::Up)?;
-        let (work, set, _) = self.grow(&mut st.work, (xn + yn) * 4, Kind::Local)?;
+        let (up, _, upp) = self.grow(&mut st.up, input * 4, Kind::Up)?;
+        let (work, set, _) = self.grow(&mut st.work, (input + yn) * 4, Kind::Local)?;
         let (down, _, downp) = self.grow(&mut st.down, yn * 4, Kind::Down)?;
         for (t, v) in xs.iter().enumerate() {
             let v = v.as_ref();
@@ -923,32 +945,37 @@ impl Vulkan {
             let at = unsafe { upp.cast::<f32>().add(t * cols) };
             unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), at, cols) };
         }
+        for (at, &row) in (xn..).zip(users.into_iter().flatten().flatten()) {
+            unsafe { upp.cast::<u32>().add(at).write(row) };
+        }
         let ok = self
             .submit(|_| {
-                self.copy(up, 0, work, 0, xn * 4);
+                self.copy(up, 0, work, 0, input * 4);
                 self.barrier();
                 self.bind(1, set);
-                let mut y_off = xn;
-                for (m, &(kernel, w)) in ms.iter().zip(jobs) {
+                let (mut y_off, mut idx_off) = (input, xn);
+                for (i, (m, &(kernel, w))) in ms.iter().zip(jobs).enumerate() {
+                    let n = count(i);
                     let push = [
                         0,
                         m.rows,
                         cols,
                         m.row_bytes(),
-                        ntok,
+                        n,
                         0,
-                        NONE as usize,
+                        users.map_or(NONE as usize, |_| idx_off),
                         y_off,
                         m.rows,
                     ]
                     .map(|v| v as u32);
                     self.bind(0, w);
                     let x = kernel.threads(m.rows);
-                    self.dispatch(kernel.pipeline, &push, x, ntok.div_ceil(kernel.nt));
-                    y_off += ntok * m.rows;
+                    self.dispatch(kernel.pipeline, &push, x, n.div_ceil(kernel.nt));
+                    y_off += n * m.rows;
+                    idx_off += n;
                 }
                 self.barrier();
-                self.copy(work, xn * 4, down, 0, yn * 4);
+                self.copy(work, input * 4, down, 0, yn * 4);
             })
             .and_then(|()| self.wait());
         if let Err(e) = ok {

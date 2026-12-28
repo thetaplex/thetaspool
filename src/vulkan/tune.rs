@@ -42,8 +42,12 @@ const SHAPES: [&[(u32, u32)]; 2] = [
     &[(1, 1), (4, 1), (16, 1)],
     &[(1, 1), (1, 4), (4, 4), (16, 4)],
 ];
-/// Tokens of the timing runs.
-const TOKENS: [usize; 2] = [1, 16];
+/// Tokens whose rows the timing run for more than one token picks from: more
+/// than a GPU's cache holds.
+const POOL: usize = 512;
+/// How many of them each matrix takes, as experts do: uneven, not multiples of
+/// a workgroup's tokens, from all over.
+const USERS: [usize; MATRICES] = [29, 67, 165, 379];
 /// The timed matrices: together more than a CPU's inner caches hold.
 const MATRICES: usize = 4;
 const ROWS: usize = 1024;
@@ -149,7 +153,7 @@ impl Vulkan {
         let mut bufs = vec![];
         let timing = (|| {
             for m in &ms {
-                let bytes = (m.data.len() + super::PAD).next_multiple_of(4);
+                let bytes = (m.data.len() + super::PAD).next_multiple_of(16);
                 let b = self.alloc(bytes, Kind::Local).map_err(|e| e.to_string())?;
                 bufs.push(b);
                 let b = &bufs[bufs.len() - 1];
@@ -159,8 +163,19 @@ impl Vulkan {
             let mut kernels = [None; 2];
             let (mut gpu, mut cpu) = ([0.0; 2], [0.0; 2]);
             for class in 0..2 {
-                let xs = vec![vec![0.5f32; COLS]; TOKENS[class]];
-                let amount = (MATRICES * size * TOKENS[class]) as f64;
+                // One token: the matrices times it. More: each times its own
+                // rows of the pool, as the experts of a prompt.
+                let xs = vec![vec![0.5f32; COLS]; [1, POOL][class]];
+                let users: Vec<Vec<u32>> = USERS
+                    .iter()
+                    .enumerate()
+                    .map(|(m, &n)| (0..n).map(|i| ((i * 131 + m * 7) % POOL) as u32).collect())
+                    .collect();
+                let users = (class == 1).then_some(users.as_slice());
+                // Matrix and token pairs: on the CPU 16 tokens stand for more.
+                let cpu_xs = &xs[..[1, 16][class]];
+                let pairs = users.map_or(MATRICES, |u| u.iter().map(Vec::len).sum());
+                let amount = (size * pairs) as f64;
                 let shapes = match &self.forced[class] {
                     Some(s) => std::slice::from_ref(s),
                     None => SHAPES[class],
@@ -170,7 +185,7 @@ impl Vulkan {
                     let k = self.kernel_of(type_, shape, class == 0)?;
                     let time = best(|| {
                         let jobs: Vec<_> = sets.iter().map(|&s| (k, s)).collect();
-                        self.products(st, &ms, &jobs, &xs).map(drop)
+                        self.products(st, &ms, &jobs, &xs, users).map(drop)
                     });
                     match (time, fastest) {
                         (Some(t), Some((least, _))) if t < least => {
@@ -186,11 +201,12 @@ impl Vulkan {
                 gpu[class] = (time - latency).max(time / 10.0) / amount;
                 let on_cpu = best(|| {
                     for m in &ms {
-                        std::hint::black_box(m.matmul(&xs));
+                        std::hint::black_box(m.matmul(cpu_xs));
                     }
                     Some(())
                 });
-                cpu[class] = on_cpu.expect("the CPU runs it") / amount;
+                cpu[class] =
+                    on_cpu.expect("the CPU runs it") / (MATRICES * size * cpu_xs.len()) as f64;
             }
             let [Some(one), Some(many)] = kernels else {
                 unreachable!("both classes were timed")
@@ -208,8 +224,8 @@ impl Vulkan {
         if std::env::var_os("THETASPOOL_PROFILE").is_some() {
             for (class, k) in t.kernels.iter().enumerate() {
                 eprintln!(
-                    "vulkan: {ty:?}, {} tokens: lanes {} tile {}, {:.1} GB/s, CPU {:.1} GB/s",
-                    TOKENS[class],
+                    "vulkan: {ty:?}, {}: lanes {} tile {}, {:.1} GB/s, CPU {:.1} GB/s",
+                    ["1 token", "more tokens"][class],
                     k.lanes,
                     k.tile,
                     1e-9 / t.gpu[class],

@@ -178,7 +178,7 @@ const QR: usize = 2;
 /// more than a draft.
 const PROMPT_USERS: usize = 17 * 8;
 
-const OPS: [&str; 36] = [
+const OPS: [&str; 37] = [
     "dn_conv_long",
     "dn_gates",
     "dn_rec_tile",
@@ -195,6 +195,7 @@ const OPS: [&str; 36] = [
     "dn_rec",
     "dn_out",
     "norm_rope",
+    "kv_half",
     "index_score",
     "index_select",
     "attention",
@@ -738,6 +739,7 @@ impl Cuda {
                     .then_some([
                         "mmq_q8_0_t2",
                         "mmq_q4_k_t128",
+                        "mmq_mxfp4_t128",
                         "mm_bf16_h",
                         "mm_bf16_b",
                         "mm_q8_0_b",
@@ -1485,6 +1487,17 @@ impl Cuda {
         );
     }
 
+    /// `n` f32 keys at `k` and as many values at `v` into their f16 caches at
+    /// `kc` and `vc`.
+    pub fn kv_half(&self, [k, kc, v, vc]: [u64; 4], n: usize) {
+        self.launch(
+            "kv_half",
+            [n.div_ceil(256), 1, 1],
+            256,
+            &[k.into(), kc.into(), v.into(), vc.into(), n.into()],
+        );
+    }
+
     /// Run kernel `name` on `grid` blocks of `block` threads.
     pub fn launch(&self, name: &str, grid: [usize; 3], block: usize, args: &[Arg]) {
         if grid.contains(&0) {
@@ -1629,7 +1642,7 @@ impl Cuda {
                 && rows > 64
                 && rows.div_ceil(128) * most.div_ceil(64) * nmat >= self.sms;
             // And 128 users a block, past 64 of them.
-            let long = m.ty == GgmlType::Q4K && most > 64;
+            let long = matches!(m.ty, GgmlType::Q4K | GgmlType::MXFP4) && most > 64;
             let (few, nt, nr) = if tiled && self.tensor {
                 let t = match (wide, long) {
                     (true, _) => "_t2",
@@ -2688,6 +2701,286 @@ mod tests {
         }
     }
 
+    /// `x` as a cache holds it, and `x` set to the values so kept.
+    fn halves(x: &mut [f32]) -> Vec<crate::kv::Half> {
+        let h: Vec<_> = x.iter().map(|&v| crate::kv::Half::new(v)).collect();
+        x.iter_mut()
+            .zip(&h)
+            .for_each(|(x, h)| *x = crate::quant::f16_to_f32(h.0));
+        h
+    }
+
+    /// Keys past f16's range where the queries are 0 (dimension 1), and values
+    /// past it (dimension 2): an infinity would give NaN.
+    fn past_f16_range(q: &mut [f32], k: &mut [f32], v: &mut [f32], hd: usize) {
+        q.chunks_mut(hd).for_each(|r| r[1] = 0.0);
+        k.chunks_mut(hd)
+            .enumerate()
+            .for_each(|(i, r)| r[1] = if i % 3 == 0 { -1e9 } else { 1e9 });
+        v.chunks_mut(hd).for_each(|r| r[2] = 1e9);
+    }
+
+    /// The GPU's f32 to f16 against `Half::new`, bit for bit: every finite
+    /// f16, the midpoints between them, and what is out of range or no number.
+    #[test]
+    fn kv_half_matches_the_cpu_narrowing() {
+        use super::*;
+        use crate::kv::Half;
+        use crate::quant::f16_to_f32;
+        let Some(g) = Cuda::new(1 << 20, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let mut x: Vec<f32> = (0..0x7bffu16)
+            .flat_map(|h| {
+                let (a, b) = (f16_to_f32(h), f16_to_f32(h + 1));
+                let mid = (a + b) / 2.0;
+                let around = [mid.to_bits() - 1, mid.to_bits(), mid.to_bits() + 1];
+                [a, -a]
+                    .into_iter()
+                    .chain(around.map(f32::from_bits))
+                    .chain([-mid])
+            })
+            .collect();
+        x.extend([65504.0, 65520.0, -65520.0, 1e9, -1e9, f32::INFINITY]);
+        x.extend([f32::NEG_INFINITY, f32::NAN, -f32::NAN, -0.0, 1e-40, -1e-9]);
+        // Two caches from one launch, the second in reverse.
+        let back: Vec<f32> = x.iter().rev().copied().collect();
+        let n = x.len();
+        let (a, b) = (g.upload(&x), g.upload(&back));
+        let (ha, hb) = (g.buf(n * 2), g.buf(n * 2));
+        g.kv_half([a.ptr(), ha.ptr(), b.ptr(), hb.ptr()], n);
+        for (from, to) in [(&x, &ha), (&back, &hb)] {
+            let mut got = vec![0u8; n * 2];
+            g.read_into(to.ptr(), &mut got);
+            for (&v, got) in from.iter().zip(got.chunks_exact(2)) {
+                let got = u16::from_le_bytes([got[0], got[1]]);
+                assert_eq!(got, Half::new(v).0, "{v:e}");
+            }
+        }
+    }
+
+    /// Both copies of an f16 cache: CPU appends go up, GPU appends come back,
+    /// and truncation and growth past a buffer keep what is before.
+    #[test]
+    fn f16_store_syncs_both_ways() {
+        use super::*;
+        use crate::kv::Half;
+        use crate::store::Store;
+        let Some(g) = Cuda::new(1 << 20, None, 0).map(Arc::new) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let (mut k, mut v) = (Store::<Half>::default(), Store::<Half>::default());
+        let (mut want_k, mut want_v) = (Vec::<Half>::new(), Vec::<Half>::new());
+        // (values to keep, values to add, on the GPU): odd lengths, a
+        // truncation on each side, and past the first 1024.
+        for (i, &(keep, add, gpu)) in [
+            (0, 7, false),
+            (7, 5, true),
+            (9, 3, false),
+            (12, 1001, true),
+            (600, 2001, true),
+            (2500, 3000, false),
+            (3, 9000, true),
+            (9003, 1, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x: Vec<f32> = (0..add).map(|j| (i * 10000 + j) as f32 / 8.0).collect();
+            let y: Vec<f32> = x.iter().map(|x| -x).collect();
+            want_k.truncate(keep);
+            want_v.truncate(keep);
+            want_k.extend(x.iter().map(|&x| Half::new(x)));
+            want_v.extend(y.iter().map(|&y| Half::new(y)));
+            if gpu {
+                let (kp, vp) = (k.cuda_append(&g, keep, add), v.cuda_append(&g, keep, add));
+                let (a, b) = (g.upload(&x), g.upload(&y));
+                let at = 2 * keep as u64;
+                g.kv_half([a.ptr(), kp + at, b.ptr(), vp + at], add);
+            } else {
+                for (s, want) in [(&mut k, &want_k), (&mut v, &want_v)] {
+                    s.truncate(keep);
+                    s.extend_from_slice(&want[keep..]);
+                }
+            }
+            // The GPU's copy, then the CPU's (which downloads what is new).
+            // Every other round reads only the GPU's, so RAM stays stale.
+            for (s, want) in [(&mut k, &want_k), (&mut v, &want_v)] {
+                let p = s.cuda(&g);
+                let mut got = vec![0u8; want.len() * 2];
+                g.read_into(p, &mut got);
+                let got: Vec<Half> = got
+                    .chunks_exact(2)
+                    .map(|b| Half(u16::from_le_bytes([b[0], b[1]])))
+                    .collect();
+                assert_eq!(&got, want, "GPU, step {i}");
+                if i % 2 == 0 {
+                    assert_eq!(&s[..], &want[..], "CPU, step {i}");
+                }
+            }
+        }
+        assert_eq!(&k.clone()[..], &want_k[..]);
+        assert_eq!(&v[..], &want_v[..]);
+    }
+
+    /// The kernels without tensor cores (`attn`, `attention`, `attention4`,
+    /// and the split ones) against float64 over the same f16 values.
+    #[test]
+    fn f16_attention_matches_float64() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0) else {
+            eprintln!("no CUDA GPU; skipped");
+            return;
+        };
+        let mut seed = 11u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(48271) % 0x7fff_ffff;
+            (seed % 2001) as f32 / 1000.0 - 1.0
+        };
+        let (nh, nkv) = (8usize, 2usize);
+        // A head size that is no multiple of 8, and the largest.
+        for (hd, t, pos) in [(36usize, 3usize, 700usize), (64, 5, 0), (256, 2, 300)] {
+            let n = pos + t;
+            let mut q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * 3.0).collect();
+            let mut k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
+            let mut v: Vec<f32> = (0..n * nkv * hd).map(|_| rand() * 4.0).collect();
+            past_f16_range(&mut q, &mut k, &mut v, hd);
+            // Values in f16's subnormal range.
+            v.chunks_mut(hd).for_each(|r| r[3] *= 1e-5);
+            let (kh, vh) = (halves(&mut k), halves(&mut v));
+            let gate: Vec<f32> = (0..t * nh * 2 * hd).map(|_| rand()).collect();
+            let sinks: Vec<f32> = (0..nh).map(|h| h as f32 / 4.0).collect();
+            let (qb, kb, vb) = (g.upload(&q), g.upload(&kh), g.upload(&vh));
+            let (gb, sb) = (g.upload(&gate), g.upload(&sinks));
+            let scale = 1.0 / (hd as f32).sqrt();
+            let block = hd.next_multiple_of(32);
+            let check = |name: &str, out: &DevBuf, window: usize, sink: bool, gated: bool| {
+                let out = g.read(out.ptr(), t * nh * hd);
+                for ti in 0..t {
+                    let end = pos + ti + 1;
+                    let lo = if window > 0 {
+                        end.saturating_sub(window)
+                    } else {
+                        0
+                    };
+                    for h in 0..nh {
+                        let kvh = h / (nh / nkv);
+                        let qr = &q[(ti * nh + h) * hd..][..hd];
+                        let s: Vec<f64> = (lo..end)
+                            .map(|j| {
+                                let kr = &k[(j * nkv + kvh) * hd..][..hd];
+                                let dot: f64 = qr
+                                    .iter()
+                                    .zip(kr)
+                                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                    .sum();
+                                dot * f64::from(scale)
+                            })
+                            .collect();
+                        let sink = if sink {
+                            f64::from(sinks[h])
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        let top = s.iter().copied().fold(sink, f64::max);
+                        let total: f64 =
+                            (sink - top).exp() + s.iter().map(|s| (s - top).exp()).sum::<f64>();
+                        for d in 0..hd {
+                            let mut want: f64 = (lo..end)
+                                .zip(&s)
+                                .map(|(j, s)| {
+                                    (s - top).exp() / total * f64::from(v[(j * nkv + kvh) * hd + d])
+                                })
+                                .sum();
+                            if gated {
+                                let gt = f64::from(gate[ti * nh * 2 * hd + h * 2 * hd + hd + d]);
+                                want /= 1.0 + (-gt).exp();
+                            }
+                            let got = f64::from(out[(ti * nh + h) * hd + d]);
+                            let size = match d {
+                                2 => 65504.0,
+                                3 => 4e-5,
+                                _ => 4.0,
+                            };
+                            assert!(
+                                (got - want).abs() < 2e-3 * size,
+                                "{name} hd {hd} t {ti} head {h} dim {d}: {got} != {want}"
+                            );
+                        }
+                    }
+                }
+            };
+            for (window, sink) in [(0usize, false), (128, true)] {
+                let out = g.scratch(t * nh * hd * 4);
+                g.launch(
+                    "attn",
+                    [nh, t, 1],
+                    block,
+                    &[
+                        (&qb).into(),
+                        (&kb).into(),
+                        (&vb).into(),
+                        (&out).into(),
+                        (&sb).into(),
+                        hd.into(),
+                        nh.into(),
+                        nkv.into(),
+                        pos.into(),
+                        window.into(),
+                        u32::from(sink).into(),
+                        scale.into(),
+                    ],
+                );
+                check("attn", &out, window, sink, false);
+            }
+            let args = |out: &DevBuf| -> Vec<Arg> {
+                vec![
+                    (&qb).into(),
+                    (&kb).into(),
+                    (&vb).into(),
+                    (&gb).into(),
+                    out.into(),
+                    0u64.into(),
+                    0u64.into(),
+                    hd.into(),
+                    nh.into(),
+                    nkv.into(),
+                    pos.into(),
+                    0u32.into(),
+                    scale.into(),
+                ]
+            };
+            for (name, heads) in [("attention", nh), ("attention4", nh / 4)] {
+                let out = g.scratch(t * nh * hd * 4);
+                g.launch(name, [heads, t, 1], 2 * block, &args(&out));
+                check(name, &out, 0, false, true);
+            }
+            const KEYS: usize = 128;
+            let parts = n.div_ceil(KEYS);
+            let part = g.scratch(t * nh * parts * (hd + 2) * 4);
+            let out = g.scratch(t * nh * hd * 4);
+            let mut a = args(&part);
+            a.push(KEYS.into());
+            g.launch("attention_part", [nh / 2, t, parts], 2 * block, &a);
+            g.launch(
+                "attention_join",
+                [nh, t, 1],
+                block,
+                &[
+                    (&part).into(),
+                    (&gb).into(),
+                    (&out).into(),
+                    hd.into(),
+                    nh.into(),
+                    parts.into(),
+                ],
+            );
+            check("attention_part", &out, 0, false, true);
+        }
+    }
+
     #[test]
     fn half_attention_matches_float64() {
         use super::*;
@@ -2711,11 +3004,13 @@ mod tests {
             (256, 50, 200, 3.0, true),
         ] {
             let n = pos + t;
-            let q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * size).collect();
-            let k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
-            let v: Vec<f32> = (0..n * nkv * hd)
+            let mut q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * size).collect();
+            let mut k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
+            let mut v: Vec<f32> = (0..n * nkv * hd)
                 .map(|i| rand() * (1 + i % 7) as f32)
                 .collect();
+            past_f16_range(&mut q, &mut k, &mut v, hd);
+            let (kh, vh) = (halves(&mut k), halves(&mut v));
             let gate: Vec<f32> = (0..t * nh * 2 * hd).map(|_| rand()).collect();
             // Selected keys: some chunks none, every token its own.
             let lists: Vec<Vec<u32>> = (0..t)
@@ -2729,7 +3024,7 @@ mod tests {
                     (0..=last).filter(keep).collect()
                 })
                 .collect();
-            let (qb, kb, vb, gb) = (g.upload(&q), g.upload(&k), g.upload(&v), g.upload(&gate));
+            let (qb, kb, vb, gb) = (g.upload(&q), g.upload(&kh), g.upload(&vh), g.upload(&gate));
             let out = g.scratch(t * nh * hd * 4);
             let words = n.div_ceil(32);
             let mask = select.then(|| {
@@ -2805,7 +3100,8 @@ mod tests {
                         let want = want / (1.0 + (-gt).exp());
                         let got = f64::from(out[(ti * nh + h) * hd + d]);
                         // Of the largest value size there is.
-                        worst = worst.max((got - want).abs() / 7.0);
+                        let size = if d == 2 { 65504.0 } else { 7.0 };
+                        worst = worst.max((got - want).abs() / size);
                     }
                 }
             }
@@ -2847,19 +3143,22 @@ mod tests {
                 (16, 700),
             ] {
                 let n = pos + t;
-                let q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * 4.0).collect();
-                let k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
+                let mut q: Vec<f32> = (0..t * nh * hd).map(|_| rand() * 4.0).collect();
+                let mut k: Vec<f32> = (0..n * nkv * hd).map(|_| rand()).collect();
                 // A spike of its own in each key's value, so that one key too
                 // many or too few shows.
-                let v: Vec<f32> = (0..n * nkv * hd)
+                let mut v: Vec<f32> = (0..n * nkv * hd)
                     .map(|i| {
                         let spike = i % hd == i / (nkv * hd) % hd;
                         1.0 + 0.5 * rand() + if spike { 100.0 } else { 0.0 }
                     })
                     .collect();
+                past_f16_range(&mut q, &mut k, &mut v, hd);
+                let (kh, vh) = (halves(&mut k), halves(&mut v));
                 // About the weight of all the keys together.
                 let sinks: Vec<f32> = (0..nh).map(|h| 5.0 + h as f32 / 16.0).collect();
-                let (qb, kb, vb, sb) = (g.upload(&q), g.upload(&k), g.upload(&v), g.upload(&sinks));
+                let (qb, kb, vb, sb) =
+                    (g.upload(&q), g.upload(&kh), g.upload(&vh), g.upload(&sinks));
                 let out = g.scratch(t * nh * hd * 4);
                 let scale = 1.0 / (hd as f32).sqrt();
                 if t <= 16 {
@@ -2930,9 +3229,15 @@ mod tests {
                                 *w += p * f64::from(v);
                             }
                         }
-                        let size = want.iter().fold(0.0f64, |m, w| m.max(w.abs()));
+                        // The dimension past f16's range is measured on its own.
+                        let size = want
+                            .iter()
+                            .enumerate()
+                            .filter(|&(d, _)| d != 2)
+                            .fold(0.0f64, |m, (_, w)| m.max(w.abs()));
                         for (d, want) in want.iter().enumerate() {
                             let got = f64::from(out[(ti * nh + h) * hd + d]);
+                            let size = if d == 2 { 65504.0 } else { size };
                             worst = worst.max((got - want).abs() / size);
                         }
                     }
@@ -3175,6 +3480,64 @@ mod tests {
             };
             let (a, b) = (run("mmq_q4_k_t", 64), run("mmq_q4_k_t128", 128));
             assert!(a == b, "{users} users");
+        }
+    }
+
+    #[test]
+    fn mxfp4_tiles_round_alike() {
+        use super::*;
+        let Some(g) = Cuda::new(1 << 20, None, 0).filter(|g| g.tensor) else {
+            eprintln!("no CUDA GPU with tensor cores; skipped");
+            return;
+        };
+        // Partial blocks of rows, users and rounds; rows of 170 bytes from an
+        // odd address, so that they start anywhere in a word.
+        let (rows, cols, users) = (200usize, 320usize, 150usize);
+        let bytes = cols / 32 * 17;
+        let mut seed = 7u32;
+        let mut data: Vec<u8> = (0..rows * bytes + 17)
+            .map(|_| {
+                seed = seed.wrapping_mul(48271) % 0x7fffffff;
+                (seed >> 11) as u8
+            })
+            .collect();
+        data.chunks_mut(17).for_each(|b| b[0] = 118 + b[0] % 12);
+        let x: Vec<f32> = (0..users * cols)
+            .map(|i| ((i * 29 % 101) as f32 - 50.0) / 17.0)
+            .collect();
+        let bias: Vec<f32> = (0..rows).map(|r| r as f32 / 7.0).collect();
+        let (w, x, bias) = (g.upload(&data), g.upload(&x), g.upload(&bias));
+        for n in [65, users] {
+            let run = |name: &str, nu: usize| {
+                let y = g.buf(n * rows * 4);
+                let quant = g.quant(x.ptr, n * cols / 32, false);
+                let [q, d, s] = &*quant;
+                g.launch(
+                    name,
+                    [rows.div_ceil(64), n.div_ceil(nu), 1],
+                    256,
+                    &[
+                        (w.ptr + 17).into(),
+                        0u64.into(),
+                        0u64.into(),
+                        q.into(),
+                        d.into(),
+                        s.into(),
+                        0u64.into(),
+                        y.ptr.into(),
+                        bias.ptr.into(),
+                        0u64.into(),
+                        rows.into(),
+                        cols.into(),
+                        bytes.into(),
+                        n.into(),
+                    ],
+                );
+                let out = g.read(y.ptr, n * rows);
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            let want = run("mmq_mxfp4_t", 64);
+            assert!(want == run("mmq_mxfp4_t128", 128), "{n} users");
         }
     }
 

@@ -1569,7 +1569,7 @@ impl Model {
     ) -> (Wrapped, Wrapped) {
         let kvdim = self.kvdim();
         let ks = self.gmm(g, b, &format!("{p}.attn_k.weight"), x, t);
-        let (kc, vc) = (kc.half_mut(), vc.half_mut());
+        let (kc, vc) = (kc.device_mut(), vc.device_mut());
         kc.resize((pos + t) * kvdim);
         vc.resize((pos + t) * kvdim);
         let (kw, vw) = (kc.gpu(g), vc.gpu(g));

@@ -1383,8 +1383,8 @@ impl Model {
             .collect()
     }
 
-    /// Keep f32 keys and values on the CPU too, so that a test can compare
-    /// with an f32 reference. No effect on Metal. Call before
+    /// For tests only: keep f32 keys and values on the CPU, to compare with an
+    /// f32 reference. No effect on Metal or CUDA. Call before
     /// [`Self::new_state`].
     #[doc(hidden)]
     pub fn keep_f32_kv(&mut self) {
@@ -1394,9 +1394,8 @@ impl Model {
     /// An empty key or value cache, as this backend keeps them.
     fn empty_kv(&self) -> Kv {
         match self.backend() {
-            "metal" => Kv::Shared(Store::default()),
-            "cuda" => Kv::Full(Store::default()),
-            _ if self.f32_kv => Kv::Full(Store::default()),
+            "metal" | "cuda" => Kv::Device(Store::default()),
+            _ if self.f32_kv => Kv::Full(vec![]),
             _ => Kv::Half(vec![]),
         }
     }

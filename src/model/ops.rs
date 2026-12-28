@@ -1029,7 +1029,7 @@ mod gpu_ops {
             let (nkv, hd) = a.kv.unwrap_or((c.n_kv, c.head_dim));
             assert!(hd <= 512 && hd.is_multiple_of(4));
             let (t, kvdim) = (q.t, nkv * hd);
-            let (kc, vc) = (kc.half_mut(), vc.half_mut());
+            let (kc, vc) = (kc.device_mut(), vc.device_mut());
             kc.resize((pos + t) * kvdim);
             vc.resize((pos + t) * kvdim);
             let (kw, vw) = (kc.gpu(self.g), vc.gpu(self.g));

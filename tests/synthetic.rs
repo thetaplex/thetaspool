@@ -2144,7 +2144,7 @@ fn gemma4_gpu_matches_cpu() {
     let check = |a: &[f32], b: &[f32], at: usize| {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
-            assert!((x - y).abs() < 0.1, "{at}: {x} vs {y}");
+            assert!((x - y).abs() < 0.03, "{at}: {x} vs {y}");
         }
     };
     for (swa_hd, full_hd) in [(256, 512), (G_HD, G_HD_FULL)] {

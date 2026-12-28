@@ -2835,6 +2835,19 @@ fn inkling_batches_snapshots_rewinds_and_evicts() {
         shape.fixed,
         16 * (I_CONV - 1) as u64 * 2 * (I_KV * I_HD + I_D) as u64 * 4
     );
+    // What a state reports is what the shape promises.
+    let mut st = model.new_state();
+    model.forward_all(&mut st, &tokens).unwrap();
+    assert_eq!(
+        st.bytes() as u64,
+        shape.fixed + n as u64 * shape.per_position
+    );
+    // In f32 the keys and values take twice that.
+    let mut full = open(1 << 30);
+    full.keep_f32_kv();
+    let mut wide = full.new_state();
+    full.forward_all(&mut wide, &tokens).unwrap();
+    assert_eq!(wide.bytes() - st.bytes(), n * shape.per_position as usize);
     std::fs::remove_dir_all(dir).ok();
 }
 

@@ -861,7 +861,7 @@ impl State {
                     v,
                     idx_raw,
                     idx_blocks,
-                } => (k.len() + v.len()) * 4 + f(idx_raw) + f(idx_blocks),
+                } => k.bytes() + v.bytes() + f(idx_raw) + f(idx_blocks),
             })
             .sum::<usize>()
             + match &self.mtp {

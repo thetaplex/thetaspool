@@ -226,7 +226,7 @@ impl Model {
             hd: e.head_dim,
             scale: 1.0 / (e.head_dim as f32).sqrt(),
         };
-        let a = attend(heads, &q, kc, vc, &keys, None);
+        let a = attend(heads, &q, kc, vc, &keys, None, None);
         let add = |mut x: Vec<Vec<f32>>, y: &[Vec<f32>]| {
             for (x, y) in x.iter_mut().zip(y) {
                 x.iter_mut().zip(y).for_each(|(x, y)| *x += y);

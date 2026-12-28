@@ -126,6 +126,10 @@ fn each<T: Send>(parts: &mut [T], small: bool, f: impl Fn(&mut T) + Send + Sync)
     }
 }
 
+/// What an architecture adds to a score: `bias(token, head, key position)`,
+/// added after `scale`, such as a relative-position term.
+pub(crate) type Bias<'a> = &'a (dyn Fn(usize, usize, usize) -> f32 + Sync);
+
 /// For each token `t`, the output of each query head of `q[t]` over the keys
 /// `keys[t]` of the caches. A head's sink, when `sinks` is given, is one more
 /// logit with no value behind it.
@@ -136,6 +140,7 @@ pub(crate) fn attend(
     vc: &[f32],
     keys: &[Keys],
     sinks: Option<&[f32]>,
+    bias: Option<Bias>,
 ) -> Vec<Vec<f32>> {
     let Heads { nkv, group, hd, .. } = h;
     let nh = nkv * group;
@@ -205,7 +210,7 @@ pub(crate) fn attend(
                 .map(|(t, p)| set(((*first + t) * nkv + *g) * per_group + p))
                 .collect();
             let (k, v) = (packed(&ks, *g), packed(&vs, *g));
-            together(h, &sets, k, v, keys, sinks, os);
+            together(h, &sets, k, v, keys, (sinks, bias), os);
         });
         return out;
     }
@@ -225,7 +230,8 @@ pub(crate) fn attend(
         .collect();
     each(&mut chunks, small, |(i, from, sc)| {
         let s = &sets[*i];
-        scores(h, s, Rows::cached(h, kc, s.g), &keys[s.token], *from, sc);
+        let k = Rows::cached(h, kc, s.g);
+        scores(h, s, k, &keys[s.token], bias, *from, sc);
     });
     let mut pairs: Vec<(usize, usize, &mut [f32])> = out
         .iter_mut()
@@ -256,7 +262,7 @@ fn together(
     kc: Rows,
     vc: Rows,
     keys: &[Keys],
-    sinks: Option<&[f32]>,
+    (sinks, bias): (Option<&[f32]>, Option<Bias>),
     os: &mut [&mut [f32]],
 ) {
     let mut sc: Vec<Vec<Lanes>> = sets
@@ -268,7 +274,7 @@ fn together(
         for (s, sc) in sets.iter().zip(&mut sc) {
             if from < sc.len() {
                 let to = sc.len().min(from + KEYS);
-                scores(h, s, kc, &keys[s.token], from, &mut sc[from..to]);
+                scores(h, s, kc, &keys[s.token], bias, from, &mut sc[from..to]);
             }
         }
     }
@@ -294,8 +300,30 @@ fn together(
     }
 }
 
-/// The scaled dot products of `set`'s heads with the keys from `from` on.
-fn scores(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+/// The scaled dot products of `set`'s heads with the keys from `from` on,
+/// each plus its bias, if any.
+fn scores(
+    h: Heads,
+    set: &Set,
+    kc: Rows,
+    keys: &Keys,
+    bias: Option<Bias>,
+    from: usize,
+    sc: &mut [Lanes],
+) {
+    dots_scaled(h, set, kc, keys, from, sc);
+    let Some(bias) = bias else { return };
+    let first = set.g * h.group + set.first;
+    for (i, sc) in sc.iter_mut().enumerate() {
+        let p = keys.at(from + i);
+        for (lane, s) in sc[..set.n].iter_mut().enumerate() {
+            *s += bias(set.token, first + lane, p);
+        }
+    }
+}
+
+/// [`scores`] without the bias, on the widest vectors there are.
+fn dots_scaled(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the CPU has AVX2.
@@ -555,6 +583,7 @@ mod tests {
         vc: &[f32],
         keys: &[Keys],
         sinks: Option<&[f32]>,
+        bias: Option<Bias>,
     ) -> Vec<Vec<f32>> {
         let Heads {
             nkv,
@@ -564,7 +593,8 @@ mod tests {
         } = h;
         q.iter()
             .zip(keys)
-            .map(|(q, keys)| {
+            .enumerate()
+            .map(|(t, (q, keys))| {
                 let mut out = vec![0.0f32; nkv * group * hd];
                 for (head, o) in out.chunks_mut(hd).enumerate() {
                     let g = head / group;
@@ -575,7 +605,8 @@ mod tests {
                         .iter()
                         .map(|&j| {
                             let k = at(kc, j);
-                            qh.iter().zip(&k).map(|(x, y)| x * y).sum::<f32>() * scale
+                            let dot = qh.iter().zip(&k).map(|(x, y)| x * y).sum::<f32>() * scale;
+                            bias.map_or(dot, |b| dot + b(t, head, j))
                         })
                         .collect();
                     let sink = sinks.map_or(f32::NEG_INFINITY, |s| s[head]);
@@ -642,20 +673,25 @@ mod tests {
             })
             .collect();
         let sinks = sinks.then_some(sink.as_slice());
-        let want = one_by_one(h, &q, &kc, &vc, &keys, sinks);
-        for team in [false, true] {
-            let _team = team.then(crate::team::enter);
-            let got = attend(h, &q, &kc, &vc, &keys, sinks);
-            let bits =
-                |v: &[Vec<f32>]| -> Vec<u32> { v.iter().flatten().map(|x| x.to_bits()).collect() };
-            assert!(
-                bits(&got) == bits(&want),
-                "nkv {} group {} hd {} tokens {tokens} pos {pos} window {window} sinks {} list {list} team {team}",
-                h.nkv,
-                h.group,
-                h.hd,
-                sinks.is_some()
-            );
+        let term = |t: usize, head: usize, p: usize| ((t + 3 * head + 7 * p) % 11) as f32 - 5.0;
+        for bias in [None, Some(&term as Bias)] {
+            let want = one_by_one(h, &q, &kc, &vc, &keys, sinks, bias);
+            for team in [false, true] {
+                let _team = team.then(crate::team::enter);
+                let got = attend(h, &q, &kc, &vc, &keys, sinks, bias);
+                let bits = |v: &[Vec<f32>]| -> Vec<u32> {
+                    v.iter().flatten().map(|x| x.to_bits()).collect()
+                };
+                assert!(
+                    bits(&got) == bits(&want),
+                    "nkv {} group {} hd {} tokens {tokens} pos {pos} window {window} sinks {} list {list} bias {} team {team}",
+                    h.nkv,
+                    h.group,
+                    h.hd,
+                    sinks.is_some(),
+                    bias.is_some(),
+                );
+            }
         }
     }
 

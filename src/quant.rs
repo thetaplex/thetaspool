@@ -7,6 +7,7 @@
 //! weights dot in f32.
 
 use crate::gguf::GgmlType;
+use crate::model::dot8x4;
 use crate::team;
 mod split;
 use rayon::prelude::*;
@@ -245,24 +246,10 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
-        Q5K => {
-            let (d, dmin) = (f16(b, 0), f16(b, 2));
-            let sc = &b[4..16];
-            let qh = &b[16..48];
-            let qs = &b[48..176];
-            for k in 0..4 {
-                let (s1, m1) = scale_min_k4(2 * k, sc);
-                let (s2, m2) = scale_min_k4(2 * k + 1, sc);
-                let (u1, u2) = (1u8 << (2 * k), 2u8 << (2 * k));
-                let q = &qs[32 * k..32 * (k + 1)];
-                for l in 0..32 {
-                    let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
-                    let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
-                    y[64 * k + l] = d * s1 * ((q[l] & 0xF) + h1) as f32 - dmin * m1;
-                    y[64 * k + 32 + l] = d * s2 * ((q[l] >> 4) + h2) as f32 - dmin * m2;
-                }
-            }
-        }
+        #[cfg(target_arch = "aarch64")]
+        Q5K => q5k_neon(b, y),
+        #[cfg(not(target_arch = "aarch64"))]
+        Q5K => q5k_scalar(b, y),
         Q6K => {
             let d = f16(b, 208);
             for n in 0..2 {
@@ -284,6 +271,72 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
         t => panic!("dequantisation of {t:?} is not implemented"),
+    }
+}
+
+/// One Q5_K super-block (256 values): the portable decoder.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+fn q5k_scalar(b: &[u8], y: &mut [f32]) {
+    let (d, dmin) = (f16(b, 0), f16(b, 2));
+    let sc = &b[4..16];
+    let qh = &b[16..48];
+    let qs = &b[48..176];
+    for k in 0..4 {
+        let (s1, m1) = scale_min_k4(2 * k, sc);
+        let (s2, m2) = scale_min_k4(2 * k + 1, sc);
+        let (u1, u2) = (1u8 << (2 * k), 2u8 << (2 * k));
+        let q = &qs[32 * k..32 * (k + 1)];
+        for l in 0..32 {
+            let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+            let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+            y[64 * k + l] = d * s1 * ((q[l] & 0xF) + h1) as f32 - dmin * m1;
+            y[64 * k + 32 + l] = d * s2 * ((q[l] >> 4) + h2) as f32 - dmin * m2;
+        }
+    }
+}
+
+/// [`q5k_scalar`] 16 values at a time, with the same rounding.
+#[cfg(target_arch = "aarch64")]
+fn q5k_neon(b: &[u8], y: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let (d, dmin) = (f16(b, 0), f16(b, 2));
+    let (b, y) = (&b[..176], &mut y[..256]);
+    let sc = &b[4..16];
+    // SAFETY: NEON is baseline; loads stay inside `b` (176 bytes) and stores
+    // inside `y` (256 values), both checked above.
+    unsafe {
+        for k in 0..4 {
+            for half in 0..2 {
+                let (s, m) = scale_min_k4(2 * k + half, sc);
+                let (scale, min) = (vdupq_n_f32(d * s), vdupq_n_f32(dmin * m));
+                let bit = vdupq_n_u8(1 << (2 * k + half));
+                for at in [0, 16] {
+                    let q = vld1q_u8(b.as_ptr().add(48 + 32 * k + at));
+                    let low = if half == 0 {
+                        vandq_u8(q, vdupq_n_u8(0xF))
+                    } else {
+                        vshrq_n_u8(q, 4)
+                    };
+                    let high = vtstq_u8(vld1q_u8(b.as_ptr().add(16 + at)), bit);
+                    let v = vorrq_u8(low, vandq_u8(high, vdupq_n_u8(16)));
+                    let (a, c) = (vmovl_u8(vget_low_u8(v)), vmovl_high_u8(v));
+                    let out = y.as_mut_ptr().add(64 * k + 32 * half + at);
+                    for (i, w) in [
+                        vmovl_u16(vget_low_u16(a)),
+                        vmovl_high_u16(a),
+                        vmovl_u16(vget_low_u16(c)),
+                        vmovl_high_u16(c),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // Not fused, as the portable code.
+                        let w = vsubq_f32(vmulq_f32(scale, vcvtq_f32_u32(w)), min);
+                        vst1q_f32(out.add(4 * i), w);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -464,6 +517,11 @@ impl<'a> QMatrix<'a> {
                 .collect()
         };
         let rows = simd::rows_q8();
+        let prepared: Vec<_> = if straight {
+            vec![]
+        } else {
+            seen.iter().map(|xs| simd::Prepared::new(xs)).collect()
+        };
         // Per job, its rows' values: each chunk of rows token by token.
         let mut flat: Vec<Vec<f32>> = jobs
             .iter()
@@ -483,13 +541,11 @@ impl<'a> QMatrix<'a> {
             let (m, xs) = &jobs[j];
             match quantised[j] {
                 Some(l) if straight => rows(m, r0, std::slice::from_ref(&q[lists[l][0]]), out),
-                Some(l) => rows(m, r0, &seen[l], out),
-                None => {
-                    let n = out.len() / xs.len();
-                    for (o, x) in out.chunks_mut(n).zip(*xs) {
-                        m.rows_dot(r0, x, o);
-                    }
-                }
+                Some(l) => match &prepared[l] {
+                    Some(p) => p.rows(m, r0, out),
+                    None => rows(m, r0, &seen[l], out),
+                },
+                None => m.rows_dot_many(r0, xs, out),
             }
         };
         if team::engaged() {
@@ -557,6 +613,7 @@ impl<'a> QMatrix<'a> {
             vec![]
         };
         let rows = simd::rows_q8();
+        let prepared = simd::Prepared::new(&xq);
         let mut ys = vec![vec![0.0; self.rows]; t];
         let mut buf = vec![0.0; TILE * t];
         for i in 0..self.rows.div_ceil(TILE) {
@@ -564,12 +621,12 @@ impl<'a> QMatrix<'a> {
             let n = TILE.min(self.rows - r0);
             let out = &mut buf[..n * t];
             out.fill(0.0);
-            if q8 {
+            if let Some(p) = &prepared {
+                p.rows(self, r0, out);
+            } else if q8 {
                 rows(self, r0, &xq, out);
             } else {
-                for (o, x) in out.chunks_mut(n).zip(xs) {
-                    self.rows_dot(r0, x.as_ref(), o);
-                }
+                self.rows_dot_many(r0, xs, out);
             }
             for (y, o) in ys.iter_mut().zip(out.chunks(n)) {
                 y[r0..r0 + n].copy_from_slice(o);
@@ -581,6 +638,9 @@ impl<'a> QMatrix<'a> {
     /// `out[k] = row_dot(r0 + k, x)`. BF16 (ARM64 and AVX2 x86-64) and F32
     /// (AVX2 x86-64) run 4 rows at once: the same 8-lane sums in the same order.
     fn rows_dot(&self, r0: usize, x: &[f32], out: &mut [f32]) {
+        if self.block_rows(r0, &[x], out) {
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         if matches!(self.ty, GgmlType::BF16 | GgmlType::F32)
             && x.len().is_multiple_of(8)
@@ -602,11 +662,9 @@ impl<'a> QMatrix<'a> {
         #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
         let mut k = 0;
         #[cfg(target_arch = "aarch64")]
-        if self.ty == GgmlType::BF16 && x.len().is_multiple_of(8) {
-            let rb = self.row_bytes();
+        if matches!(self.ty, GgmlType::BF16 | GgmlType::F32) && x.len().is_multiple_of(8) {
             while k + 4 <= out.len() {
-                let row = |j: usize| &self.data[(r0 + k + j) * rb..(r0 + k + j + 1) * rb];
-                let y = bf16_dot4([row(0), row(1), row(2), row(3)], x);
+                let [y] = self.float4(r0 + k, [x]);
                 out[k..k + 4].copy_from_slice(&y);
                 k += 4;
             }
@@ -614,6 +672,73 @@ impl<'a> QMatrix<'a> {
         for (j, o) in out.iter_mut().enumerate().skip(k) {
             *o = self.row_dot(r0 + j, x);
         }
+    }
+
+    /// [`float_dot4`] of rows `r..r + 4` of a BF16 or F32 matrix.
+    #[cfg(target_arch = "aarch64")]
+    fn float4<const N: usize>(&self, r: usize, xs: [&[f32]; N]) -> [[f32; 4]; N] {
+        let rb = self.row_bytes();
+        let w = std::array::from_fn(|j| &self.data[(r + j) * rb..(r + j + 1) * rb]);
+        if self.ty == GgmlType::BF16 {
+            float_dot4::<true, N>(w, xs)
+        } else {
+            float_dot4::<false, N>(w, xs)
+        }
+    }
+
+    /// [`Self::rows_dot`] for every token of `xs`, into `out` token by token.
+    fn rows_dot_many(&self, r0: usize, xs: &[impl AsRef<[f32]>], out: &mut [f32]) {
+        if self.block_rows(r0, xs, out) {
+            return;
+        }
+        let n = out.len() / xs.len();
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut done = 0;
+        // Two tokens share each load of the weights.
+        #[cfg(target_arch = "aarch64")]
+        if matches!(self.ty, GgmlType::BF16 | GgmlType::F32) && self.cols.is_multiple_of(8) {
+            for (o, x) in out.chunks_exact_mut(2 * n).zip(xs.chunks_exact(2)) {
+                let x = [x[0].as_ref(), x[1].as_ref()];
+                for k in (0..n / 4 * 4).step_by(4) {
+                    let [a, b] = self.float4(r0 + k, x);
+                    o[k..k + 4].copy_from_slice(&a);
+                    o[n + k..n + k + 4].copy_from_slice(&b);
+                }
+                for (j, x) in x.into_iter().enumerate() {
+                    for k in n / 4 * 4..n {
+                        o[j * n + k] = self.row_dot(r0 + k, x);
+                    }
+                }
+                done += 2;
+            }
+        }
+        for (o, x) in out.chunks_mut(n).zip(xs).skip(done) {
+            self.rows_dot(r0, x.as_ref(), o);
+        }
+    }
+
+    /// A quantised type with no integer path (such as Q5_K): dequantise each
+    /// row once for all of `xs` and take 4 rows together, with the sums of
+    /// [`Self::row_dot`]. False, and nothing done, for other matrices.
+    fn block_rows(&self, r0: usize, xs: &[impl AsRef<[f32]>], out: &mut [f32]) -> bool {
+        let cols = self.cols;
+        if matches!(self.ty, GgmlType::F32 | GgmlType::BF16) || !cols.is_multiple_of(8) {
+            return false;
+        }
+        let n = out.len() / xs.len();
+        let mut wide = vec![0.0; 4 * cols];
+        for k in (0..n).step_by(4) {
+            let take = (n - k).min(4);
+            for (j, w) in wide.chunks_mut(cols).take(take).enumerate() {
+                self.row_into(r0 + k + j, w);
+            }
+            let w: [&[f32]; 4] = std::array::from_fn(|j| &wide[j * cols..][..cols]);
+            for (t, x) in xs.iter().enumerate() {
+                let y = dot8x4(x.as_ref(), w);
+                out[t * n + k..][..take].copy_from_slice(&y[..take]);
+            }
+        }
+        true
     }
 
     /// `ys[t] = W xs[t]` for a batch: each tile of rows is read once for all
@@ -630,7 +755,11 @@ impl<'a> QMatrix<'a> {
             self.matvec(xs[0].as_ref(), &mut y);
             return vec![y];
         }
-        const TILE: usize = 32;
+        // Tiles of rows: at least 4 a thread when the matrix has the rows for
+        // it, or few-row matrices leave threads (and the slow cores) idle.
+        let tile_rows = (self.rows / (4 * rayon::current_num_threads()))
+            .next_multiple_of(4)
+            .clamp(4, 32);
         let engaged = team::engaged();
         let quantise = |i: usize| Q8::new(xs[i].as_ref());
         let xq: Vec<Q8> = if q8 && engaged {
@@ -641,35 +770,46 @@ impl<'a> QMatrix<'a> {
             vec![]
         };
         let rows = simd::rows_q8();
+        let prepared = simd::Prepared::new(&xq);
         let tile = |i: usize| {
-            let r0 = i * TILE;
-            let n = TILE.min(self.rows - r0);
+            let r0 = i * tile_rows;
+            let n = tile_rows.min(self.rows - r0);
             let mut buf = vec![0.0; n * t];
-            if q8 {
+            if let Some(p) = &prepared {
+                p.rows(self, r0, &mut buf);
+            } else if q8 {
                 rows(self, r0, &xq, &mut buf);
             } else {
                 // Float weights: the same dots as `matvec`, the tile's
                 // rows read from cache for every token after the first.
-                for (o, x) in buf.chunks_mut(n).zip(xs) {
-                    self.rows_dot(r0, x.as_ref(), o);
-                }
+                self.rows_dot_many(r0, xs, &mut buf);
             }
             buf
         };
-        let count = self.rows.div_ceil(TILE);
+        let count = self.rows.div_ceil(tile_rows);
         let tiles: Vec<Vec<f32>> = if engaged {
             team::map(count, tile)
         } else {
             (0..count).into_par_iter().map(tile).collect()
         };
-        let mut ys = vec![vec![0.0; self.rows]; t];
-        for (i, buf) in tiles.iter().enumerate() {
-            let n = buf.len() / t;
-            for (y, o) in ys.iter_mut().zip(buf.chunks(n)) {
-                y[i * TILE..i * TILE + n].copy_from_slice(o);
+        // Each token's row from the tiles. A big output is tens of MB, so
+        // the threads share the copy and the page faults; below 1 MB the
+        // fork-join costs more than the copy (measured on an M3 Pro).
+        let gather = |j: usize| {
+            let mut y = Vec::with_capacity(self.rows);
+            for buf in &tiles {
+                let n = buf.len() / t;
+                y.extend_from_slice(&buf[j * n..(j + 1) * n]);
             }
+            y
+        };
+        if self.rows * t < 1 << 18 {
+            (0..t).map(gather).collect()
+        } else if engaged {
+            team::map(t, gather)
+        } else {
+            (0..t).into_par_iter().map(gather).collect()
         }
-        ys
     }
 
     /// Reference path: dequantise to f32 and dot (no activation quantisation).
@@ -706,38 +846,54 @@ fn widen(ty: GgmlType, (be, bb): (usize, usize), b: &[u8], out: &mut [f32]) {
     }
 }
 
-/// `row_dot` of 4 bf16 rows (little-endian bytes) with `x`, `x.len() % 8 == 0`:
-/// per row, 8 lane sums of products, added in order, as `fdot_lanes` does.
+/// `row_dot` of 4 bf16 or f32 rows (little-endian bytes) with each of `N`
+/// tokens, all `len % 8 == 0` long: per row and token, 8 lane sums of
+/// products, added in order, as `fdot_lanes` does. `[token][row]`. More
+/// tokens share each load of the weights.
 #[cfg(target_arch = "aarch64")]
-fn bf16_dot4(w: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
+fn float_dot4<const BF16: bool, const N: usize>(w: [&[u8]; 4], xs: [&[f32]; N]) -> [[f32; 4]; N] {
     use std::arch::aarch64::*;
+    let len = xs[0].len();
+    let elem = if BF16 { 2 } else { 4 };
     for w in w {
-        assert!(w.len() >= 2 * x.len());
+        assert!(w.len() >= elem * len);
     }
-    // SAFETY: each row holds 2 * x.len() bytes; reads stay below that.
+    assert!(len.is_multiple_of(8) && xs.iter().all(|x| x.len() == len));
+    // SAFETY: each row holds `elem * len` bytes and each token `len` values;
+    // reads stay below that.
     unsafe {
         // A bf16 is the high half of an f32: interleave zeros below it.
         let z = vdupq_n_u16(0);
-        let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
-        for i in (0..x.len()).step_by(8) {
-            let (x0, x1) = (
-                vld1q_f32(x.as_ptr().add(i)),
-                vld1q_f32(x.as_ptr().add(i + 4)),
-            );
-            for (a, w) in acc.iter_mut().zip(w) {
-                let v = vld1q_u16((w.as_ptr() as *const u16).add(i));
-                let lo = vreinterpretq_f32_u16(vzip1q_u16(z, v));
-                let hi = vreinterpretq_f32_u16(vzip2q_u16(z, v));
-                // Multiply, then add (not fused), as the portable code rounds.
-                a[0] = vaddq_f32(a[0], vmulq_f32(lo, x0));
-                a[1] = vaddq_f32(a[1], vmulq_f32(hi, x1));
+        let mut acc = [[[vdupq_n_f32(0.0); 2]; 4]; N];
+        for i in (0..len).step_by(8) {
+            for (r, w) in w.iter().enumerate() {
+                let (lo, hi) = if BF16 {
+                    let v = vld1q_u16(w.as_ptr().add(2 * i).cast());
+                    (
+                        vreinterpretq_f32_u16(vzip1q_u16(z, v)),
+                        vreinterpretq_f32_u16(vzip2q_u16(z, v)),
+                    )
+                } else {
+                    (
+                        vld1q_f32(w.as_ptr().add(4 * i).cast()),
+                        vld1q_f32(w.as_ptr().add(4 * i + 16).cast()),
+                    )
+                };
+                for (a, x) in acc.iter_mut().zip(xs) {
+                    // Multiply, then add (not fused), as the portable code rounds.
+                    let x = x.as_ptr().add(i);
+                    a[r][0] = vaddq_f32(a[r][0], vmulq_f32(lo, vld1q_f32(x)));
+                    a[r][1] = vaddq_f32(a[r][1], vmulq_f32(hi, vld1q_f32(x.add(4))));
+                }
             }
         }
-        acc.map(|[a, b]| {
-            let mut l = [0.0f32; 8];
-            vst1q_f32(l.as_mut_ptr(), a);
-            vst1q_f32(l.as_mut_ptr().add(4), b);
-            l.iter().sum::<f32>()
+        acc.map(|a| {
+            a.map(|[a, b]| {
+                let mut l = [0.0f32; 8];
+                vst1q_f32(l.as_mut_ptr(), a);
+                vst1q_f32(l.as_mut_ptr().add(4), b);
+                l.iter().sum::<f32>()
+            })
         })
     }
 }
@@ -2444,8 +2600,11 @@ mod simd {
                         let s = |p: usize| vcombine_s32(vdup_n_s32(h[0][p]), vdup_n_s32(h[1][p]));
                         vmlaq_s32(vmulq_s32(lo, s(0)), hi, s(1))
                     } else {
-                        let i = smmla(smmla(z, w[0], xq[0]), w[1], xq[1]);
-                        smmla(smmla(i, w[2], xq[2]), w[3], xq[3])
+                        // Two chains: integer sums may be added in any
+                        // order, and one chain waits on each `smmla`.
+                        let lo = smmla(smmla(z, w[0], xq[0]), w[1], xq[1]);
+                        let hi = smmla(smmla(z, w[2], xq[2]), w[3], xq[3]);
+                        vaddq_s32(lo, hi)
                     };
                     *a = vfmaq_f32(*a, vcvtq_f32_s32(i), vmulq_f32(dw, *x.d.get_unchecked(b)));
                 }
@@ -2568,14 +2727,10 @@ mod simd {
         /// Rows `r0..r0 + n` against every token in `xs`, output token-major,
         /// as `rows_q8_body`. Tokens go 4 pairs at a time.
         #[inline(always)]
-        fn body(m: &QMatrix, ty: GgmlType, r0: usize, xs: &[Q8], out: &mut [f32]) {
-            let n = out.len() / xs.len();
-            let nt = xs.len();
-            let nb = m.cols / 32;
-            let pairs: Vec<XPair> = (0..nt)
-                .step_by(2)
-                .map(|t| xpair(&xs[t], &xs[(t + 1).min(nt - 1)], nb))
-                .collect();
+        fn body(m: &QMatrix, ty: GgmlType, r0: usize, pairs: &Pairs, out: &mut [f32]) {
+            let Pairs { pairs, nt } = pairs;
+            let nt = *nt;
+            let n = out.len() / nt;
             for k in (0..n).step_by(2) {
                 let rows = [r0 + k, r0 + (k + 1).min(n - 1)];
                 let mut put = |p: usize, v: [f32; 4]| {
@@ -2610,18 +2765,36 @@ mod simd {
             }
         }
 
+        /// Tokens interleaved two by two, as the kernel reads them: built
+        /// once for all the tiles of a product.
+        pub struct Pairs {
+            pairs: Vec<XPair>,
+            nt: usize,
+        }
+
+        impl Pairs {
+            pub fn new(xs: &[Q8]) -> Self {
+                let (nt, nb) = (xs.len(), xs[0].d.len());
+                let pairs = (0..nt)
+                    .step_by(2)
+                    .map(|t| xpair(&xs[t], &xs[(t + 1).min(nt - 1)], nb))
+                    .collect();
+                Self { pairs, nt }
+            }
+        }
+
         #[target_feature(enable = "neon,dotprod,i8mm")]
-        pub unsafe fn rows(m: &QMatrix, r0: usize, xs: &[Q8], out: &mut [f32]) {
+        pub unsafe fn rows(m: &QMatrix, r0: usize, pairs: &Pairs, out: &mut [f32]) {
             // One arm per type, so each loop is compiled for a fixed decoder.
             use GgmlType::*;
             match m.ty {
-                Q8_0 => body(m, Q8_0, r0, xs, out),
-                Q4K => body(m, Q4K, r0, xs, out),
-                Q6K => body(m, Q6K, r0, xs, out),
-                IQ4NL => body(m, IQ4NL, r0, xs, out),
-                MXFP4 => body(m, MXFP4, r0, xs, out),
-                Q4_0 => body(m, Q4_0, r0, xs, out),
-                Q5_0 => body(m, Q5_0, r0, xs, out),
+                Q8_0 => body(m, Q8_0, r0, pairs, out),
+                Q4K => body(m, Q4K, r0, pairs, out),
+                Q6K => body(m, Q6K, r0, pairs, out),
+                IQ4NL => body(m, IQ4NL, r0, pairs, out),
+                MXFP4 => body(m, MXFP4, r0, pairs, out),
+                Q4_0 => body(m, Q4_0, r0, pairs, out),
+                Q5_0 => body(m, Q5_0, r0, pairs, out),
                 t => unreachable!("{t:?}"),
             }
         }
@@ -2639,7 +2812,7 @@ mod simd {
                 if xs.len() == 1 {
                     rows_dotprod(m, r0, xs, y)
                 } else {
-                    i8mm::rows(m, r0, xs, y)
+                    i8mm::rows(m, r0, &i8mm::Pairs::new(xs), y)
                 }
             };
         }
@@ -2661,6 +2834,42 @@ mod simd {
             return |m, r0, xs, y| unsafe { rows_avx2(m, r0, xs, y) };
         }
         rows_scalar
+    }
+
+    /// What [`rows_q8`] would rebuild on every call from the same tokens,
+    /// built once: `None` when its kernel takes the tokens as they are.
+    pub struct Prepared {
+        #[cfg(target_arch = "aarch64")]
+        pairs: i8mm::Pairs,
+    }
+
+    impl Prepared {
+        pub fn new(xs: &[Q8]) -> Option<Self> {
+            #[cfg(target_arch = "aarch64")]
+            if xs.len() > 1
+                && std::arch::is_aarch64_feature_detected!("i8mm")
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+            {
+                let pairs = i8mm::Pairs::new(xs);
+                return Some(Self { pairs });
+            }
+            let _ = xs;
+            None
+        }
+
+        /// [`rows_q8`] of rows `r0..` on these tokens.
+        pub fn rows(&self, m: &QMatrix, r0: usize, out: &mut [f32]) {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `new` detected the features.
+            unsafe {
+                i8mm::rows(m, r0, &self.pairs, out)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = (m, r0, out);
+                unreachable!("never built here");
+            }
+        }
     }
 
     /// The portable kernel, for tests that compare against the SIMD one.
@@ -2811,7 +3020,18 @@ mod tests {
                     bits(&y)
                 })
                 .collect();
+            // The 4-row float kernels against the one-row reference.
+            if !int_path(ty) {
+                for (x, want) in xs.iter().zip(&want) {
+                    let mut y = vec![0.0; rows];
+                    m.matvec_f32(x, &mut y);
+                    assert_eq!(&bits(&y), want, "{ty:?} scalar");
+                }
+            }
             for t in 1..=xs.len() {
+                for (y, want) in m.matmul_serial(&xs[..t]).iter().zip(&want) {
+                    assert_eq!(&bits(y), want, "{ty:?} {t} tokens, serial");
+                }
                 for on_team in [false, true] {
                     let _team = on_team.then(team::enter);
                     let few: Vec<&[f32]> = xs[..t].iter().map(Vec::as_slice).collect();
@@ -2917,6 +3137,50 @@ mod tests {
                 b[1] &= 0x3b;
                 b[3] &= 0x3b;
             }
+        }
+    }
+
+    #[test]
+    fn float_path_rows_match_row_by_row_dots() {
+        for ty in [GgmlType::Q5K, GgmlType::Q5_1, GgmlType::Q4_1] {
+            let (cols, rows) = (512, 37);
+            let (be, bb) = ty.block().unwrap();
+            let mut data: Vec<u8> = (0..rows * cols / be * bb)
+                .map(|i| (i * 37 % 251) as u8)
+                .collect();
+            data.chunks_mut(bb).for_each(|b| sane(ty, b));
+            let m = QMatrix::new(ty, rows, cols, &data);
+            let xs: Vec<Vec<f32>> = (1..=5)
+                .map(|k| {
+                    (0..cols)
+                        .map(|i| (i as f32 * 0.13 * k as f32).sin())
+                        .collect()
+                })
+                .collect();
+            for (y, x) in m.matmul(&xs).iter().zip(&xs) {
+                let mut want = vec![0.0; rows];
+                m.matvec_f32(x, &mut want);
+                let mut one = vec![0.0; rows];
+                m.matvec(x, &mut one);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(y), bits(&want), "{ty:?}");
+                assert_eq!(bits(&one), bits(&want), "{ty:?}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_q5k_matches_scalar() {
+        for seed in 0..50u64 {
+            let mut b: Vec<u8> = (0..176u64)
+                .map(|i| (((i + 1) * (seed + 3) * 2654435761) >> 11) as u8)
+                .collect();
+            sane(GgmlType::Q5K, &mut b);
+            let (mut got, mut want) = ([0.0f32; 256], [0.0f32; 256]);
+            q5k_neon(&b, &mut got);
+            q5k_scalar(&b, &mut want);
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "seed {seed}");
         }
     }
 

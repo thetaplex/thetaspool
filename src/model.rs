@@ -333,6 +333,25 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// [`dot8`] of `a` with each of 4 vectors, bit for bit. The 4 sums run side
+/// by side, so they do not wait for each other's adds.
+pub(crate) fn dot8x4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] {
+    let n = a.len();
+    let whole = n - n % 8;
+    let b = b.map(|b| &b[..n]);
+    let mut s = [[0.0f32; 8]; 4];
+    for at in (0..whole).step_by(8) {
+        let x: &[f32; 8] = a[at..at + 8].try_into().expect("8 values");
+        for (s, b) in s.iter_mut().zip(b) {
+            let y: &[f32; 8] = b[at..at + 8].try_into().expect("8 values");
+            for i in 0..8 {
+                s[i] += x[i] * y[i];
+            }
+        }
+    }
+    std::array::from_fn(|j| s[j].iter().sum::<f32>() + dot(&a[whole..], &b[j][whole..]))
+}
+
 /// `dot` in 8 lanes, so it vectorises (a different summation order).
 fn dot8(a: &[f32], b: &[f32]) -> f32 {
     let mut s = [0.0f32; 8];
@@ -620,7 +639,7 @@ pub fn bench_attention(
         hd,
         scale: 1.0 / (hd as f32).sqrt(),
     };
-    attend::attend(heads, q, kc, vc, &keys, sinks)
+    attend::attend(heads, q, kc, vc, &keys, sinks, None)
 }
 
 /// The expert part of one gpt-oss layer for the tokens `xs`, as a reply runs
@@ -2360,7 +2379,7 @@ impl Model {
             scale: 1.0 / (hd as f32).sqrt(),
         };
         let q: Vec<&[f32]> = qs.iter().map(Vec::as_slice).collect();
-        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None);
+        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None, None);
         for (out, gate) in outs.iter_mut().zip(&gates) {
             out.iter_mut()
                 .zip(gate)

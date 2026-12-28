@@ -528,7 +528,7 @@ impl Ops for CpuOps<'_> {
             scale: a.scale,
         };
         let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
-        attend(heads, &q, kc, vc, &keys, sinks.as_deref())
+        attend(heads, &q, kc, vc, &keys, sinks.as_deref(), None)
     }
 
     fn moe(
@@ -548,6 +548,21 @@ impl Ops for CpuOps<'_> {
 }
 
 impl CpuOps<'_> {
+    /// [`Ops::linear`], without bias, for each `(w, x)`. One token's products
+    /// share one fork-join, so small matrices do not each leave threads idle.
+    /// Not for `output.weight`.
+    pub(super) fn linear_each<const N: usize>(
+        &mut self,
+        jobs: [(&str, &Vec<Vec<f32>>); N],
+    ) -> [Vec<Vec<f32>>; N] {
+        if jobs.iter().any(|(_, x)| x.len() != 1) {
+            return jobs.map(|(w, x)| self.linear(w, None, x));
+        }
+        let jobs = jobs.map(|(w, x)| (self.0.m(w), x[0].as_slice()));
+        let mut ys = QMatrix::matvecs(&jobs).into_iter();
+        std::array::from_fn(|_| vec![ys.next().expect("one output per job")])
+    }
+
     /// [`Ops::moe`] with the routes picked: each row's experts and weights,
     /// and what their weighted sum is divided by.
     pub(super) fn moe_routed(

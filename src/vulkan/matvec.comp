@@ -47,11 +47,14 @@ uint byte_at(uint o) {
     return (w[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu;
 }
 
-// The 4 bytes at any byte offset. Two shifts, as a shift by 32 is undefined.
-uint word_at(uint o) {
-    uint i = o >> 2;
-    uint sh = (o & 3u) * 8u;
-    return (w[i] >> sh) | ((w[i + 1u] << 1) << (31u - sh));
+// The 4 bytes at byte offset `o` + `d`, d < 4, and `i` words on. Do not write it
+// as (o + d) >> 2: Adreno's compiler (driver 31.0.160) drops the carry of that
+// sum and reads one word too early. Two shifts, as a shift by 32 is undefined.
+uint word_at(uint o, uint d, uint i) {
+    uint low = (o & 3u) + d;
+    uint at = (o >> 2) + (low >> 2) + i;
+    uint sh = (low & 3u) * 8u;
+    return (w[at] >> sh) | ((w[at + 1u] << 1) << (31u - sh));
 }
 
 #if defined(IQ4NL)
@@ -105,14 +108,14 @@ void main() {
         // E8M0 exponent to f32, halved.
         uint e = byte_at(o);
         float d = uintBitsToFloat(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
-        uint qo = o + 1u;
+        const uint skip = 1u;
 #else
         uint o = base + u * 18u;
         float d = half_at(o);
-        uint qo = o + 2u;
+        const uint skip = 2u;
 #endif
         for (uint i = 0u; i < 4u; i++) {
-            uint v = word_at(qo + 4u * i);
+            uint v = word_at(o, skip, i);
             for (uint k = 0u; k < 4u; k++) {
                 uint lo = (v >> (8u * k)) & 0xFu;
                 uint hi = (v >> (8u * k + 4u)) & 0xFu;

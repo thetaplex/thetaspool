@@ -4,12 +4,13 @@
 
 layout(local_size_x = 64) in;
 
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; }; // biases
 layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
 
 layout(push_constant) uniform P {
     uint d;
     uint tab_off; // per token: first entry and count
-    uint ent_off; // per entry: output row, weight, bias row or NONE
+    uint ent_off; // per entry: output row, weight, bias row (in W) or NONE
     uint out_off;
 } p;
 
@@ -28,7 +29,7 @@ void main() {
         uint at = p.ent_off + 3u * e;
         float v = uintBitsToFloat(m[m[at] + r]);
         if (m[at + 2u] != NONE) {
-            v += uintBitsToFloat(m[m[at + 2u] + r]);
+            v += uintBitsToFloat(w[m[at + 2u] + r]);
         }
         s += v * uintBitsToFloat(m[at + 1u]);
     }

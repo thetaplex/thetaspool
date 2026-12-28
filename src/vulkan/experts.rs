@@ -64,7 +64,8 @@ pub(crate) struct Moe<'a> {
     /// The tokens' inputs.
     pub xs: &'a [Vec<f32>],
     pub act: Act,
-    /// The layer's gate, up and down biases, expert after expert.
+    /// The layer's gate, up and down biases, expert after expert. Copied to the
+    /// GPU on first use.
     pub bias: Option<[&'a [f32]; 3]>,
 }
 
@@ -177,7 +178,7 @@ impl Vulkan {
         let total: usize = job.users.iter().map(Vec::len).sum();
         // The work buffer of a long batch may pass the largest buffer a shader
         // can see: run it in halves.
-        let words = t * (2 * d + 2) + total * (2 * ff + d + 4) + job.ids.len() * (2 * ff + d);
+        let words = t * (2 * d + 2) + total * (2 * ff + d + 4);
         if words * 4 > self.max_range && t > 1 {
             let half = t / 2;
             let mut out = vec![];
@@ -210,8 +211,16 @@ impl Vulkan {
         let (mut gpu, mut cpu) = self.place(st, job, cache, &s)?;
         let mut out = None;
         let mut started = false;
-        if !gpu.is_empty() && words * 4 <= self.max_range {
-            match timed(". vk submit", || self.start(st, job, &s, &gpu)) {
+        // Without room for its biases, a layer stays on the CPU.
+        let biases = match job.bias {
+            Some(b) => self.biases(st, job.layer, b),
+            None => None,
+        };
+        if !gpu.is_empty()
+            && words * 4 <= self.max_range
+            && (job.bias.is_none() || biases.is_some())
+        {
+            match timed(". vk submit", || self.start(st, job, &s, &gpu, biases)) {
                 Ok(at) => (out, started) = (Some(at), true),
                 Err(e) => eprintln!("vulkan: {e}; running these experts on the CPU"),
             }
@@ -270,6 +279,20 @@ impl Vulkan {
                 ))
             })
             .collect()
+    }
+
+    /// The descriptor set of the biases of `layer` in the GPU's memory: gate,
+    /// up, then down, each expert after expert.
+    fn biases(&self, st: &mut State, layer: usize, b: [&[f32]; 3]) -> Option<vk::DescriptorSet> {
+        if !st.biases.contains_key(&layer) {
+            let bytes: Vec<u8> = b
+                .iter()
+                .flat_map(|b| b.iter().flat_map(|v| v.to_le_bytes()))
+                .collect();
+            let buf = self.upload(st, &bytes);
+            st.biases.insert(layer, buf);
+        }
+        st.biases[&layer].as_ref().map(|b| b.set)
     }
 
     /// Give each expert a slot, copying in those that are new: (index in
@@ -413,13 +436,12 @@ impl Vulkan {
         job: &Moe,
         s: &Shapes,
         gpu: &[(usize, usize)],
+        biases: Option<vk::DescriptorSet>,
     ) -> Result<usize, vk::Result> {
         let (t, ff, d) = (job.xs.len(), s.rows[0], s.rows[2]);
         let users: usize = gpu.iter().map(|&(i, _)| job.users[i].len()).sum();
-        let per_bias = if job.bias.is_some() { 2 * ff + d } else { 0 };
         // Word offsets in the work buffer: what is copied in, then the rest.
-        let bias = t * d;
-        let index = bias + gpu.len() * per_bias;
+        let index = t * d;
         let table = index + users;
         let entries = table + 2 * t;
         let g = entries + 3 * users;
@@ -439,20 +461,14 @@ impl Vulkan {
         }
         // Per token: (output row, weight, bias row).
         let mut mine: Vec<Vec<[u32; 3]>> = vec![vec![]; t];
+        // The layer's experts, from the sizes of its bias tensors.
+        let experts = job.bias.map_or(0, |b| b[0].len() / ff);
         let mut first = 0;
-        for (n, &(i, _)) in gpu.iter().enumerate() {
-            let mut bd = NONE;
-            if let Some(b) = job.bias {
-                let e = job.ids[i];
-                let mut at = bias + n * per_bias;
-                bd = (at + 2 * ff) as u32;
-                for (b, len) in b.into_iter().zip([ff, ff, d]) {
-                    let row = &b[e * len..(e + 1) * len];
-                    let to = input[at..at + len].iter_mut();
-                    to.zip(row).for_each(|(to, v)| *to = v.to_bits());
-                    at += len;
-                }
-            }
+        for &(i, _) in gpu {
+            let bd = match job.bias {
+                Some(_) => (2 * experts * ff + job.ids[i] * d) as u32,
+                None => NONE,
+            };
             for &(row, w) in &job.users[i] {
                 input[index + first] = row as u32;
                 mine[row].push([(y + first * d) as u32, w.to_bits(), bd]);
@@ -520,12 +536,14 @@ impl Vulkan {
                 product(slot, 1, users, 0, index + from, u + from * ff);
             }
             self.barrier();
+            // Bound even without biases: some set must be there.
+            let biases = biases.unwrap_or(set);
+            self.bind(0, biases);
             for (n, _, users, from) in each() {
-                let bg = match job.bias {
-                    Some(_) => bias + n * per_bias,
-                    None => none,
+                let (bg, bu) = match job.bias {
+                    Some(_) => (job.ids[gpu[n].0] * ff, (experts + job.ids[gpu[n].0]) * ff),
+                    None => (none, none),
                 };
-                let bu = if bg == none { none } else { bg + ff };
                 let push = [
                     kind,
                     a.to_bits(),
@@ -543,11 +561,98 @@ impl Vulkan {
                 product(slot, 2, users, g + from * ff, none, y + from * d);
             }
             self.barrier();
+            self.bind(0, biases);
             let push = [d, table, entries, out].map(|v| v as u32);
             self.dispatch(self.sum, &push, d, t);
             self.barrier();
             self.copy(work, out * 4, down, 0, t * d * 4);
         })?;
         Ok(t * d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// act.comp against [`Act::apply`], with arguments that overflow a tanh
+    /// computed from exp. Skipped (passes) without a Vulkan device.
+    #[test]
+    fn activations_match_cpu_on_large_inputs() {
+        let Some(v) = Vulkan::new() else {
+            eprintln!("no Vulkan device, skipping");
+            return;
+        };
+        let large = [-1e12f32, -1e4, -200.0, -20.0, -2.0, -0.5, 0.0];
+        let large: Vec<f32> = large.iter().flat_map(|&v| [v, -v]).collect();
+        let pairs: Vec<(f32, f32)> = large
+            .iter()
+            .flat_map(|&g| large.iter().map(move |&u| (g, u)))
+            .collect();
+        let ff = pairs.len();
+        let up = v.alloc(8 * ff, Kind::Up).unwrap();
+        let work = v.alloc(8 * ff, Kind::Local).unwrap();
+        let down = v.alloc(4 * ff, Kind::Down).unwrap();
+        let input = unsafe { std::slice::from_raw_parts_mut(up.ptr.cast::<f32>(), 2 * ff) };
+        for (i, &(g, u)) in pairs.iter().enumerate() {
+            (input[i], input[ff + i]) = (g, u);
+        }
+        let acts = [
+            (0, Act::SwiGlu),
+            (
+                1,
+                Act::SwiGluOai {
+                    alpha: 1.702,
+                    limit: 7.0,
+                },
+            ),
+            (2, Act::Gelu),
+            (
+                3,
+                Act::Situ {
+                    beta: 0.5,
+                    linear: 2.0,
+                },
+            ),
+        ];
+        for (kind, act) in acts {
+            let (a, b) = match act {
+                Act::SwiGluOai { alpha, limit } => (alpha, limit),
+                Act::Situ { beta, linear } => (beta, linear),
+                _ => (0.0, 0.0),
+            };
+            let push = [
+                kind,
+                a.to_bits(),
+                b.to_bits(),
+                ff as u32,
+                0,
+                ff as u32,
+                NONE,
+                NONE,
+            ];
+            v.submit(|_| {
+                v.copy(up.buf, 0, work.buf, 0, 8 * ff);
+                v.barrier();
+                v.bind(0, work.set);
+                v.bind(1, work.set);
+                v.dispatch(v.act, &push, ff, 1);
+                v.barrier();
+                v.copy(work.buf, 0, down.buf, 0, 4 * ff);
+            })
+            .and_then(|()| v.wait())
+            .unwrap();
+            let got = unsafe { std::slice::from_raw_parts(down.ptr.cast::<f32>(), ff) };
+            for (&(g, u), &got) in pairs.iter().zip(got) {
+                let mut want = [g];
+                act.apply(&mut want, &[u]);
+                let want = want[0];
+                assert!(
+                    got == want || (got - want).abs() <= 1e-3 * want.abs() + 1e-6,
+                    "kind {kind}, gate {g}, up {u}: {got} vs {want}"
+                );
+            }
+        }
+        [up, work, down].into_iter().for_each(|b| v.free(b));
     }
 }

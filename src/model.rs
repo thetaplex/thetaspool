@@ -285,7 +285,7 @@ pub fn profile_take() -> Vec<(&'static str, f64, u64)> {
 }
 
 /// Say that architecture `name` does not use the GPU, when there is one that
-/// it cannot use: CUDA or Vulkan, and Metal too when `metal`.
+/// it cannot use: CUDA, and Metal too when `metal`.
 fn refuse_gpu(name: &str, metal: bool) {
     #[allow(unused_mut)]
     let mut found = false;
@@ -298,10 +298,6 @@ fn refuse_gpu(name: &str, metal: bool) {
     #[cfg(feature = "cuda")]
     {
         found |= crate::cuda::Cuda::present();
-    }
-    #[cfg(feature = "vulkan")]
-    {
-        found |= crate::vulkan::Vulkan::new().is_some();
     }
     if found {
         eprintln!("{name} does not run on this GPU yet: using the CPU");
@@ -980,18 +976,25 @@ impl Model {
                     .collect();
             }
         }
-        // ponytail: CUDA and Vulkan have neither Gemma 4's nor Inkling's ops
-        // yet, Metal not Inkling's: use the CPU.
+        // ponytail: CUDA has neither Gemma 4's nor Inkling's ops yet, Metal not
+        // Inkling's: use the CPU. Vulkan runs matrices and experts under the CPU
+        // ops, so it takes every architecture.
         let refused = match cfg.arch {
             Arch::Gemma4 => Some("gemma4"),
             Arch::Inkling => Some("inkling2_loop"),
             _ => None,
         };
-        if use_gpu && let Some(name) = refused {
+        // Vulkan asked for on a Mac runs what Metal does not.
+        let vulkan_instead = cfg!(all(target_os = "macos", feature = "vulkan"))
+            && std::env::var_os("THETASPOOL_VULKAN").is_some();
+        if use_gpu
+            && !vulkan_instead
+            && let Some(name) = refused
+        {
             refuse_gpu(name, cfg.arch == Arch::Inkling);
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
-        let other_gpu = use_gpu && refused.is_none();
+        #[cfg(feature = "cuda")]
+        let cuda_takes = use_gpu && refused.is_none();
         let store = Arc::new(ExpertStore::open(&g, cfg.layers + mtp.is_some() as usize)?);
         // Matrices the GPU multiplies besides the experts; the embedding
         // tables are only read row by row, on the CPU.
@@ -1033,14 +1036,14 @@ impl Model {
                 None
             },
             #[cfg(feature = "cuda")]
-            cuda: if other_gpu {
+            cuda: if cuda_takes {
                 crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new)
             } else {
                 None
             },
             // A Mac starts Vulkan only when the variable asks for it.
             #[cfg(feature = "vulkan")]
-            vulkan: if other_gpu
+            vulkan: if use_gpu
                 && (!cfg!(target_os = "macos") || std::env::var_os("THETASPOOL_VULKAN").is_some())
             {
                 crate::vulkan::Vulkan::new()
@@ -1061,7 +1064,11 @@ impl Model {
             #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut model = model;
             if let Some(v) = &model.vulkan {
-                v.plan(&model.experts, model.cfg.layers, trunk);
+                let biases: u64 = (model.g.tensors.iter())
+                    .filter(|t| t.0.ends_with("_exps.bias"))
+                    .map(|t| t.1.nbytes)
+                    .sum();
+                v.plan(&model.experts, model.cfg.layers, trunk + biases as usize);
                 // Asked for on a Mac: in place of Metal.
                 #[cfg(target_os = "macos")]
                 {
@@ -1293,6 +1300,20 @@ impl Model {
         if let Some(v) = &mut self.vulkan {
             v.force(slots, range, staged);
         }
+    }
+
+    /// The same `xs` times each of `ms` in one Vulkan submission; None when
+    /// Vulkan is not in use or cannot take them.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vulkan_each(
+        &self,
+        ms: &[QMatrix],
+        xs: &[Vec<f32>],
+    ) -> Option<Vec<Vec<Vec<f32>>>> {
+        self.vulkan
+            .as_ref()
+            .filter(|_| self.backend() == "vulkan")?
+            .matmul_each(ms, xs)
     }
 
     /// Experts in the Vulkan GPU's memory.

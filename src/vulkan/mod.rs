@@ -77,7 +77,10 @@ struct State {
     /// Trunk weights by (address, length) of their bytes in the GGUF map;
     /// None when they did not fit the budget.
     weights: HashMap<(usize, usize), Option<Buf>>,
+    /// Bytes of `weights` and `biases`.
     weight_bytes: usize,
+    /// The experts' biases by layer; None when they did not fit.
+    biases: HashMap<usize, Option<Buf>>,
     /// The routed experts held in the GPU's memory.
     slots: experts::Slots,
     /// Inputs, activations and results of one submission, grown as needed.
@@ -143,8 +146,37 @@ fn force_integrated(mode: &Option<String>) -> bool {
 /// Vendor IDs of Intel and Qualcomm, whose integrated GPUs default to the CPU path.
 const SLOWER_THAN_CPU: [u32; 2] = [0x8086, 0x5143];
 
+/// Which of the `devices`, (type, vendor ID), to use: a discrete GPU, else an
+/// integrated one, else a virtual one. An integrated GPU that defaults to the
+/// CPU is passed over unless forced, and a software device unless `allow_cpu`.
+fn choose(
+    devices: &[(vk::PhysicalDeviceType, u32)],
+    allow_cpu: bool,
+    force_integrated: bool,
+) -> Option<usize> {
+    use vk::PhysicalDeviceType as T;
+    let rank = |&(t, vendor): &(T, u32)| match t {
+        T::DISCRETE_GPU => Some(0),
+        T::INTEGRATED_GPU if force_integrated || !SLOWER_THAN_CPU.contains(&vendor) => Some(1),
+        T::VIRTUAL_GPU => Some(2),
+        T::CPU if allow_cpu => Some(3),
+        _ => None,
+    };
+    (0..devices.len())
+        .filter_map(|i| Some((rank(&devices[i])?, i)))
+        .min()
+        .map(|(_, i)| i)
+}
+
+fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
+    props
+        .device_name_as_c_str()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl Vulkan {
-    /// The first usable GPU, preferring an integrated or discrete one; None
+    /// The GPU [`choose`] picks; None
     /// without a loader, a device or a compute queue, or when
     /// `THETASPOOL_VULKAN=0`. Software devices (llvmpipe) are skipped unless
     /// `THETASPOOL_VULKAN=cpu`, which tests use.
@@ -261,39 +293,36 @@ impl Vulkan {
         let pds = unsafe { instance.enumerate_physical_devices() }.map_err(err("devices"))?;
         #[cfg(unix)]
         drop(quiet);
-        let rank = |t: vk::PhysicalDeviceType| match t {
-            vk::PhysicalDeviceType::INTEGRATED_GPU => Some(0),
-            vk::PhysicalDeviceType::DISCRETE_GPU => Some(1),
-            vk::PhysicalDeviceType::VIRTUAL_GPU => Some(2),
-            vk::PhysicalDeviceType::CPU if allow_cpu => Some(3),
-            _ => None,
-        };
-        let (pd, props, qf) = pds
+        let usable: Vec<_> = pds
             .iter()
             .filter_map(|&pd| {
                 let props = unsafe { instance.get_physical_device_properties(pd) };
                 if props.api_version < vk::API_VERSION_1_1 {
                     return None;
                 }
-                let r = rank(props.device_type)?;
                 let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) }
                     .iter()
                     .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))?;
-                Some((r, pd, props, qf as u32))
+                Some((pd, props, qf as u32))
             })
-            .min_by_key(|c| c.0)
-            .map(|(_, pd, props, qf)| (pd, props, qf))
-            .ok_or("no Vulkan GPU with a compute queue")?;
-        let name = props
-            .device_name_as_c_str()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .collect();
+        let kinds: Vec<_> = usable
+            .iter()
+            .map(|d| (d.1.device_type, d.1.vendor_id))
+            .collect();
+        let Some(chosen) = choose(&kinds, allow_cpu, force_integrated) else {
+            // Say why when the only GPUs are ones that default to the CPU.
+            return Err(match choose(&kinds, allow_cpu, true) {
+                Some(i) => format!(
+                    "{}: this integrated GPU defaults to the faster CPU path; set THETASPOOL_VULKAN=1 to force Vulkan",
+                    device_name(&usable[i].1)
+                ),
+                None => "no Vulkan GPU with a compute queue".to_string(),
+            });
+        };
+        let (pd, props, qf) = usable[chosen];
+        let name = device_name(&props);
         let integrated = props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
-        if integrated && SLOWER_THAN_CPU.contains(&props.vendor_id) && !force_integrated {
-            return Err(format!(
-                "{name}: this integrated GPU defaults to the faster CPU path; set THETASPOOL_VULKAN=1 to force Vulkan"
-            ));
-        }
 
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default()
@@ -522,6 +551,7 @@ impl Vulkan {
             st: Mutex::new(State {
                 weights: HashMap::new(),
                 weight_bytes: 0,
+                biases: HashMap::new(),
                 slots: experts::Slots::default(),
                 up: None,
                 work: None,
@@ -743,24 +773,26 @@ impl Vulkan {
     fn weights(&self, st: &mut State, m: &QMatrix) -> Option<vk::DescriptorSet> {
         let key = (m.data.as_ptr() as usize, m.data.len());
         if !st.weights.contains_key(&key) {
-            let size = (m.data.len() + PAD).next_multiple_of(4);
-            let b = (st.weight_bytes + st.slots.bytes() + size <= self.budget)
-                .then(|| self.alloc(size, Kind::Local).ok())
-                .flatten();
-            let b = b.and_then(|b| match self.fill(&b, m.data) {
-                Ok(()) => Some(b),
-                Err(e) => {
-                    eprintln!("vulkan: copying weights: {e}");
-                    self.free(b);
-                    None
-                }
-            });
-            if b.is_some() {
-                st.weight_bytes += size;
-            }
+            let b = self.upload(st, m.data);
             st.weights.insert(key, b);
         }
         st.weights[&key].as_ref().map(|b| b.set)
+    }
+
+    /// `data` in a new buffer in the GPU's memory, if the budget has room.
+    fn upload(&self, st: &mut State, data: &[u8]) -> Option<Buf> {
+        let size = (data.len() + PAD).next_multiple_of(4);
+        if st.weight_bytes + st.slots.bytes() + size > self.budget {
+            return None;
+        }
+        let b = self.alloc(size, Kind::Local).ok()?;
+        if let Err(e) = self.fill(&b, data) {
+            eprintln!("vulkan: copying weights: {e}");
+            self.free(b);
+            return None;
+        }
+        st.weight_bytes += size;
+        Some(b)
     }
 
     /// Whether the CPU writes `b` directly.
@@ -790,61 +822,90 @@ impl Vulkan {
     /// `m` times each of `xs`, waiting for the result; None when `m` has no
     /// kernel or its weights do not fit.
     pub fn matmul(&self, m: &QMatrix, xs: &[impl AsRef<[f32]>]) -> Option<Vec<Vec<f32>>> {
+        self.matmul_each(std::slice::from_ref(m), xs)?.pop()
+    }
+
+    /// [`Self::matmul`] of the same `xs` by each of `ms`, in one submission;
+    /// None unless all of them can run here.
+    pub fn matmul_each(
+        &self,
+        ms: &[QMatrix],
+        xs: &[impl AsRef<[f32]>],
+    ) -> Option<Vec<Vec<Vec<f32>>>> {
         // On integrated GPUs, one-token decoding does not amortise Vulkan's
         // command submission and fence wait. Let the CPU's SIMD matvec handle
         // it; retain Vulkan for batched prompt work.
-        if xs.is_empty() || !self.takes(xs.len()) {
+        if ms.is_empty() || xs.is_empty() || !self.takes(xs.len()) {
             return None;
         }
-        let pipeline = self.kernel(m.ty, m.cols, m.data.len())?;
-        let ntok = xs.len();
-        let (xn, yn) = (ntok * m.cols, ntok * m.rows);
-        if (xn + yn) * 4 > self.max_range {
+        let pipelines = ms
+            .iter()
+            .map(|m| self.kernel(m.ty, m.cols, m.data.len()))
+            .collect::<Option<Vec<_>>>()?;
+        let (ntok, cols) = (xs.len(), ms[0].cols);
+        let xn = ntok * cols;
+        let yn: usize = ms.iter().map(|m| ntok * m.rows).sum();
+        if (xn + yn) * 4 > self.max_range || ms.iter().any(|m| m.cols != cols) {
             return None;
         }
         let mut st = self.st.lock().unwrap();
         let st = &mut *st;
-        let w = self.weights(st, m)?;
+        let weights = ms
+            .iter()
+            .map(|m| self.weights(st, m))
+            .collect::<Option<Vec<_>>>()?;
         let (up, _, upp) = self.grow(&mut st.up, xn * 4, Kind::Up)?;
         let (work, set, _) = self.grow(&mut st.work, (xn + yn) * 4, Kind::Local)?;
         let (down, _, downp) = self.grow(&mut st.down, yn * 4, Kind::Down)?;
         for (t, v) in xs.iter().enumerate() {
             let v = v.as_ref();
-            assert_eq!(v.len(), m.cols);
-            let at = unsafe { upp.cast::<f32>().add(t * m.cols) };
-            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), at, m.cols) };
+            assert_eq!(v.len(), cols);
+            let at = unsafe { upp.cast::<f32>().add(t * cols) };
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), at, cols) };
         }
-        let push = [
-            0,
-            m.rows,
-            m.cols,
-            m.row_bytes(),
-            ntok,
-            0,
-            NONE as usize,
-            xn,
-            m.rows,
-        ]
-        .map(|v| v as u32);
         let ok = timed(". vk matmul", || {
             self.submit(|_| {
                 self.copy(up, 0, work, 0, xn * 4);
                 self.barrier();
-                self.bind(0, w);
                 self.bind(1, set);
-                self.dispatch(pipeline, &push, m.rows, ntok.div_ceil(NT));
+                let mut y_off = xn;
+                for ((m, &pipeline), &w) in ms.iter().zip(&pipelines).zip(&weights) {
+                    let push = [
+                        0,
+                        m.rows,
+                        cols,
+                        m.row_bytes(),
+                        ntok,
+                        0,
+                        NONE as usize,
+                        y_off,
+                        m.rows,
+                    ]
+                    .map(|v| v as u32);
+                    self.bind(0, w);
+                    self.dispatch(pipeline, &push, m.rows, ntok.div_ceil(NT));
+                    y_off += ntok * m.rows;
+                }
                 self.barrier();
                 self.copy(work, xn * 4, down, 0, yn * 4);
             })
             .and_then(|()| self.wait())
         });
         if let Err(e) = ok {
-            // A lost device or a driver error: let the CPU do this product.
+            // A lost device or a driver error: let the CPU do these products.
             eprintln!("vulkan: {e}; running this product on the CPU");
             return None;
         }
-        let out = unsafe { std::slice::from_raw_parts(downp.cast::<f32>(), yn) };
-        Some(out.chunks(m.rows).map(<[f32]>::to_vec).collect())
+        let mut out = unsafe { std::slice::from_raw_parts(downp.cast::<f32>(), yn) };
+        Some(
+            ms.iter()
+                .map(|m| {
+                    let (these, rest) = out.split_at(ntok * m.rows);
+                    out = rest;
+                    these.chunks(m.rows).map(<[f32]>::to_vec).collect()
+                })
+                .collect(),
+        )
     }
 }
 
@@ -865,6 +926,7 @@ impl Drop for Vulkan {
             .drain()
             .filter_map(|(_, b)| b)
             .chain(st.slots.drain())
+            .chain(st.biases.drain().filter_map(|(_, b)| b))
             .chain(st.up.take())
             .chain(st.work.take())
             .chain(st.down.take())
@@ -914,6 +976,24 @@ mod tests {
             assert_ne!(id(), before);
         }
         assert_eq!(id(), before);
+    }
+
+    #[test]
+    fn a_discrete_gpu_wins_and_a_slow_one_hides_no_other() {
+        use vk::PhysicalDeviceType as T;
+        let intel = (T::INTEGRATED_GPU, 0x8086);
+        let amd = (T::INTEGRATED_GPU, 0x1002);
+        let radeon = (T::DISCRETE_GPU, 0x1002);
+        let soft = (T::CPU, 0x10005);
+        for force in [false, true] {
+            assert_eq!(choose(&[intel, radeon], false, force), Some(1));
+            assert_eq!(choose(&[amd, radeon], false, force), Some(1));
+        }
+        assert_eq!(choose(&[intel, amd], false, false), Some(1));
+        assert_eq!(choose(&[intel, amd], false, true), Some(0));
+        assert_eq!(choose(&[intel], false, false), None);
+        assert_eq!(choose(&[intel, soft], true, false), Some(1));
+        assert_eq!(choose(&[soft], false, false), None);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn gelu(x: f32) -> f32 {
 }
 
 impl Act {
-    fn apply(self, g: &mut [f32], u: &[f32]) {
+    pub(crate) fn apply(self, g: &mut [f32], u: &[f32]) {
         match self {
             Act::SwiGlu => g
                 .iter_mut()
@@ -443,7 +443,15 @@ impl Ops for CpuOps<'_> {
 
     fn linear(&mut self, w: &str, bias: Option<&str>, x: &Self::A) -> Self::A {
         let split = (w == "output.weight").then(|| self.0.split_output(x));
-        let mut ys = split.flatten().unwrap_or_else(|| self.0.m(w).matmul(x));
+        let mut ys = split.flatten().unwrap_or_else(|| {
+            let m = self.0.m(w);
+            // The head too: the split head is only built for the CPU backend.
+            #[cfg(feature = "vulkan")]
+            if let Some(y) = self.0.vulkan_each(&[m], x) {
+                return y.into_iter().flatten().collect();
+            }
+            m.matmul(x)
+        });
         if let Some(b) = bias {
             add_bias(&mut ys, &self.0.vec(b));
         }
@@ -451,6 +459,17 @@ impl Ops for CpuOps<'_> {
     }
 
     fn linears(&mut self, ws: &[(&str, &str)], x: &Self::A) -> Vec<Self::A> {
+        // One submission for all of them.
+        #[cfg(feature = "vulkan")]
+        if let Some(mut ys) = self
+            .0
+            .vulkan_each(&ws.iter().map(|w| self.0.m(w.0)).collect::<Vec<_>>(), x)
+        {
+            for (ys, (_, b)) in ys.iter_mut().zip(ws) {
+                add_bias(ys, &self.0.vec(b));
+            }
+            return ys;
+        }
         if x.len() > 1 && !team::engaged() {
             return ws.iter().map(|(w, b)| self.linear(w, Some(b), x)).collect();
         }
@@ -563,7 +582,12 @@ impl CpuOps<'_> {
         &mut self,
         jobs: [(&str, &Vec<Vec<f32>>); N],
     ) -> [Vec<Vec<f32>>; N] {
-        if jobs.iter().any(|(_, x)| x.len() != 1) {
+        // Vulkan takes each product by itself.
+        #[cfg(feature = "vulkan")]
+        let on_gpu = self.0.backend() == "vulkan";
+        #[cfg(not(feature = "vulkan"))]
+        let on_gpu = false;
+        if on_gpu || jobs.iter().any(|(_, x)| x.len() != 1) {
             return jobs.map(|(w, x)| self.linear(w, None, x));
         }
         let jobs = jobs.map(|(w, x)| (self.0.m(w), x[0].as_slice()));

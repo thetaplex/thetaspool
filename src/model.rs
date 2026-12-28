@@ -638,7 +638,7 @@ pub fn bench_attention(
         hd,
         scale: 1.0 / (hd as f32).sqrt(),
     };
-    attend::attend(heads, q, kc, vc, &keys, sinks)
+    attend::attend(heads, q, kc, vc, &keys, sinks, None)
 }
 
 /// The expert part of one gpt-oss layer for the tokens `xs`, as a reply runs
@@ -2378,7 +2378,7 @@ impl Model {
             scale: 1.0 / (hd as f32).sqrt(),
         };
         let q: Vec<&[f32]> = qs.iter().map(Vec::as_slice).collect();
-        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None);
+        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None, None);
         for (out, gate) in outs.iter_mut().zip(&gates) {
             out.iter_mut()
                 .zip(gate)

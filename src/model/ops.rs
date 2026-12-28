@@ -486,7 +486,7 @@ impl Ops for CpuOps<'_> {
             scale: a.scale,
         };
         let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
-        attend(heads, &q, kc, vc, &keys, sinks.as_deref())
+        attend(heads, &q, kc, vc, &keys, sinks.as_deref(), None)
     }
 
     fn moe(

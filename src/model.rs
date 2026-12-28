@@ -1182,26 +1182,14 @@ impl Model {
         let state = c.lin_nv * c.lin_dv * c.lin_dk + conv * c.conv_k.saturating_sub(1);
         budget::Shape {
             fixed: (linear * state as u64 + short as u64) * 4,
-            // Keys and values, and the indexer's raw and pooled keys. On the
-            // CPU a batch also copies the keys and values of one layer at a
-            // time ([`attend::PACKED_BYTES`] a value).
+            // Keys and values, and the indexer's raw and pooled keys.
             per_position: kv as u64
                 * if matches!(self.empty_kv(), Kv::Full(_)) {
                     8
                 } else {
                     4
                 }
-                + indexed * (c.idx_heads * c.idx_dim * 4) as u64
-                + if self.backend() == "cpu" {
-                    let widest = (0..c.slots())
-                        .filter(|&l| c.is_linear.get(l) != Some(&true))
-                        .map(|l| self.layer_kvdim(l))
-                        .max()
-                        .unwrap_or(0);
-                    (2 * widest * attend::PACKED_BYTES) as u64
-                } else {
-                    0
-                },
+                + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
             per_batch_token: self.widths().batch_token_bytes(),
         }
     }
@@ -1227,7 +1215,15 @@ impl Model {
                 v.reserve_total(positions * self.layer_kvdim(l));
             }
         }
-        let need = self.memory_shape().need(positions, batch.min(new)) + kept;
+        // Not state, so not in the shape: a CPU batch copies the keys and
+        // values of one layer at a time ([`attend::PACKED_BYTES`] a value).
+        let widest = (0..st.layers.len())
+            .filter(|&l| matches!(st.layers[l], LayerState::Attn { .. }))
+            .map(|l| self.layer_kvdim(l))
+            .max()
+            .unwrap_or(0);
+        let copy = (positions * widest * 2 * attend::PACKED_BYTES) as u64;
+        let need = self.memory_shape().need(positions, batch.min(new)) + copy + kept;
         self.experts.reserve(need);
         need
     }

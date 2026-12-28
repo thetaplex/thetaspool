@@ -23,6 +23,7 @@ f16, loses 15 ms a token when told to use f32 (58 against 43 ms, M3 Pro).
    for that call only: converting them again for every query made a 715-token
    gpt-oss prompt spend 21 % more time in attention than with f32 caches
    (i7-1265U). The memory budget counts this copy (ADR 43).
+   ARM64 keeps the copy in f16: converting it once was slower there (M3 Pro).
 3. A value outside the f16 range is kept as the largest f16 of its sign.
    llama.cpp makes it infinity, which spoils every later token.
 4. Metal and CUDA keep f16 too.

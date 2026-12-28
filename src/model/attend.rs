@@ -79,6 +79,7 @@ trait Elem: Copy + Default + Send + Sync {
     /// each time cost more than the f16 rows saved.
     type Packed: Elem;
     /// Whether these are f16 values, converted as they are read.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     const HALF: bool;
 
     /// `src` as [`Self::Packed`] into `dst`, as long.
@@ -154,6 +155,9 @@ impl Elem for f32 {
 /// `fcvtl`, baseline on ARM64 (`vcvt_f32_f16` is unstable).
 #[cfg(target_arch = "aarch64")]
 impl Elem for Half {
+    // f16 stays: converting once was slower here, in attention 1.93 against
+    // 1.42 s on a 1,302-token gpt-oss prompt and 3.21 against 2.95 s on a
+    // 1,390-token Gemma 4 one (M3 Pro, means of 3).
     type Packed = Half;
     const HALF: bool = true;
 

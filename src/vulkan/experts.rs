@@ -231,6 +231,7 @@ impl Vulkan {
         if !started {
             cpu.extend(gpu.drain(..).map(|g| g.0));
         }
+        let sent = std::time::Instant::now();
         // On the CPU while the GPU works.
         let theirs = timed(". vk cpu experts", || self.on_cpu(job, cache, &cpu));
         let mut sums = vec![vec![0.0f32; d]; t];
@@ -242,11 +243,15 @@ impl Vulkan {
             // One line a layer of a prompt, to see which layers and which
             // pass are slow.
             if t > 1 && std::env::var_os("THETASPOOL_PROFILE").is_some() {
+                let gpu_time = self.stamped_ms();
                 eprintln!(
-                    "vulkan: layer {}: {t} tokens, {} experts here and {} on the CPU, waited {:.1} ms",
+                    "vulkan: {:.1} s: layer {}: {t} tokens, {} experts here and {} on the CPU, GPU {} ms, done {:.1} ms after the submission, waited {:.1} ms",
+                    self.opened.elapsed().as_secs_f64(),
                     job.layer,
                     gpu.len(),
                     cpu.len(),
+                    gpu_time.map_or("?".into(), |ms| format!("{ms:.1}")),
+                    sent.elapsed().as_secs_f64() * 1e3,
                     since.elapsed().as_secs_f64() * 1e3
                 );
             }
@@ -550,6 +555,7 @@ impl Vulkan {
             Act::Situ { beta, linear } => (3, beta, linear),
         };
         self.submit(|_| {
+            self.stamp(false);
             self.copy(up, 0, work, 0, g * 4);
             self.barrier();
             self.bind(1, set);
@@ -588,6 +594,7 @@ impl Vulkan {
             self.dispatch(self.sum, &push, d, t);
             self.barrier();
             self.copy(work, out * 4, down, 0, t * d * 4);
+            self.stamp(true);
         })?;
         Ok(t * d)
     }

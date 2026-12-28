@@ -124,6 +124,11 @@ pub struct Vulkan {
     tuned: [OnceLock<Option<tune::Tuned>>; TYPES.len()],
     /// Shapes not to time, for one token and for more.
     forced: [Option<(u32, u32)>; 2],
+    /// Under `THETASPOOL_PROFILE`, where the queue can: two GPU timestamps, the
+    /// bits of them that count, and the nanoseconds of a step.
+    stamps: Option<(vk::QueryPool, u64, f32)>,
+    /// When the GPU was opened, for the times printed under the profile.
+    opened: std::time::Instant,
     /// Seconds an empty submission takes.
     latency: OnceLock<f64>,
     act: vk::Pipeline,
@@ -532,6 +537,21 @@ impl Vulkan {
             }
         };
         std::mem::forget(fail);
+        // Only the profile reads them.
+        let queues = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let bits = queues[qf as usize].timestamp_valid_bits;
+        let stamps = (bits > 0 && std::env::var_os("THETASPOOL_PROFILE").is_some())
+            .then(|| {
+                let info = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2);
+                unsafe { device.create_query_pool(&info, None) }.ok()
+            })
+            .flatten()
+            .map(|pool| {
+                let mask = u64::MAX >> (64 - bits.min(64));
+                (pool, mask, props.limits.timestamp_period)
+            });
         Ok(Self {
             _entry: entry,
             instance,
@@ -550,6 +570,8 @@ impl Vulkan {
             layout,
             tuned: Default::default(),
             forced,
+            stamps,
+            opened: std::time::Instant::now(),
             latency: OnceLock::new(),
             act,
             sum,
@@ -735,6 +757,30 @@ impl Vulkan {
                 self.fence,
             )
         }
+    }
+
+    /// Note the GPU's time in the command buffer: `end` false first, then true.
+    fn stamp(&self, end: bool) {
+        let Some((pool, ..)) = self.stamps else {
+            return;
+        };
+        let (d, c) = (&self.device, self.cmd);
+        let stage = if end {
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE
+        } else {
+            unsafe { d.cmd_reset_query_pool(c, pool, 0, 2) };
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        };
+        unsafe { d.cmd_write_timestamp(c, stage, pool, u32::from(end)) };
+    }
+
+    /// Milliseconds between the two stamps of the last submission waited for.
+    fn stamped_ms(&self) -> Option<f64> {
+        let (pool, mask, period) = self.stamps?;
+        let mut t = [0u64; 2];
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        unsafe { self.device.get_query_pool_results(pool, 0, &mut t, flags) }.ok()?;
+        Some((t[1].wrapping_sub(t[0]) & mask) as f64 * f64::from(period) / 1e6)
     }
 
     fn wait(&self) -> Result<(), vk::Result> {
@@ -1069,6 +1115,9 @@ impl Drop for Vulkan {
         unsafe {
             let d = &self.device;
             d.destroy_fence(self.fence, None);
+            if let Some((pool, ..)) = self.stamps {
+                d.destroy_query_pool(pool, None);
+            }
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
             let attention = self.st.get_mut().unwrap().attention.iter();
@@ -1230,7 +1279,7 @@ mod tests {
             return;
         };
         eprintln!("vulkan device: {}", v.name());
-        for shape in [(1, 1), (16, 1), (64, 1), (1, 4), (4, 4), (64, 4)] {
+        for shape in [(1, 1), (16, 1), (64, 1), (1, 4), (4, 4), (16, 4), (64, 4)] {
             v.respecialize(shape);
             check_all(&v);
         }

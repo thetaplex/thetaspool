@@ -161,12 +161,12 @@ impl Ops for CudaOps<'_> {
         assert!(hd <= 256);
         // Append on the attention stream. Store downloads changed rows only
         // when the CPU needs them, for example to take a snapshot.
-        let [kp, vp] = [(kc, k), (vc, v)].map(|(cache, x)| {
-            let (old, add) = (pos * x.n, x.t * x.n);
-            let base = cache.full_mut().cuda_append(self.g, old, add);
-            self.g.copy_d2d(base + 4 * old as u64, x.buf.ptr(), add * 4);
-            base
-        });
+        assert_eq!((k.t, k.n), (v.t, v.n));
+        let (old, add) = (pos * k.n, k.t * k.n);
+        let [kp, vp] = [kc, vc].map(|c| c.device_mut().cuda_append(self.g, old, add));
+        let at = 2 * old as u64;
+        self.g
+            .kv_half([k.buf.ptr(), kp + at, v.buf.ptr(), vp + at], add);
         let out = self.new_act(q.t, nh * hd);
         let sinks = a.sinks.map(|s| self.v(s)).unwrap_or(0);
         if q.t > 16 && nh / nkv == 8 && hd.is_multiple_of(32) && self.g.tensor() {

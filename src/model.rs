@@ -816,10 +816,10 @@ struct Undo {
 }
 
 impl LayerState {
-    fn empty_attn(full: bool) -> Self {
+    fn empty_attn(kv: &Kv) -> Self {
         Self::Attn {
-            k: Kv::new(full),
-            v: Kv::new(full),
+            k: kv.clone(),
+            v: kv.clone(),
             idx_raw: vec![],
             idx_blocks: Blocks::default(),
         }
@@ -1381,14 +1381,27 @@ impl Model {
         self.f32_kv = true;
     }
 
-    /// Whether the caches of new states are f32.
+    /// Whether the caches of new states are f32. CUDA's kernels read f16 only.
     fn full_kv(&self) -> bool {
-        self.f32_kv || matches!(self.backend(), "metal" | "cuda")
+        match self.backend() {
+            "metal" => true,
+            "cuda" => false,
+            _ => self.f32_kv,
+        }
+    }
+
+    /// An empty attention cache for this backend.
+    fn empty_kv(&self) -> Kv {
+        if self.backend() == "cuda" {
+            Kv::Device(Store::default())
+        } else {
+            Kv::new(self.full_kv())
+        }
     }
 
     pub fn new_state(&self) -> State {
         let c = &self.cfg;
-        let full = self.full_kv();
+        let kv = self.empty_kv();
         let conv_dim = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let layers = (0..c.slots())
             .map(|l| {
@@ -1398,7 +1411,7 @@ impl Model {
                         ssm: Store::zeros(c.lin_nv * c.lin_dv * c.lin_dk),
                     }
                 } else {
-                    LayerState::empty_attn(full)
+                    LayerState::empty_attn(&kv)
                 }
             })
             .collect();
@@ -1420,7 +1433,7 @@ impl Model {
                     .flat_map(|_| widths.map(|w| vec![0.0; (k.conv_len - 1) * w]))
                     .collect()
             }),
-            mtp: LayerState::empty_attn(full),
+            mtp: LayerState::empty_attn(&kv),
             tapped: vec![],
             pending: None,
             paired: None,

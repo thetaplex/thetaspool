@@ -1,5 +1,5 @@
-//! Attention keys and values as a sequence keeps them: f16 on the CPU, as
-//! llama.cpp does, and f32 for the Metal and CUDA kernels (ADR 45).
+//! Attention keys and values as a sequence keeps them: f16 on the CPU and on
+//! CUDA, as llama.cpp does, and f32 for the Metal kernels (ADR 45).
 
 use crate::store::Store;
 
@@ -14,7 +14,7 @@ const MAX: f32 = 65504.0;
 
 impl Half {
     /// Nearest, ties to even; out of range stops at `MAX`, NaN stays NaN.
-    fn new(v: f32) -> Self {
+    pub(crate) fn new(v: f32) -> Self {
         let x = v.clamp(-MAX, MAX).to_bits();
         let (sign, a) = (((x >> 16) & 0x8000) as u16, x & 0x7fff_ffff);
         let magnitude = if a > 0x7f80_0000 {
@@ -87,7 +87,9 @@ fn narrow(x: &[f32], out: &mut Vec<Half>) {
 #[derive(Clone)]
 pub(crate) enum Kv {
     Half(Vec<Half>),
-    /// In memory that the GPU kernels read and write.
+    /// In memory that the CUDA kernels read and write.
+    Device(Store<Half>),
+    /// In memory that the Metal kernels read and write.
     Full(Store),
 }
 
@@ -99,7 +101,7 @@ pub(crate) enum KvRef<'a> {
 }
 
 impl Kv {
-    /// An empty cache: `full` for the backends whose kernels read f32.
+    /// An empty cache: `full` for f32.
     pub fn new(full: bool) -> Self {
         if full {
             Self::Full(Store::default())
@@ -111,6 +113,7 @@ impl Kv {
     pub fn len(&self) -> usize {
         match self {
             Self::Half(v) => v.len(),
+            Self::Device(s) => s.len(),
             Self::Full(s) => s.len(),
         }
     }
@@ -118,6 +121,7 @@ impl Kv {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Half(v) => v.len() * 2,
+            Self::Device(s) => s.len() * 2,
             Self::Full(s) => s.len() * 4,
         }
     }
@@ -125,6 +129,7 @@ impl Kv {
     pub fn reserve_total(&mut self, n: usize) {
         match self {
             Self::Half(v) => v.reserve_exact(n.saturating_sub(v.len())),
+            Self::Device(s) => s.reserve_total(n),
             Self::Full(s) => s.reserve_total(n),
         }
     }
@@ -132,6 +137,7 @@ impl Kv {
     pub fn truncate(&mut self, n: usize) {
         match self {
             Self::Half(v) => v.truncate(n),
+            Self::Device(s) => s.truncate(n),
             Self::Full(s) => s.truncate(n),
         }
     }
@@ -139,6 +145,12 @@ impl Kv {
     pub fn extend_from_slice(&mut self, x: &[f32]) {
         match self {
             Self::Half(v) => narrow(x, v),
+            // The CPU ran a layer that has no kernel.
+            Self::Device(s) => {
+                let mut h = vec![];
+                narrow(x, &mut h);
+                s.extend_from_slice(&h);
+            }
             Self::Full(s) => s.extend_from_slice(x),
         }
     }
@@ -146,16 +158,26 @@ impl Kv {
     pub fn view(&self) -> KvRef<'_> {
         match self {
             Self::Half(v) => KvRef::Half(v),
+            Self::Device(s) => KvRef::Half(s),
             Self::Full(s) => KvRef::Full(s),
         }
     }
 
-    /// The f32 buffer, for a GPU kernel.
-    #[cfg_attr(not(any(target_os = "macos", feature = "cuda")), allow(dead_code))]
+    /// The f16 buffer, for a CUDA kernel.
+    #[cfg(feature = "cuda")]
+    pub fn device_mut(&mut self) -> &mut Store<Half> {
+        match self {
+            Self::Device(s) => s,
+            _ => unreachable!("CUDA keeps f16 keys and values"),
+        }
+    }
+
+    /// The f32 buffer, for a Metal kernel.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn full_mut(&mut self) -> &mut Store {
         match self {
             Self::Full(s) => s,
-            Self::Half(_) => unreachable!("a GPU backend keeps f32 keys and values"),
+            _ => unreachable!("Metal keeps f32 keys and values"),
         }
     }
 }
@@ -164,6 +186,24 @@ impl Kv {
 mod tests {
     use super::*;
     use crate::quant::f16_to_f32;
+
+    #[test]
+    fn a_device_cache_narrows_like_the_cpu_one() {
+        let x: Vec<f32> = (0..3000).map(|i| (i as f32 * 0.7).sin() * 1e5).collect();
+        let (mut a, mut b) = (Kv::new(false), Kv::Device(Store::default()));
+        for kv in [&mut a, &mut b] {
+            kv.extend_from_slice(&x[..1001]);
+            kv.truncate(999);
+            kv.extend_from_slice(&x[999..]);
+        }
+        let halves = |kv: &Kv| match kv.view() {
+            KvRef::Half(h) => h.to_vec(),
+            KvRef::Full(_) => unreachable!(),
+        };
+        assert_eq!(halves(&a), halves(&b));
+        assert_eq!((b.len(), b.bytes()), (3000, 6000));
+        assert_eq!(halves(&b.clone()), halves(&a));
+    }
 
     #[test]
     fn narrows_to_the_nearest_f16_and_never_to_infinity() {

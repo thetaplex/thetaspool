@@ -78,6 +78,20 @@ trait Elem: Copy + Default + Send + Sync {
     /// `p` points to 4 of them.
     #[cfg(target_arch = "aarch64")]
     unsafe fn quad(p: *const Self) -> std::arch::aarch64::float32x4_t;
+
+    /// The 16 values at `p`.
+    ///
+    /// # Safety
+    /// `p` points to 16 of them, and the CPU has AVX-512F.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn wide(p: *const Self) -> std::arch::x86_64::__m512;
+
+    /// The 8 values at `a`, then the 8 at `b`.
+    ///
+    /// # Safety
+    /// Each points to 8 of them, and the CPU has AVX-512F.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn wide2(a: *const Self, b: *const Self) -> std::arch::x86_64::__m512;
 }
 
 impl Elem for f32 {
@@ -91,6 +105,24 @@ impl Elem for f32 {
     unsafe fn quad(p: *const Self) -> std::arch::aarch64::float32x4_t {
         // SAFETY: by this function's contract.
         unsafe { std::arch::aarch64::vld1q_f32(p) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn wide(p: *const Self) -> std::arch::x86_64::__m512 {
+        // SAFETY: by the function's contract.
+        unsafe { std::arch::x86_64::_mm512_loadu_ps(p) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn wide2(a: *const Self, b: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        // SAFETY: by the function's contract.
+        unsafe {
+            let a = _mm512_castsi256_si512(_mm256_loadu_si256(a.cast()));
+            _mm512_castsi512_ps(_mm512_inserti64x4(a, _mm256_loadu_si256(b.cast()), 1))
+        }
     }
 }
 
@@ -135,6 +167,30 @@ impl Elem for Half {
         let s = &s[..N];
         std::array::from_fn(|i| f16_to_f32(s[i].0))
     }
+
+    // AVX-512 CPUs have F16C, so theirs are [`F16c`]; these complete the
+    // trait.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn wide(p: *const Self) -> std::arch::x86_64::__m512 {
+        // SAFETY: by the function's contract.
+        unsafe {
+            let v = Self::load::<16>(std::slice::from_raw_parts(p, 16));
+            std::arch::x86_64::_mm512_loadu_ps(v.as_ptr())
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn wide2(a: *const Self, b: *const Self) -> std::arch::x86_64::__m512 {
+        // SAFETY: by the function's contract.
+        unsafe {
+            let mut v = [0.0f32; 16];
+            v[..8].copy_from_slice(&Self::load::<8>(std::slice::from_raw_parts(a, 8)));
+            v[8..].copy_from_slice(&Self::load::<8>(std::slice::from_raw_parts(b, 8)));
+            std::arch::x86_64::_mm512_loadu_ps(v.as_ptr())
+        }
+    }
 }
 
 /// [`Half`] on a CPU that has F16C.
@@ -172,6 +228,23 @@ impl Elem for F16c {
             out[at] = f16_to_f32(s[at].0.0);
         }
         out
+    }
+
+    #[inline(always)]
+    unsafe fn wide(p: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        // SAFETY: by the function's contract.
+        unsafe { _mm512_cvtph_ps(_mm256_loadu_si256(p.cast())) }
+    }
+
+    #[inline(always)]
+    unsafe fn wide2(a: *const Self, b: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        // SAFETY: by the function's contract.
+        unsafe {
+            let v = _mm256_castsi128_si256(_mm_loadu_si128(a.cast()));
+            _mm512_cvtph_ps(_mm256_inserti128_si256::<1>(v, _mm_loadu_si128(b.cast())))
+        }
     }
 }
 
@@ -471,6 +544,10 @@ fn dots_scaled<E: Elem>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
+        if crate::quant::wide() {
+            // SAFETY: the CPU has AVX-512F too.
+            return unsafe { scores_avx512(h, set, kc, keys, from, sc) };
+        }
         // SAFETY: the CPU has AVX2 and F16C.
         return unsafe { scores_avx2(h, set, kc, keys, from, sc) };
     }
@@ -506,6 +583,35 @@ fn scores_avx2<E: Elem>(
         1 if h.hd.is_multiple_of(8) => avx2::scores::<E, 1, 4>(&set.q, key, sc),
         2 if h.hd.is_multiple_of(8) => avx2::scores::<E, 2, 3>(&set.q, key, sc),
         _ => 0,
+    };
+    scores_body(h, set, kc, keys, from, sc, done)
+}
+
+/// [`scores_avx2`] with 512-bit registers: two heads' tiles of eight keys side
+/// by side, then what is left at 256 bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,f16c")]
+fn scores_avx512<E: Elem>(
+    h: Heads,
+    set: &Set,
+    kc: Rows<E>,
+    keys: &Keys,
+    from: usize,
+    sc: &mut [Lanes],
+) {
+    let key = |i: usize| kc.at(keys.at(from + i), h.hd);
+    let done = match set.n {
+        _ if !h.hd.is_multiple_of(8) => 0,
+        // As many groups as at 256 bits, each of sixteen keys.
+        1 => {
+            let done = avx512::scores::<E, 1, 4>(&set.q, key, sc);
+            done + avx2::scores::<E, 1, 4>(&set.q, |i| key(done + i), &mut sc[done..])
+        }
+        2 => {
+            let done = avx512::scores::<E, 2, 3>(&set.q, key, sc);
+            done + avx2::scores::<E, 2, 3>(&set.q, |i| key(done + i), &mut sc[done..])
+        }
+        _ => avx512::dots(&set.q, key, sc),
     };
     scores_body(h, set, kc, keys, from, sc, done)
 }
@@ -696,6 +802,221 @@ mod avx2 {
     }
 }
 
+/// The 512-bit kernels. Every float sum is that of the 256-bit code, lane for
+/// lane: a wider register holds more keys or floats side by side.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::{AHEAD, Elem, Heads, Keys, L, Lanes, Rows, SLICE, prefetch};
+    use std::arch::x86_64::*;
+
+    /// [`super::avx2::scores`] with sixteen keys a register.
+    #[target_feature(enable = "avx512f,avx2,f16c")]
+    pub(super) fn scores<'a, E: Elem + 'a, const N: usize, const G: usize>(
+        q: &[Lanes],
+        key: impl Fn(usize) -> &'a [E],
+        sc: &mut [Lanes],
+    ) -> usize {
+        let (hd, tile, len) = (q.len(), 16 * G, sc.len());
+        for (t, sc) in sc.chunks_exact_mut(tile).enumerate() {
+            let k: [[&[E]; 16]; G] =
+                std::array::from_fn(|g| std::array::from_fn(|i| &key((t * G + g) * 16 + i)[..hd]));
+            for i in t * tile + AHEAD..len.min((t + 1) * tile + AHEAD) {
+                prefetch(key(i));
+            }
+            // -0.0: what `Iterator::sum` starts from.
+            let mut a = [[_mm512_set1_ps(-0.0); N]; G];
+            for d in (0..hd).step_by(8) {
+                for (a, k) in a.iter_mut().zip(&k) {
+                    // `r[i]` is eight floats of keys `i` and `8 + i`.
+                    let mut r = [_mm512_setzero_ps(); 8];
+                    for (i, r) in r.iter_mut().enumerate() {
+                        let (x, y) = (&k[i][d..d + 8], &k[8 + i][d..d + 8]);
+                        // SAFETY: eight values each.
+                        *r = unsafe { E::wide2(x.as_ptr(), y.as_ptr()) };
+                    }
+                    // `c[j][key]` is `key[d + j]`.
+                    for (j, c) in transpose(r).into_iter().enumerate() {
+                        for (lane, a) in a.iter_mut().enumerate() {
+                            // Multiply, then add (not fused), as `dots`.
+                            let p = _mm512_mul_ps(c, _mm512_set1_ps(q[d + j][lane]));
+                            *a = _mm512_add_ps(*a, p);
+                        }
+                    }
+                }
+            }
+            for (a, sc) in a.iter().zip(sc.chunks_exact_mut(16)) {
+                for (lane, a) in a.iter().enumerate() {
+                    let mut v = [0.0f32; 16];
+                    // SAFETY: `v` holds sixteen floats.
+                    unsafe { _mm512_storeu_ps(v.as_mut_ptr(), *a) };
+                    sc.iter_mut().zip(v).for_each(|(s, v)| s[lane] = v);
+                }
+            }
+        }
+        len / tile * tile
+    }
+
+    /// The 256-bit transpose in both halves: from rows of keys `i` and `8 + i`
+    /// to values `j` of the sixteen keys in order.
+    #[target_feature(enable = "avx512f")]
+    fn transpose(r: [__m512; 8]) -> [__m512; 8] {
+        let t: [__m512; 8] = std::array::from_fn(|i| {
+            let (a, b) = (r[i / 2 * 2], r[i / 2 * 2 + 1]);
+            if i % 2 == 0 {
+                _mm512_unpacklo_ps(a, b)
+            } else {
+                _mm512_unpackhi_ps(a, b)
+            }
+        });
+        let s: [__m512; 8] = std::array::from_fn(|i| {
+            let (a, b) = (t[i / 4 * 4 + i % 4 / 2], t[i / 4 * 4 + i % 4 / 2 + 2]);
+            if i % 2 == 0 {
+                _mm512_shuffle_ps::<0x44>(a, b)
+            } else {
+                _mm512_shuffle_ps::<0xEE>(a, b)
+            }
+        });
+        // The first 128 bits of each half of the two, or the second.
+        let low = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11, 24, 25, 26, 27);
+        let high = _mm512_add_epi32(low, _mm512_set1_epi32(4));
+        std::array::from_fn(|j| {
+            if j < 4 {
+                _mm512_permutex2var_ps(s[j], low, s[j + 4])
+            } else {
+                _mm512_permutex2var_ps(s[j - 4], high, s[j])
+            }
+        })
+    }
+
+    /// [`super::dots`] of eight keys, two a register, for the keys that fill
+    /// whole tiles; returns how many that was. `q.len()` is a multiple of 8.
+    #[target_feature(enable = "avx512f,avx2,f16c")]
+    pub(super) fn dots<'a, E: Elem + 'a>(
+        q: &[Lanes],
+        key: impl Fn(usize) -> &'a [E],
+        sc: &mut [Lanes],
+    ) -> usize {
+        const TILE: usize = 8;
+        let (hd, len) = (q.len(), sc.len());
+        // Lanes of the low half take value `i` of its key, of the high half
+        // value `i` of the other.
+        let first = _mm512_inserti64x4(_mm512_setzero_si512(), _mm256_set1_epi32(8), 1);
+        for (t, sc) in sc.chunks_exact_mut(TILE).enumerate() {
+            let k: [&[E]; TILE] = std::array::from_fn(|i| &key(t * TILE + i)[..hd]);
+            for i in t * TILE + AHEAD..len.min((t + 1) * TILE + AHEAD) {
+                prefetch(key(i));
+            }
+            let mut a = [_mm512_set1_ps(-0.0); TILE / 2];
+            for d in (0..hd).step_by(8) {
+                let mut v = [_mm512_setzero_ps(); TILE / 2];
+                for (p, v) in v.iter_mut().enumerate() {
+                    let (x, y) = (&k[2 * p][d..d + 8], &k[2 * p + 1][d..d + 8]);
+                    // SAFETY: eight values each.
+                    *v = unsafe { E::wide2(x.as_ptr(), y.as_ptr()) };
+                }
+                for (i, q) in q[d..d + 8].iter().enumerate() {
+                    // SAFETY: a lane set holds eight floats.
+                    let q = unsafe { _mm256_loadu_si256(q.as_ptr().cast()) };
+                    let q = _mm512_castsi512_ps(_mm512_broadcast_i64x4(q));
+                    let at = _mm512_add_epi32(first, _mm512_set1_epi32(i as i32));
+                    for (a, v) in a.iter_mut().zip(v) {
+                        let p = _mm512_mul_ps(q, _mm512_permutexvar_ps(at, v));
+                        *a = _mm512_add_ps(*a, p);
+                    }
+                }
+            }
+            for (a, sc) in a.iter().zip(sc.chunks_exact_mut(2)) {
+                // SAFETY: two lane sets hold sixteen floats.
+                unsafe { _mm512_storeu_ps(sc.as_mut_ptr().cast(), *a) };
+            }
+        }
+        const { assert!(L == 8) };
+        len / TILE * TILE
+    }
+
+    /// [`super::values_body`], sixteen floats a register.
+    #[target_feature(enable = "avx512f,avx2,f16c")]
+    pub(super) fn values<E: Elem>(
+        h: Heads,
+        w: &[[f32; 2]],
+        first: usize,
+        vc: Rows<E>,
+        keys: &Keys,
+        n: usize,
+        o: &mut [f32],
+    ) {
+        let Heads { hd, .. } = h;
+        let value = |i: usize| vc.at(keys.at(first + i), hd);
+        let whole = hd / SLICE * SLICE;
+        if n == 2 {
+            let (a, b) = o.split_at_mut(hd);
+            for at in (0..whole).step_by(SLICE) {
+                let a: &mut [f32; SLICE] = (&mut a[at..at + SLICE]).try_into().unwrap();
+                let b: &mut [f32; SLICE] = (&mut b[at..at + SLICE]).try_into().unwrap();
+                const HALVES: usize = SLICE / 16;
+                let mut x = [_mm512_setzero_ps(); HALVES];
+                let mut y = x;
+                for (i, (x, y)) in x.iter_mut().zip(&mut y).enumerate() {
+                    // SAFETY: `16 * i + 16 <= SLICE`.
+                    unsafe {
+                        *x = _mm512_loadu_ps(a.as_ptr().add(16 * i));
+                        *y = _mm512_loadu_ps(b.as_ptr().add(16 * i));
+                    }
+                }
+                for (i, &[wx, wy]) in w.iter().enumerate() {
+                    // Adding zero times a value changes no sum: each starts at +0.
+                    if wx == 0.0 && wy == 0.0 {
+                        continue;
+                    }
+                    if i + AHEAD < w.len() {
+                        prefetch(&value(i + AHEAD)[at..at + SLICE]);
+                    }
+                    let v = &value(i)[at..at + SLICE];
+                    let (wx, wy) = (_mm512_set1_ps(wx), _mm512_set1_ps(wy));
+                    for (j, (x, y)) in x.iter_mut().zip(&mut y).enumerate() {
+                        // SAFETY: `16 * j + 16 <= SLICE`, `v`'s length.
+                        let v = unsafe { E::wide(v.as_ptr().add(16 * j)) };
+                        *x = _mm512_add_ps(*x, _mm512_mul_ps(wx, v));
+                        *y = _mm512_add_ps(*y, _mm512_mul_ps(wy, v));
+                    }
+                }
+                for (i, (x, y)) in x.iter().zip(&y).enumerate() {
+                    // SAFETY: as the loads above.
+                    unsafe {
+                        _mm512_storeu_ps(a.as_mut_ptr().add(16 * i), *x);
+                        _mm512_storeu_ps(b.as_mut_ptr().add(16 * i), *y);
+                    }
+                }
+            }
+        }
+        // What is left: a lone head, or the floats past the last whole slice.
+        let from = if n == 2 { whole } else { 0 };
+        for (j, o) in o.chunks_mut(hd).enumerate() {
+            for (i, w) in w.iter().enumerate() {
+                if w[j] == 0.0 {
+                    continue;
+                }
+                let v = &value(i)[from..];
+                let o = &mut o[from..];
+                let wide = v.len() / 16 * 16;
+                let wj = _mm512_set1_ps(w[j]);
+                for at in (0..wide).step_by(16) {
+                    let (v, o) = (&v[at..at + 16], &mut o[at..at + 16]);
+                    // SAFETY: sixteen values and floats.
+                    unsafe {
+                        let p = _mm512_mul_ps(wj, E::wide(v.as_ptr()));
+                        let s = _mm512_add_ps(_mm512_loadu_ps(o.as_ptr()), p);
+                        _mm512_storeu_ps(o.as_mut_ptr(), s);
+                    }
+                }
+                for at in wide..v.len() {
+                    o[at] += w[j] * E::load::<1>(&v[at..])[0];
+                }
+            }
+        }
+    }
+}
+
 /// Ask for `x`'s cache lines: a head's keys and values lie a stride apart,
 /// which the hardware prefetcher follows badly.
 #[inline(always)]
@@ -770,6 +1091,10 @@ fn values<E: Elem>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
+        if crate::quant::wide() {
+            // SAFETY: the CPU has AVX-512F too.
+            return unsafe { avx512::values(h, w, from, vc, keys, n, o) };
+        }
         // SAFETY: the CPU has AVX2 and F16C.
         return unsafe { values_avx2(h, w, from, vc, keys, n, o) };
     }
@@ -1043,12 +1368,23 @@ mod tests {
 
     #[test]
     fn matches_one_head_at_a_time() {
+        // Not `eprintln!`, which the test harness hides.
         #[cfg(target_arch = "x86_64")]
-        eprintln!(
-            "AVX2 {} F16C {}",
-            std::arch::is_x86_feature_detected!("avx2"),
-            std::arch::is_x86_feature_detected!("f16c")
-        );
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "attention test: AVX2 {} F16C {} AVX-512 {}{}",
+                std::arch::is_x86_feature_detected!("avx2"),
+                std::arch::is_x86_feature_detected!("f16c"),
+                std::arch::is_x86_feature_detected!("avx512f"),
+                if crate::quant::wide() {
+                    ""
+                } else {
+                    ": 512-bit paths SKIPPED"
+                }
+            );
+        }
         // gpt-oss, Qwen4 and Qwen3.8 head shapes, and odd small ones.
         let shapes = [
             (8, 8, 64),
@@ -1059,6 +1395,9 @@ mod tests {
             (3, 9, 12),
             (8, 2, 256),
             (2, 4, 64),
+            // Eight heads and a lone ninth, and lone heads of a longer width.
+            (2, 9, 64),
+            (2, 1, 64),
         ];
         for (nkv, group, hd) in shapes {
             let h = Heads {

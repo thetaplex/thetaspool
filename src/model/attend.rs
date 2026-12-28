@@ -159,7 +159,16 @@ impl Elem for F16c {
                 _mm256_storeu_ps(out.as_mut_ptr().add(at), v);
             }
         }
-        for at in whole..N {
+        // Then four, which is what [`dots`] asks for.
+        let fours = N / 4 * 4;
+        if whole < fours {
+            // SAFETY: `whole + 4 <= N`; F16C as above.
+            unsafe {
+                let h = _mm_loadl_epi64(s.as_ptr().add(whole).cast());
+                _mm_storeu_ps(out.as_mut_ptr().add(whole), _mm_cvtph_ps(h));
+            }
+        }
+        for at in fours..N {
             out[at] = f16_to_f32(s[at].0.0);
         }
         out
@@ -465,7 +474,19 @@ fn dots_scaled<E: Elem>(
         // SAFETY: the CPU has AVX2 and F16C.
         return unsafe { scores_avx2(h, set, kc, keys, from, sc) };
     }
-    scores_body(h, set, kc, keys, from, sc)
+    // How many keys, from the first, are scored transposed.
+    #[cfg(target_arch = "aarch64")]
+    let done = {
+        let key = |i: usize| kc.at(keys.at(from + i), h.hd);
+        match set.n {
+            1 if h.hd.is_multiple_of(4) => neon::scores::<E, 1>(&set.q, key, sc),
+            2 if h.hd.is_multiple_of(4) => neon::scores::<E, 2>(&set.q, key, sc),
+            _ => 0,
+        }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    scores_body(h, set, kc, keys, from, sc, done)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -478,7 +499,15 @@ fn scores_avx2<E: Elem>(
     from: usize,
     sc: &mut [Lanes],
 ) {
-    scores_body(h, set, kc, keys, from, sc)
+    let key = |i: usize| kc.at(keys.at(from + i), h.hd);
+    // Groups of eight keys in flight: with two heads, three groups' sums and
+    // one group's transpose fill the 16 vector registers.
+    let done = match set.n {
+        1 if h.hd.is_multiple_of(8) => avx2::scores::<E, 1, 4>(&set.q, key, sc),
+        2 if h.hd.is_multiple_of(8) => avx2::scores::<E, 2, 3>(&set.q, key, sc),
+        _ => 0,
+    };
+    scores_body(h, set, kc, keys, from, sc, done)
 }
 
 #[inline(always)]
@@ -489,17 +518,10 @@ fn scores_body<E: Elem>(
     keys: &Keys,
     from: usize,
     sc: &mut [Lanes],
+    done: usize,
 ) {
     let Heads { hd, scale, .. } = h;
     let key = |i: usize| kc.at(keys.at(from + i), hd);
-    #[cfg(target_arch = "aarch64")]
-    let done = match set.n {
-        1 if hd % 4 == 0 => neon::scores::<E, 1>(&set.q, key, sc),
-        2 if hd % 4 == 0 => neon::scores::<E, 2>(&set.q, key, sc),
-        _ => 0,
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    let done = 0;
     let tiles = done + (sc.len() - done) / TILE * TILE;
     for (t, sc) in sc[done..tiles].chunks_exact_mut(TILE).enumerate() {
         let at = done + t * TILE;
@@ -588,6 +610,89 @@ mod neon {
             }
         }
         sc.len() / TILE * TILE
+    }
+}
+
+/// [`neon`] with eight lanes: eight keys, transposed as they are read.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{AHEAD, Lanes};
+    use std::arch::x86_64::*;
+
+    /// The first `N` lanes of `sc` for the keys that fill whole tiles of
+    /// `8 * G`; returns how many keys that was. `q[d][lane]` is a multiple of
+    /// 8 long.
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) fn scores<'a, E: super::Elem + 'a, const N: usize, const G: usize>(
+        q: &[Lanes],
+        key: impl Fn(usize) -> &'a [E],
+        sc: &mut [Lanes],
+    ) -> usize {
+        let (hd, tile, len) = (q.len(), 8 * G, sc.len());
+        for (t, sc) in sc.chunks_exact_mut(tile).enumerate() {
+            let k: [[&[E]; 8]; G] =
+                std::array::from_fn(|g| std::array::from_fn(|i| &key((t * G + g) * 8 + i)[..hd]));
+            for i in t * tile + AHEAD..len.min((t + 1) * tile + AHEAD) {
+                super::prefetch(key(i));
+            }
+            // -0.0: what `Iterator::sum` starts from.
+            let mut a = [[_mm256_set1_ps(-0.0); N]; G];
+            for d in (0..hd).step_by(8) {
+                for (a, k) in a.iter_mut().zip(&k) {
+                    let r: [__m256; 8] = std::array::from_fn(|i| {
+                        let v = E::load::<8>(&k[i][d..]);
+                        // SAFETY: `v` holds eight floats.
+                        unsafe { _mm256_loadu_ps(v.as_ptr()) }
+                    });
+                    // `c[j][key]` is `key[d + j]`.
+                    for (j, c) in transpose(r).into_iter().enumerate() {
+                        for (lane, a) in a.iter_mut().enumerate() {
+                            // Multiply, then add (not fused), as `dots`.
+                            let p = _mm256_mul_ps(c, _mm256_set1_ps(q[d + j][lane]));
+                            *a = _mm256_add_ps(*a, p);
+                        }
+                    }
+                }
+            }
+            for (a, sc) in a.iter().zip(sc.chunks_exact_mut(8)) {
+                for (lane, a) in a.iter().enumerate() {
+                    let mut v = [0.0f32; 8];
+                    // SAFETY: `v` holds eight floats.
+                    unsafe { _mm256_storeu_ps(v.as_mut_ptr(), *a) };
+                    sc.iter_mut().zip(v).for_each(|(s, v)| s[lane] = v);
+                }
+            }
+        }
+        len / tile * tile
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn transpose(r: [__m256; 8]) -> [__m256; 8] {
+        let t: [__m256; 8] = std::array::from_fn(|i| {
+            let (a, b) = (r[i / 2 * 2], r[i / 2 * 2 + 1]);
+            if i % 2 == 0 {
+                _mm256_unpacklo_ps(a, b)
+            } else {
+                _mm256_unpackhi_ps(a, b)
+            }
+        });
+        // `s[i]` holds values `i % 4` of the first or second four rows, and
+        // those four further on.
+        let s: [__m256; 8] = std::array::from_fn(|i| {
+            let (a, b) = (t[i / 4 * 4 + i % 4 / 2], t[i / 4 * 4 + i % 4 / 2 + 2]);
+            if i % 2 == 0 {
+                _mm256_shuffle_ps::<0x44>(a, b)
+            } else {
+                _mm256_shuffle_ps::<0xEE>(a, b)
+            }
+        });
+        std::array::from_fn(|j| {
+            if j < 4 {
+                _mm256_permute2f128_ps::<0x20>(s[j], s[j + 4])
+            } else {
+                _mm256_permute2f128_ps::<0x31>(s[j - 4], s[j])
+            }
+        })
     }
 }
 
@@ -806,6 +911,30 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn f16c_loads_match_the_scalar_conversion() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c"))
+        {
+            return;
+        }
+        fn agree<const N: usize>(all: &[u16]) {
+            for c in all.chunks_exact(N) {
+                let half: Vec<Half> = c.iter().map(|&h| Half(h)).collect();
+                let wide: Vec<F16c> = half.iter().map(|&h| F16c(h)).collect();
+                let (a, b) = (F16c::load::<N>(&wide), Half::load::<N>(&half));
+                for (a, b) in a.iter().zip(b) {
+                    assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
+                }
+            }
+        }
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        agree::<1>(&all);
+        agree::<4>(&all);
+        agree::<8>(&all);
+    }
+
     fn values(n: usize, seed: u64, spread: f32) -> Vec<f32> {
         let mut s = seed * 2 + 1;
         (0..n)
@@ -914,6 +1043,12 @@ mod tests {
 
     #[test]
     fn matches_one_head_at_a_time() {
+        #[cfg(target_arch = "x86_64")]
+        eprintln!(
+            "AVX2 {} F16C {}",
+            std::arch::is_x86_feature_detected!("avx2"),
+            std::arch::is_x86_feature_detected!("f16c")
+        );
         // gpt-oss, Qwen4 and Qwen3.8 head shapes, and odd small ones.
         let shapes = [
             (8, 8, 64),

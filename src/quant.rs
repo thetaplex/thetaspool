@@ -673,12 +673,25 @@ impl<'a> QMatrix<'a> {
             && x.len().is_multiple_of(8)
             && std::arch::is_x86_feature_detected!("avx2")
         {
+            // Eight rows at a time at 512 bits, then four.
+            let mut k = 0;
+            if wide() {
+                // SAFETY: `wide` detected `avx512f`; `x.len()` is a multiple
+                // of 8.
+                k = unsafe {
+                    if self.ty == GgmlType::BF16 {
+                        float_rows_avx512::<true>(self, r0, x, out)
+                    } else {
+                        float_rows_avx512::<false>(self, r0, x, out)
+                    }
+                };
+            }
             // SAFETY: `avx2` detected above; `x.len()` is a multiple of 8.
-            let k = unsafe {
+            k += unsafe {
                 if self.ty == GgmlType::BF16 {
-                    float_rows_avx2::<true>(self, r0, x, out)
+                    float_rows_avx2::<true>(self, r0 + k, x, &mut out[k..])
                 } else {
-                    float_rows_avx2::<false>(self, r0, x, out)
+                    float_rows_avx2::<false>(self, r0 + k, x, &mut out[k..])
                 }
             };
             for (j, o) in out.iter_mut().enumerate().skip(k) {
@@ -1028,6 +1041,67 @@ unsafe fn float_rows_avx2<const BF16: bool>(
             out[k + j] = 0.0 + l[0] + l[1] + l[2] + l[3] + l[4] + l[5] + l[6] + l[7];
         }
         k += 4;
+    }
+    k
+}
+
+/// [`float_rows_avx2`] of 8 rows at a time: two rows' 8 lane sums side by
+/// side in a register, each in the same order. Four registers as there, or
+/// the adds would wait on each other. Returns the rows done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn float_rows_avx512<const BF16: bool>(
+    m: &QMatrix,
+    r0: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::*;
+    let _ftz = Ftzdaz::new();
+    let elem = if BF16 { 2 } else { 4 };
+    let rb = m.row_bytes();
+    assert!(rb >= elem * x.len() && x.len().is_multiple_of(8));
+    let mut k = 0;
+    while k + 8 <= out.len() {
+        let rows = &m.data[(r0 + k) * rb..(r0 + k + 8) * rb];
+        let p: [*const u8; 8] = std::array::from_fn(|j| rows[j * rb..].as_ptr());
+        let mut a = [_mm512_setzero_ps(); 4];
+        for i in (0..x.len()).step_by(8) {
+            // SAFETY: `i + 8 <= x.len()` and each row holds at least
+            // `elem * x.len()` bytes.
+            unsafe {
+                let xv = _mm256_loadu_si256(x.as_ptr().add(i).cast());
+                let xv = _mm512_castsi512_ps(_mm512_broadcast_i64x4(xv));
+                let off = elem * i;
+                for (j, a) in a.iter_mut().enumerate() {
+                    let (lo, hi) = (p[2 * j].add(off), p[2 * j + 1].add(off));
+                    let w = if BF16 {
+                        let v = _mm256_inserti128_si256::<1>(
+                            _mm256_castsi128_si256(_mm_loadu_si128(lo.cast())),
+                            _mm_loadu_si128(hi.cast()),
+                        );
+                        _mm512_slli_epi32(_mm512_cvtepu16_epi32(v), 16)
+                    } else {
+                        _mm512_inserti64x4(
+                            _mm512_castsi256_si512(_mm256_loadu_si256(lo.cast())),
+                            _mm256_loadu_si256(hi.cast()),
+                            1,
+                        )
+                    };
+                    // Multiply, then add (not fused), as `fdot_lanes`.
+                    *a = _mm512_add_ps(*a, _mm512_mul_ps(_mm512_castsi512_ps(w), xv));
+                }
+            }
+        }
+        for (j, a) in a.into_iter().enumerate() {
+            let mut l = [0.0f32; 16];
+            // SAFETY: `l` holds 16 f32s.
+            unsafe { _mm512_storeu_ps(l.as_mut_ptr(), a) };
+            for (o, l) in out[k + 2 * j..][..2].iter_mut().zip(l.chunks(8)) {
+                *o = 0.0 + l[0] + l[1] + l[2] + l[3] + l[4] + l[5] + l[6] + l[7];
+            }
+        }
+        k += 8;
     }
     k
 }
@@ -2598,8 +2672,8 @@ mod simd {
                     GgmlType::IQ4NL if D::WIDE => wide::rows4_small::<1, N>(m, rows, xs),
                     GgmlType::Q4_0 if D::WIDE => wide::rows4_small::<2, N>(m, rows, xs),
                     GgmlType::Q8_0 if D::WIDE => wide::rows4_small::<3, N>(m, rows, xs),
-                    GgmlType::Q4K => wide::rows4_k::<false, N>(m, rows, xs),
-                    GgmlType::Q5K => wide::rows4_k::<true, N>(m, rows, xs),
+                    GgmlType::Q4K if D::WIDE => wide::rows4_k::<false, N>(m, rows, xs),
+                    GgmlType::Q5K if D::WIDE => wide::rows4_k::<true, N>(m, rows, xs),
                     GgmlType::MXFP4 => rows4_small4::<D, 0, N>(m, rows, xs),
                     GgmlType::IQ4NL => rows4_small4::<D, 1, N>(m, rows, xs),
                     GgmlType::Q4_0 => rows4_small4::<D, 2, N>(m, rows, xs),
@@ -4044,6 +4118,58 @@ mod tests {
                                 "{what}: {a} vs {p}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The 512-bit BF16 and F32 rows against the one-row reference.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_float_rows_match_row_dots() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED avx512_float_rows_match_row_dots: no AVX-512 on this CPU"
+            );
+            return;
+        }
+        for ty in [GgmlType::BF16, GgmlType::F32] {
+            let bb = ty.block().unwrap().1;
+            for rows in [1, 7, 8, 9, 15, 16, 19] {
+                for cols in [8, 16, 24, 512, 520] {
+                    let mut st = (rows * 53 + cols * 19 + bb) as u32;
+                    let mut data: Vec<u8> = (0..rows * cols * bb)
+                        .map(|_| {
+                            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (st >> 24) as u8
+                        })
+                        .collect();
+                    // Normal exponents: FTZ/DAZ must not flush the inputs.
+                    for blk in data.chunks_exact_mut(bb) {
+                        blk[bb - 1] = (blk[bb - 1] & 0x87) | 0x38;
+                    }
+                    let m = QMatrix::new(ty, rows, cols, &data);
+                    let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.41).cos()).collect();
+                    let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
+                    // SAFETY: `avx512f` detected above.
+                    let done = unsafe {
+                        if ty == GgmlType::BF16 {
+                            float_rows_avx512::<true>(&m, 0, &x, &mut a)
+                        } else {
+                            float_rows_avx512::<false>(&m, 0, &x, &mut a)
+                        }
+                    };
+                    assert_eq!(done, rows / 8 * 8);
+                    m.matvec_f32(&x, &mut b);
+                    for (r, (p, q)) in a[..done].iter().zip(&b).enumerate() {
+                        assert_eq!(
+                            p.to_bits(),
+                            q.to_bits(),
+                            "{ty:?} rows={rows} cols={cols} row={r}: {p} vs {q}"
+                        );
                     }
                 }
             }

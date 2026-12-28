@@ -9,8 +9,9 @@ Accepted
 ## Context
 
 On x86-64 the CPU kernels used 256-bit registers, also on CPUs with AVX-512.
-Only the split head of the CUDA backend (ADR 36) had 512-bit code. Some older
-Intel CPUs lower their clock while they run 512-bit instructions.
+Only the code that computes the experts CUDA leaves to the CPU (ADR 22,
+ADR 30) had 512-bit code. Some older Intel CPUs lower their clock while
+they run 512-bit instructions.
 
 ## Decision
 

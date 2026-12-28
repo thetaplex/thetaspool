@@ -157,34 +157,29 @@ fn main() {
         }
     }
     // Attention with gpt-oss-like heads: a prompt, and one token after it, with
-    // every key and with a window of 128. Shapes are (fetch, blocks) of
-    // src/vulkan/attention.comp.
-    let mut v = Vulkan::with_shape(1, 1).expect("no Vulkan");
-    for shape in [(0, 1), (1, 1), (2, 1), (0, 4), (1, 4), (2, 4)] {
-        for (t, pos) in [(1300usize, 0usize), (1, 1299)] {
-            for window in [0usize, 128] {
-                let Some(s) = v.bench_attention(shape, t, pos, window) else {
-                    println!("attention {shape:?}: did not run");
-                    continue;
-                };
-                // Keys each query reads, on average.
-                let keys: usize = (pos..pos + t)
-                    .map(|p| {
-                        if window > 0 {
-                            (p + 1).min(window)
-                        } else {
-                            p + 1
-                        }
-                    })
-                    .sum();
-                println!(
-                    "attention fetch {} blocks {} queries {t:<4} window {window:<3} {:7.1} GMAC/s {:8.2} ms",
-                    shape.0,
-                    shape.1,
-                    (keys * 64 * 64 * 2) as f64 / s / 1e9,
-                    s * 1e3
-                );
-            }
+    // every key and with a window of 128.
+    let v = Vulkan::with_shape(1, 1).expect("no Vulkan");
+    for (t, pos) in [(1300usize, 0usize), (1, 1299)] {
+        for window in [0usize, 128] {
+            let Some(s) = v.bench_attention(t, pos, window) else {
+                println!("attention: did not run");
+                continue;
+            };
+            // Keys each query reads, on average.
+            let keys: usize = (pos..pos + t)
+                .map(|p| {
+                    if window > 0 {
+                        (p + 1).min(window)
+                    } else {
+                        p + 1
+                    }
+                })
+                .sum();
+            println!(
+                "attention queries {t:<4} window {window:<3} {:7.1} GMAC/s {:8.2} ms",
+                (keys * 64 * 64 * 2) as f64 / s / 1e9,
+                s * 1e3
+            );
         }
     }
 }

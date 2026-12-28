@@ -9,8 +9,6 @@ use crate::model::attend::{Heads, Keys, attend};
 use crate::model::timed;
 use ash::vk;
 
-/// The (FETCH, BLOCKS) shapes of attention.comp.
-pub(super) const SHAPES: [(u32, u32); 6] = [(0, 1), (1, 1), (2, 1), (0, 4), (1, 4), (2, 4)];
 /// Queries of the timing runs, one and more, and the positions before them.
 /// More: enough to keep a GPU's cores busy, or its rate would look low.
 const QUERIES: [usize; 2] = [1, 256];
@@ -247,44 +245,20 @@ impl Vulkan {
         let latency = if self.single { 0.0 } else { self.latency() };
         let mut st = self.st.lock().unwrap();
         let st = &mut *st;
-        let make = |(fetch, blocks): (u32, u32)| {
-            let constants = [hd as u32, fetch, blocks];
-            pipeline(&self.device, self.layout, spv!("attention"), &constants)
-                .inspect_err(|e| eprintln!("vulkan: {e}"))
-                .ok()
-        };
+        let pipeline = pipeline(&self.device, self.layout, spv!("attention"), &[hd as u32])
+            .inspect_err(|e| eprintln!("vulkan: {e}"))
+            .ok()?;
         let mut tuned = Tuned {
-            pipeline: vk::Pipeline::null(),
+            pipeline,
             gpu: [0.0; 2],
             cpu: [0.0; 2],
         };
-        // Tests time nothing: the forced shape or the first.
+        // Tests time nothing.
         if self.single {
-            tuned.pipeline = make(self.attention_shape.unwrap_or(SHAPES[0]))?;
             return Some(tuned);
         }
         // gpt-oss's 8 query heads a key head, fewer of both.
         let heads = (2, 4, hd);
-        let mut chosen = (0, 0);
-        let mut least = f64::MAX;
-        for shape in SHAPES {
-            if self.attention_shape.is_some_and(|s| s != shape) {
-                continue;
-            }
-            let p = make(shape)?;
-            match self.attention_time(st, heads, QUERIES[1], BEFORE, 0, p) {
-                Some(time) if time < least => {
-                    if tuned.pipeline != vk::Pipeline::null() {
-                        unsafe { self.device.destroy_pipeline(tuned.pipeline, None) };
-                    }
-                    (tuned.pipeline, chosen, least) = (p, shape, time);
-                }
-                _ => unsafe { self.device.destroy_pipeline(p, None) },
-            }
-        }
-        if tuned.pipeline == vk::Pipeline::null() {
-            return None;
-        }
         let (nkv, group, _) = heads;
         for (class, t) in QUERIES.into_iter().enumerate() {
             let time = self.attention_time(st, heads, t, BEFORE, 0, tuned.pipeline)?;
@@ -310,9 +284,7 @@ impl Vulkan {
         if std::env::var_os("THETASPOOL_PROFILE").is_some() {
             for (class, what) in ["1 token", "more tokens"].into_iter().enumerate() {
                 eprintln!(
-                    "vulkan: attention of head size {hd}, {what}: fetch {} blocks {}, {:.1} GMAC/s, CPU {:.1} GMAC/s",
-                    chosen.0,
-                    chosen.1,
+                    "vulkan: attention of head size {hd}, {what}: {:.1} GMAC/s, CPU {:.1} GMAC/s",
                     2e-9 / tuned.gpu[class],
                     2e-9 / tuned.cpu[class],
                 );
@@ -356,29 +328,12 @@ impl Vulkan {
     }
 
     /// Seconds `t` queries at `pos` take over gpt-oss-like heads (8 of keys,
-    /// 64 of queries, 64 wide) by `shape`; for `examples/vkbench.rs`.
+    /// 64 of queries, 64 wide); for `examples/vkbench.rs`.
     #[doc(hidden)]
-    pub fn bench_attention(
-        &mut self,
-        shape: (u32, u32),
-        t: usize,
-        pos: usize,
-        window: usize,
-    ) -> Option<f64> {
-        self.force_attention(shape);
+    pub fn bench_attention(&self, t: usize, pos: usize, window: usize) -> Option<f64> {
         let p = self.attention_tuned(64)?.pipeline;
         let mut st = self.st.lock().unwrap();
         self.attention_time(&mut st, (8, 8, 64), t, pos, window, p)
-    }
-
-    /// Attention by `shape` from now on, for tests and benchmarks.
-    fn force_attention(&mut self, shape: (u32, u32)) {
-        self.attention_shape = Some(shape);
-        for (_, t) in self.st.get_mut().unwrap().attention.drain(..) {
-            if let Some(t) = t {
-                unsafe { self.device.destroy_pipeline(t.pipeline, None) };
-            }
-        }
     }
 }
 
@@ -426,95 +381,92 @@ mod tests {
     #[test]
     fn attention_matches_cpu() {
         use crate::kv::Kv;
-        let Some(mut v) = Vulkan::with_shape(1, 1) else {
+        let Some(v) = Vulkan::with_shape(1, 1) else {
             eprintln!("no Vulkan device, skipping");
             return;
         };
         let value = |i: usize| ((i * 2654435761) % 1000) as f32 / 250.0 - 2.0;
-        for shape in SHAPES {
-            v.force_attention(shape);
-            for (layer, (nkv, group, hd, window)) in [
-                (2, 4, 16, 0),
-                (1, 8, 64, 0),
-                (2, 2, 32, 100),
-                (1, 1, 256, 0),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let nh = nkv * group;
-                let sinks: Vec<f32> = (0..nh).map(|h| value(h) + 1.0).collect();
-                for sinks in [None, Some(sinks.as_slice())] {
-                    // Two sequences; the first is rewound and resumed.
-                    let mut kc = [Kv::Half(vec![]), Kv::Half(vec![])];
-                    let mut vc = [Kv::Half(vec![]), Kv::Half(vec![])];
-                    let steps = [
-                        (0, 0, 70),
-                        (0, 70, 1),
-                        (0, 71, 1),
-                        (0, 68, 2),
-                        (1, 0, 300),
-                        (0, 70, 1),
-                    ];
-                    for (seq, pos, t) in steps {
-                        let (kc, vc) = (&mut kc[seq], &mut vc[seq]);
-                        kc.truncate(pos * nkv * hd);
-                        vc.truncate(pos * nkv * hd);
-                        let row = |p: usize, salt: usize| -> Vec<f32> {
-                            (0..nkv * hd)
-                                .map(|d| value(salt + seq * 7919 + p * 131 + d))
-                                .collect()
-                        };
-                        for p in pos..pos + t {
-                            kc.extend_from_slice(&row(p, 1));
-                            vc.extend_from_slice(&row(p, 2));
-                        }
-                        let q: Vec<Vec<f32>> = (0..t)
-                            .map(|i| (0..nh * hd).map(|d| value(i * 997 + d + pos)).collect())
-                            .collect();
-                        let (crate::kv::KvRef::Half(k), crate::kv::KvRef::Half(val)) =
-                            (kc.view(), vc.view())
-                        else {
-                            unreachable!()
-                        };
-                        let job = Attention {
-                            layer,
-                            k,
-                            v: val,
-                            pos,
-                            nh,
-                            nkv,
-                            hd,
-                            window,
-                            sinks,
-                            scale: 0.25,
-                        };
-                        let got = v.attention(&job, &q).expect("vulkan attention");
-                        let keys: Vec<Keys> = (pos..pos + t)
-                            .map(|p| {
-                                let lo = if window > 0 {
-                                    (p + 1).saturating_sub(window)
-                                } else {
-                                    0
-                                };
-                                Keys::Span(lo, p + 1)
-                            })
-                            .collect();
-                        let heads = Heads {
-                            nkv,
-                            group,
-                            hd,
-                            scale: 0.25,
-                        };
-                        let qs: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
-                        let want = attend(heads, &qs, kc.view(), vc.view(), &keys, sinks, None);
-                        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-                            for (d, (g, w)) in g.iter().zip(w).enumerate() {
-                                assert!(
-                                    (g - w).abs() < 2e-3,
-                                    "{nkv}x{group}x{hd} seq {seq} pos {pos} token {i} at {d}: {g} vs {w}"
-                                );
-                            }
+        for (layer, (nkv, group, hd, window)) in [
+            (2, 4, 16, 0),
+            (1, 8, 64, 0),
+            (2, 2, 32, 100),
+            (1, 1, 256, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let nh = nkv * group;
+            let sinks: Vec<f32> = (0..nh).map(|h| value(h) + 1.0).collect();
+            for sinks in [None, Some(sinks.as_slice())] {
+                // Two sequences; the first is rewound and resumed.
+                let mut kc = [Kv::Half(vec![]), Kv::Half(vec![])];
+                let mut vc = [Kv::Half(vec![]), Kv::Half(vec![])];
+                let steps = [
+                    (0, 0, 70),
+                    (0, 70, 1),
+                    (0, 71, 1),
+                    (0, 68, 2),
+                    (1, 0, 300),
+                    (0, 70, 1),
+                ];
+                for (seq, pos, t) in steps {
+                    let (kc, vc) = (&mut kc[seq], &mut vc[seq]);
+                    kc.truncate(pos * nkv * hd);
+                    vc.truncate(pos * nkv * hd);
+                    let row = |p: usize, salt: usize| -> Vec<f32> {
+                        (0..nkv * hd)
+                            .map(|d| value(salt + seq * 7919 + p * 131 + d))
+                            .collect()
+                    };
+                    for p in pos..pos + t {
+                        kc.extend_from_slice(&row(p, 1));
+                        vc.extend_from_slice(&row(p, 2));
+                    }
+                    let q: Vec<Vec<f32>> = (0..t)
+                        .map(|i| (0..nh * hd).map(|d| value(i * 997 + d + pos)).collect())
+                        .collect();
+                    let (crate::kv::KvRef::Half(k), crate::kv::KvRef::Half(val)) =
+                        (kc.view(), vc.view())
+                    else {
+                        unreachable!()
+                    };
+                    let job = Attention {
+                        layer,
+                        k,
+                        v: val,
+                        pos,
+                        nh,
+                        nkv,
+                        hd,
+                        window,
+                        sinks,
+                        scale: 0.25,
+                    };
+                    let got = v.attention(&job, &q).expect("vulkan attention");
+                    let keys: Vec<Keys> = (pos..pos + t)
+                        .map(|p| {
+                            let lo = if window > 0 {
+                                (p + 1).saturating_sub(window)
+                            } else {
+                                0
+                            };
+                            Keys::Span(lo, p + 1)
+                        })
+                        .collect();
+                    let heads = Heads {
+                        nkv,
+                        group,
+                        hd,
+                        scale: 0.25,
+                    };
+                    let qs: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
+                    let want = attend(heads, &qs, kc.view(), vc.view(), &keys, sinks, None);
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        for (d, (g, w)) in g.iter().zip(w).enumerate() {
+                            assert!(
+                                (g - w).abs() < 2e-3,
+                                "{nkv}x{group}x{hd} seq {seq} pos {pos} token {i} at {d}: {g} vs {w}"
+                            );
                         }
                     }
                 }

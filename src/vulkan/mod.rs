@@ -124,8 +124,6 @@ pub struct Vulkan {
     tuned: [OnceLock<Option<tune::Tuned>>; TYPES.len()],
     /// Shapes not to time, for one token and for more.
     forced: [Option<(u32, u32)>; 2],
-    /// An attention shape not to time.
-    attention_shape: Option<(u32, u32)>,
     /// Seconds an empty submission takes.
     latency: OnceLock<f64>,
     act: vk::Pipeline,
@@ -552,7 +550,6 @@ impl Vulkan {
             layout,
             tuned: Default::default(),
             forced,
-            attention_shape: None,
             latency: OnceLock::new(),
             act,
             sum,

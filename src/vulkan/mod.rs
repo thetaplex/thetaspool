@@ -25,6 +25,9 @@ pub(crate) use experts::Moe;
 const NT: usize = 8;
 /// Threads per workgroup, the `local_size_x` of every shader.
 const WG: usize = 64;
+/// Threads that share a matrix row (`LANES` in matvec.comp) by default, or
+/// `THETASPOOL_VULKAN_LANES`; `cargo run --example vkbench` compares them.
+const LANES: u32 = 16;
 /// Bytes past each weight matrix, so the shader's unaligned word reads at the
 /// end of a row stay inside the buffer.
 const PAD: usize = 16;
@@ -107,6 +110,8 @@ pub struct Vulkan {
     /// Copy weights through a staging buffer even where the CPU can write the
     /// GPU's memory, as on a discrete GPU, for tests.
     staged: bool,
+    /// `LANES` of the matrix kernels.
+    lanes: usize,
     name: String,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -187,11 +192,16 @@ impl Vulkan {
             return None;
         }
         let quiet = mode.is_none();
+        let lanes = env_flag("THETASPOOL_VULKAN_LANES")
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &u32| n.is_power_of_two() && *n <= WG as u32)
+            .unwrap_or(LANES);
         match unsafe {
             Self::init(
                 mode.as_deref() == Some("cpu"),
                 force_integrated(&mode),
                 quiet,
+                lanes,
             )
         } {
             Ok(v) => Some(v),
@@ -265,7 +275,24 @@ fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
 }
 
 impl Vulkan {
-    unsafe fn init(allow_cpu: bool, force_integrated: bool, quiet: bool) -> Result<Self, String> {
+    /// [`Self::new`] with `lanes` threads a row, one-token work included, for
+    /// tests and `examples/vkbench.rs`.
+    #[doc(hidden)]
+    pub fn with_lanes(lanes: u32) -> Option<Self> {
+        let mut v = Self::new()?;
+        v.single = true;
+        if lanes as usize != v.lanes {
+            v.respecialize(lanes).ok()?;
+        }
+        Some(v)
+    }
+
+    unsafe fn init(
+        allow_cpu: bool,
+        force_integrated: bool,
+        quiet: bool,
+        lanes: u32,
+    ) -> Result<Self, String> {
         #[cfg(unix)]
         let quiet = quiet.then(QuietStderr::new);
         #[cfg(not(unix))]
@@ -449,37 +476,12 @@ impl Vulkan {
                 )
             }
             .map_err(err("pipeline layout"))?;
-            let pipeline = |spv: &[u8]| -> Result<vk::Pipeline, String> {
-                let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))
-                    .map_err(|e| format!("SPIR-V: {e}"))?;
-                let module = unsafe {
-                    device.create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(&code),
-                        None,
-                    )
-                }
-                .map_err(err("shader module"))?;
-                let stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(c"main");
-                let p = unsafe {
-                    device.create_compute_pipelines(
-                        vk::PipelineCache::null(),
-                        &[vk::ComputePipelineCreateInfo::default()
-                            .stage(stage)
-                            .layout(layout)],
-                        None,
-                    )
-                };
-                unsafe { device.destroy_shader_module(module, None) };
-                Ok(p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0])
-            };
             let mut pipelines = Vec::new();
             for (ty, spv) in TYPES {
-                pipelines.push((ty, pipeline(spv)?));
+                pipelines.push((ty, pipeline(&device, layout, spv, Some(lanes))?));
             }
-            let (act, sum) = (pipeline(spv!("act"))?, pipeline(spv!("sum"))?);
+            let act = pipeline(&device, layout, spv!("act"), None)?;
+            let sum = pipeline(&device, layout, spv!("sum"), None)?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(SETS)];
@@ -538,6 +540,7 @@ impl Vulkan {
             integrated,
             single: false,
             staged: false,
+            lanes: lanes as usize,
             name,
             set_layout,
             layout,
@@ -569,6 +572,17 @@ impl Vulkan {
     /// Discrete GPUs have their own local heap and do not reserve system RAM.
     pub fn shared_memory_budget(&self) -> usize {
         self.shared_budget
+    }
+
+    /// Matrix pipelines again, for another `lanes`.
+    fn respecialize(&mut self, lanes: u32) -> Result<(), String> {
+        for ((_, p), (_, spv)) in self.pipelines.iter_mut().zip(TYPES) {
+            let new = pipeline(&self.device, self.layout, spv, Some(lanes))?;
+            unsafe { self.device.destroy_pipeline(*p, None) };
+            *p = new;
+        }
+        self.lanes = lanes as usize;
+        Ok(())
     }
 
     /// Whether a matrix has a kernel.
@@ -883,7 +897,7 @@ impl Vulkan {
                     ]
                     .map(|v| v as u32);
                     self.bind(0, w);
-                    self.dispatch(pipeline, &push, m.rows, ntok.div_ceil(NT));
+                    self.dispatch(pipeline, &push, m.rows * self.lanes, ntok.div_ceil(NT));
                     y_off += ntok * m.rows;
                 }
                 self.barrier();
@@ -907,6 +921,44 @@ impl Vulkan {
                 .collect(),
         )
     }
+}
+
+/// A compute pipeline of `spv`, with its constant 0 set to `lanes` if any.
+fn pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    spv: &[u8],
+    lanes: Option<u32>,
+) -> Result<vk::Pipeline, String> {
+    let code =
+        ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("SPIR-V: {e}"))?;
+    let module = unsafe {
+        device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+    }
+    .map_err(err("shader module"))?;
+    let entries = [vk::SpecializationMapEntry::default().size(4)];
+    let value = lanes.unwrap_or(0).to_le_bytes();
+    let constants = vk::SpecializationInfo::default()
+        .map_entries(&entries)
+        .data(&value);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    if lanes.is_some() {
+        stage = stage.specialization_info(&constants);
+    }
+    let p = unsafe {
+        device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)],
+            None,
+        )
+    };
+    unsafe { device.destroy_shader_module(module, None) };
+    Ok(p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0])
 }
 
 /// Destroys the instance if `init` returns early.
@@ -1077,22 +1129,28 @@ mod tests {
     /// `=1` on a Mac with MoltenVK.
     #[test]
     fn matvec_matches_cpu() {
-        let Some(mut v) = Vulkan::new() else {
+        let Some(mut v) = Vulkan::with_lanes(LANES) else {
             eprintln!("no Vulkan device, skipping");
             return;
         };
         eprintln!("vulkan device: {}", v.name());
-        v.single = true;
+        for lanes in [1, LANES, 64] {
+            v.respecialize(lanes).unwrap();
+            check_all(&v);
+        }
+    }
+
+    fn check_all(v: &Vulkan) {
         for (ty, _) in TYPES {
             let (be, _) = ty.block().unwrap();
             for ntok in [1, 2, 3, 4, 5, 6, 7, 8, 9, 67] {
-                check(&v, ty, 37, be.max(96), ntok);
+                check(v, ty, 37, be.max(96), ntok);
             }
-            check(&v, ty, 5, be * 7, 3);
-            check(&v, ty, 65, 2048, 9);
+            check(v, ty, 5, be * 7, 3);
+            check(v, ty, 65, 2048, 9);
         }
         // More rows than a workgroup, and Q8_0 rows that start unaligned.
-        check(&v, GgmlType::Q8_0, 70_000, 32, 2);
-        check(&v, GgmlType::Q8_0, 5, 32 * 7, 2);
+        check(v, GgmlType::Q8_0, 70_000, 32, 2);
+        check(v, GgmlType::Q8_0, 5, 32 * 7, 2);
     }
 }

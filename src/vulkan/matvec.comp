@@ -10,17 +10,23 @@
 // y[t * y_stride + r] = sum_c W[r, c] * x[row(t) * cols + c]
 // row(t) is t, or the t-th entry of the index list at `idx_off`.
 //
-// One thread per matrix row and per NT tokens: it unpacks each run of 32
-// weights once and dots it with NT tokens. Weights are read as 32-bit words so
-// the shader needs no 8- or 16-bit storage extension; each matrix is padded so
-// a word read past its last row stays inside the buffer.
+// A matrix row is shared by LANES threads of a workgroup, per NT tokens: they
+// take its runs of 32 weights in turn, so that together they read the row's
+// bytes in order, and add their sums at the end. With LANES 1 a thread reads a
+// row by itself. Each thread unpacks a run once and dots it with NT tokens.
+// Weights are read as 32-bit words so the shader needs no 8- or 16-bit storage
+// extension; each matrix is padded so a word read past its last row stays
+// inside the buffer.
 #version 450
 
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint LANES = 16u; // 1, 2, 4, ... 64
 
 layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
 // x, the index lists and y; floats as their bits.
 layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
+// The same buffer for x, 4 values a load: x rows start at a multiple of 4.
+layout(std430, set = 1, binding = 0) readonly buffer M4 { vec4 m4[]; };
 
 layout(push_constant) uniform P {
     uint w_off; // bytes
@@ -37,6 +43,8 @@ layout(push_constant) uniform P {
 #define NT 8
 #define NONE 0xFFFFFFFFu
 
+shared float red[64][NT];
+
 // The f16 at even byte offset `o`, widened.
 float half_at(uint o) {
     uint v = (w[o >> 2] >> ((o & 2u) * 8u)) & 0xFFFFu;
@@ -45,16 +53,6 @@ float half_at(uint o) {
 
 uint byte_at(uint o) {
     return (w[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu;
-}
-
-// The 4 bytes at byte offset `o` + `d`, d < 4, and `i` words on. Do not write it
-// as (o + d) >> 2: Adreno's compiler (driver 31.0.160) drops the carry of that
-// sum and reads one word too early. Two shifts, as a shift by 32 is undefined.
-uint word_at(uint o, uint d, uint i) {
-    uint low = (o & 3u) + d;
-    uint at = (o >> 2) + (low >> 2) + i;
-    uint sh = (low & 3u) * 8u;
-    return (w[at] >> sh) | ((w[at + 1u] << 1) << (31u - sh));
 }
 
 #if defined(IQ4NL)
@@ -67,25 +65,31 @@ const float TABLE[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
 #endif
 
 void main() {
-    uint row = gl_GlobalInvocationID.x;
-    if (row >= p.rows) {
-        return;
+    uint first = gl_WorkGroupID.x * (64u / LANES);
+    if (first >= p.rows) {
+        return; // the whole workgroup, before any barrier
     }
-    uint t0 = gl_GlobalInvocationID.y * NT;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid % LANES;
+    uint row = first + tid / LANES;
+    bool here = row < p.rows;
+    uint t0 = gl_WorkGroupID.y * NT;
     uint nt = min(uint(NT), p.ntok - t0);
-    uint units = p.cols / 32u;
+    uint units = here ? p.cols / 32u : 0u;
     uint base = p.w_off + row * p.row_bytes;
 
     float acc[NT];
     uint xs[NT];
-    for (uint t = 0u; t < nt; t++) {
+    for (uint t = 0u; t < NT; t++) {
         acc[t] = 0.0;
+    }
+    for (uint t = 0u; t < nt; t++) {
         uint r = p.idx_off == NONE ? t0 + t : m[p.idx_off + t0 + t];
-        xs[t] = p.x_off + r * p.cols;
+        xs[t] = (p.x_off + r * p.cols) / 4u;
     }
 
-    for (uint u = 0u; u < units; u++) {
-        float q[32];
+    for (uint u = lane; u < units; u += LANES) {
+        vec4 q[8];
 #if defined(Q8_0)
         uint o = base + u * 34u;
         float d = half_at(o);
@@ -98,7 +102,7 @@ void main() {
         for (uint i = 0u; i < 8u; i++) {
             uint v = (w[i0 + i] >> sh) | ((w[i0 + i + 1u] << 1) << (31u - sh));
             for (uint k = 0u; k < 4u; k++) {
-                q[4u * i + k] = d * float(int(v << (24u - 8u * k)) >> 24);
+                q[i][k] = d * float(int(v << (24u - 8u * k)) >> 24);
             }
         }
 #elif defined(Q4_0) || defined(IQ4NL) || defined(MXFP4)
@@ -114,17 +118,26 @@ void main() {
         float d = half_at(o);
         const uint skip = 2u;
 #endif
+        // The 16 bytes from o + skip: 5 words, loaded together. The carry is
+        // added by hand, as in Q8_0.
+        uint low = (o & 3u) + skip;
+        uint at = (o >> 2) + (low >> 2);
+        uint sh = (low & 3u) * 8u;
+        uint ws[5];
+        for (uint i = 0u; i < 5u; i++) {
+            ws[i] = w[at + i];
+        }
         for (uint i = 0u; i < 4u; i++) {
-            uint v = word_at(o, skip, i);
+            uint v = (ws[i] >> sh) | ((ws[i + 1u] << 1) << (31u - sh));
             for (uint k = 0u; k < 4u; k++) {
                 uint lo = (v >> (8u * k)) & 0xFu;
                 uint hi = (v >> (8u * k + 4u)) & 0xFu;
 #if defined(Q4_0)
-                q[4u * i + k] = d * (float(lo) - 8.0);
-                q[16u + 4u * i + k] = d * (float(hi) - 8.0);
+                q[i][k] = d * (float(lo) - 8.0);
+                q[4u + i][k] = d * (float(hi) - 8.0);
 #else
-                q[4u * i + k] = d * TABLE[lo];
-                q[16u + 4u * i + k] = d * TABLE[hi];
+                q[i][k] = d * TABLE[lo];
+                q[4u + i][k] = d * TABLE[hi];
 #endif
             }
         }
@@ -166,23 +179,42 @@ void main() {
 #if defined(Q5K)
                 n |= ((high >> (8u * k + j)) & 1u) << 4;
 #endif
-                q[4u * i + k] = ds * float(n) - dm;
+                q[i][k] = ds * float(n) - dm;
             }
         }
 #else
 #error "define a weight type"
 #endif
         for (uint t = 0u; t < nt; t++) {
-            uint xb = xs[t] + u * 32u;
+            uint xb = xs[t] + u * 8u;
             float s = 0.0;
-            for (uint i = 0u; i < 32u; i++) {
-                s += q[i] * uintBitsToFloat(m[xb + i]);
+            for (uint i = 0u; i < 8u; i++) {
+                s += dot(q[i], m4[xb + i]);
             }
             acc[t] += s;
         }
     }
 
-    for (uint t = 0u; t < nt; t++) {
-        m[p.y_off + (t0 + t) * p.y_stride + row] = floatBitsToUint(acc[t]);
+    if (LANES > 1u) {
+        for (uint t = 0u; t < NT; t++) {
+            red[tid][t] = acc[t];
+        }
+        barrier();
+        for (uint s = LANES / 2u; s > 0u; s >>= 1) {
+            if (lane < s) {
+                for (uint t = 0u; t < NT; t++) {
+                    red[tid][t] += red[tid + s][t];
+                }
+            }
+            barrier();
+        }
+        for (uint t = 0u; t < NT; t++) {
+            acc[t] = red[tid][t];
+        }
+    }
+    if (lane == 0u && here) {
+        for (uint t = 0u; t < nt; t++) {
+            m[p.y_off + (t0 + t) * p.y_stride + row] = floatBitsToUint(acc[t]);
+        }
     }
 }

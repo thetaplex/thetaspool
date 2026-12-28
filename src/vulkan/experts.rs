@@ -444,7 +444,8 @@ impl Vulkan {
         let index = t * d;
         let table = index + users;
         let entries = table + 2 * t;
-        let g = entries + 3 * users;
+        // x rows for a product start at a multiple of 4.
+        let g = (entries + 3 * users).next_multiple_of(4);
         let u = g + users * ff;
         let y = u + users * ff;
         let out = y + users * d;
@@ -511,7 +512,12 @@ impl Vulkan {
                 s.rows[p],
             ]
             .map(|v| v as u32);
-            self.dispatch(kernel(p), &push, s.rows[p], n_users.div_ceil(NT));
+            self.dispatch(
+                kernel(p),
+                &push,
+                s.rows[p] * self.lanes,
+                n_users.div_ceil(NT),
+            );
         };
         // Each expert with its users and the users before it.
         let each = || {

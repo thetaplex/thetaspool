@@ -1420,7 +1420,7 @@ mod tests {
                     );
                     // f16 caches: the same sums over the values they hold.
                     let half = |x: &[f32]| {
-                        let mut kv = crate::kv::Kv::new(false);
+                        let mut kv = crate::kv::Kv::Half(vec![]);
                         kv.extend_from_slice(x);
                         kv
                     };

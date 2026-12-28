@@ -1,5 +1,5 @@
-//! Attention keys and values as a sequence keeps them: f16 on the CPU, as
-//! llama.cpp does, and f32 for the Metal and CUDA kernels (ADR 45).
+//! Attention keys and values as a sequence keeps them: f16 on the CPU and
+//! Metal, as llama.cpp does, and f32 for the CUDA kernels (ADR 45).
 
 use crate::store::Store;
 
@@ -14,7 +14,7 @@ const MAX: f32 = 65504.0;
 
 impl Half {
     /// Nearest, ties to even; out of range stops at `MAX`, NaN stays NaN.
-    fn new(v: f32) -> Self {
+    pub(crate) fn new(v: f32) -> Self {
         let x = v.clamp(-MAX, MAX).to_bits();
         let (sign, a) = (((x >> 16) & 0x8000) as u16, x & 0x7fff_ffff);
         let magnitude = if a > 0x7f80_0000 {
@@ -87,7 +87,9 @@ fn narrow(x: &[f32], out: &mut Vec<Half>) {
 #[derive(Clone)]
 pub(crate) enum Kv {
     Half(Vec<Half>),
-    /// In memory that the GPU kernels read and write.
+    /// f16 in memory that the Metal kernels read and write.
+    Shared(Store<Half>),
+    /// f32 in memory that the CUDA kernels read and write.
     Full(Store),
 }
 
@@ -99,18 +101,10 @@ pub(crate) enum KvRef<'a> {
 }
 
 impl Kv {
-    /// An empty cache: `full` for the backends whose kernels read f32.
-    pub fn new(full: bool) -> Self {
-        if full {
-            Self::Full(Store::default())
-        } else {
-            Self::Half(vec![])
-        }
-    }
-
     pub fn len(&self) -> usize {
         match self {
             Self::Half(v) => v.len(),
+            Self::Shared(s) => s.len(),
             Self::Full(s) => s.len(),
         }
     }
@@ -118,6 +112,7 @@ impl Kv {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Half(v) => v.len() * 2,
+            Self::Shared(s) => s.len() * 2,
             Self::Full(s) => s.len() * 4,
         }
     }
@@ -125,6 +120,7 @@ impl Kv {
     pub fn reserve_total(&mut self, n: usize) {
         match self {
             Self::Half(v) => v.reserve_exact(n.saturating_sub(v.len())),
+            Self::Shared(s) => s.reserve_total(n),
             Self::Full(s) => s.reserve_total(n),
         }
     }
@@ -132,6 +128,7 @@ impl Kv {
     pub fn truncate(&mut self, n: usize) {
         match self {
             Self::Half(v) => v.truncate(n),
+            Self::Shared(s) => s.truncate(n),
             Self::Full(s) => s.truncate(n),
         }
     }
@@ -139,6 +136,12 @@ impl Kv {
     pub fn extend_from_slice(&mut self, x: &[f32]) {
         match self {
             Self::Half(v) => narrow(x, v),
+            // The CPU draft blocks append to Metal caches too.
+            Self::Shared(s) => {
+                let mut h = vec![];
+                narrow(x, &mut h);
+                s.extend_from_slice(&h);
+            }
             Self::Full(s) => s.extend_from_slice(x),
         }
     }
@@ -146,16 +149,26 @@ impl Kv {
     pub fn view(&self) -> KvRef<'_> {
         match self {
             Self::Half(v) => KvRef::Half(v),
+            Self::Shared(s) => KvRef::Half(s),
             Self::Full(s) => KvRef::Full(s),
         }
     }
 
-    /// The f32 buffer, for a GPU kernel.
-    #[cfg_attr(not(any(target_os = "macos", feature = "cuda")), allow(dead_code))]
+    /// The f16 buffer, for a Metal kernel.
+    #[cfg(target_os = "macos")]
+    pub fn half_mut(&mut self) -> &mut Store<Half> {
+        match self {
+            Self::Shared(s) => s,
+            _ => unreachable!("Metal keeps f16 keys and values"),
+        }
+    }
+
+    /// The f32 buffer, for a CUDA kernel.
+    #[cfg(feature = "cuda")]
     pub fn full_mut(&mut self) -> &mut Store {
         match self {
             Self::Full(s) => s,
-            Self::Half(_) => unreachable!("a GPU backend keeps f32 keys and values"),
+            _ => unreachable!("CUDA keeps f32 keys and values"),
         }
     }
 }

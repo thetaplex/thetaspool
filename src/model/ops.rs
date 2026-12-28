@@ -1029,12 +1029,15 @@ mod gpu_ops {
             let (nkv, hd) = a.kv.unwrap_or((c.n_kv, c.head_dim));
             assert!(hd <= 512 && hd.is_multiple_of(4));
             let (t, kvdim) = (q.t, nkv * hd);
-            let (kc, vc) = (kc.full_mut(), vc.full_mut());
+            let (kc, vc) = (kc.half_mut(), vc.half_mut());
             kc.resize((pos + t) * kvdim);
             vc.resize((pos + t) * kvdim);
             let (kw, vw) = (kc.gpu(self.g), vc.gpu(self.g));
-            self.add_rows(kw.at(pos * kvdim), k.buf.at(0), None, kvdim, kvdim, t);
-            self.add_rows(vw.at(pos * kvdim), v.buf.at(0), None, kvdim, kvdim, t);
+            for (x, y) in [(k, &kw), (v, &vw)] {
+                let y = y.half(pos * kvdim);
+                self.dep(&[x.buf.at(0)], &[y]);
+                super::super::gpu::narrow(&mut self.b, x.buf.at(0), y, t * kvdim);
+            }
             let out = self.new_act(t, nh * hd);
             let sinks = a.sinks.map(|s| self.m.gv(self.g, s));
             self.dep(&[q.buf.at(0), kw.at(0), vw.at(0)], &[out.buf.at(0)]);

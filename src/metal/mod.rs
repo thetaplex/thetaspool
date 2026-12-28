@@ -278,6 +278,11 @@ impl Wrapped {
         Ref(&self.0, self.1 + i * 4)
     }
 
+    /// The place `i` f16s into the wrapped data.
+    pub fn half(&self, i: usize) -> Ref<'_> {
+        Ref(&self.0, self.1 + i * 2)
+    }
+
     /// The GPU address of the wrapped data.
     pub fn address(&self) -> u64 {
         let base: u64 = unsafe { msg_send![&self.0, gpuAddress] };
@@ -1255,6 +1260,8 @@ fn aligned(bytes: &[u8]) -> crate::io::AlignedBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv::Half;
+    use crate::quant::f16_to_f32;
 
     #[test]
     fn gpu_matches_cpu() {
@@ -1393,40 +1400,94 @@ mod tests {
         assert_eq!(tables(), tables());
     }
 
-    /// `attn_few` and `attn_join` against the sums done here, over every key
-    /// and over a list of keys per token, with chunks left empty.
+    /// Bytes of `x` as f16, as the caches hold it.
+    fn halves(gpu: &Gpu, x: &[f32]) -> Buf {
+        let b = gpu.buf(x.len().next_multiple_of(2) * 2);
+        // SAFETY: the buffer holds `x.len()` values of two bytes each.
+        let h = unsafe { std::slice::from_raw_parts_mut(b.ptr.cast::<Half>(), x.len()) };
+        h.iter_mut().zip(x).for_each(|(h, &x)| *h = Half::new(x));
+        b
+    }
+
     #[test]
-    fn attn_few_matches_cpu() {
+    fn narrow_matches_scalar() {
+        let Some(gpu) = Gpu::new() else { return };
+        // Every finite f16, the midpoint to the next, values past the range,
+        // subnormals and NaN.
+        let mut x: Vec<f32> = vec![65504.0, 65520.0, 1e9, -1e9, f32::INFINITY, -0.0, 1e-9];
+        for h in 0..0x7bffu16 {
+            let (a, b) = (f16_to_f32(h), f16_to_f32(h + 1));
+            x.extend([a, -a, (a + b) / 2.0, ((a + b) / 2.0).next_up()]);
+        }
+        x.push(f32::NAN);
+        let (src, dst) = (gpu.upload(&[&x]), gpu.buf(x.len().next_multiple_of(2) * 2));
+        let mut b = gpu.batch();
+        crate::model::narrow(&mut b, src.at(0), dst.at(0), x.len());
+        b.run();
+        // SAFETY: the kernel wrote `x.len()` values of two bytes each.
+        let got = unsafe { std::slice::from_raw_parts(dst.ptr.cast::<Half>(), x.len()) };
+        for (&v, &h) in x.iter().zip(got) {
+            if v.is_nan() {
+                assert!(f16_to_f32(h.0).is_nan(), "{h:?}");
+            } else {
+                assert_eq!(h, Half::new(v), "{v}");
+            }
+        }
+    }
+
+    /// Every kernel that reads the caches, against sums done here over the
+    /// same f16 values: all keys, a window and list keys, with sinks or an
+    /// output gate, and values past the f16 range.
+    #[test]
+    fn attention_kernels_match_scalar() {
         let Some(gpu) = Gpu::new() else { return };
         let (nh, nkv) = (16, 2);
+        let group = nh / nkv;
         let gen_f =
             |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * k).sin()).collect() };
+        // (hd, t, pos, list keys, chunks for `attn_few`, window of the sink form)
         for (hd, t, pos, use_sel, chunks, sink_window) in [
             (64, 3, 0, false, 1, None),
             (64, 3, 20, false, 4, None),
             (64, 3, 300, false, 16, None),
             (64, 3, 300, true, 16, None),
+            (64, 11, 30, false, 2, None),
+            (64, 11, 300, true, 4, None),
             (64, 1, 0, false, 1, Some(0)),
             (64, 3, 126, false, 2, Some(128)),
             (64, 1, 300, false, 16, Some(128)),
             (64, 7, 300, false, 16, Some(0)),
+            (64, 11, 126, false, 2, Some(128)),
             (128, 1, 128, false, 2, Some(128)),
+            (128, 9, 40, false, 2, None),
             (256, 3, 126, false, 3, Some(0)),
+            (256, 9, 70, true, 2, None),
+            (512, 9, 70, false, 2, Some(0)),
         ] {
-            let name = match hd {
-                64 => "attn_few_64",
-                128 => "attn_few_128",
-                _ => "attn_few_256",
-            };
             let window: usize = sink_window.unwrap_or(0);
             let keys = pos + t;
-            let q = gen_f(t * nh * hd, 0.37);
-            let (k, v) = (gen_f(keys * nkv * hd, 0.11), gen_f(keys * nkv * hd, 0.23));
+            let mut q = gen_f(t * nh * hd, 0.37);
+            let mut k = gen_f(keys * nkv * hd, 0.11);
+            let mut v = gen_f(keys * nkv * hd, 0.23);
+            // Past the range: keys where the queries are 0 (so that no score
+            // runs away), values with one sign a dimension.
+            q.iter_mut().step_by(hd).for_each(|x| *x = 0.0);
+            for (j, key) in k.chunks_mut(hd).enumerate() {
+                if j % 7 == 0 {
+                    key[0] = 1e9;
+                }
+            }
+            for (j, value) in v.chunks_mut(hd).enumerate() {
+                if j % 5 == 0 {
+                    value[1] = 1e9;
+                    value[2] = f32::NEG_INFINITY;
+                }
+            }
             let gate = gen_f(t * nh * 2 * hd, 0.05);
             let sinks: Vec<f32> = (0..nh).map(|h| h as f32 - 5.0).collect();
             let lists: Vec<Vec<u32>> = (0..t)
                 .map(|ti| {
-                    let end: usize = pos + ti + 1;
+                    let end = pos + ti + 1;
                     let start = if window == 0 {
                         0
                     } else {
@@ -1446,89 +1507,220 @@ mod tests {
                 o += l.len();
             }
             off.u32s_mut()[t] = o as u32;
-            let aux = if sink_window.is_some() { &sinks } else { &gate };
-            let [qb, kb, vb, gb] = [&q, &k, &v, aux].map(|x| gpu.upload(&[x]));
-            let part = gpu.buf(t * nh * chunks * hd * 4);
-            let ml = gpu.buf(t * nh * chunks * 8);
-            let out = gpu.buf(t * nh * hd * 4);
+            // `fattn_union`'s lists: each run of 8 tokens' keys with their mask.
+            let runs = t.div_ceil(8);
+            let mut usel = gpu.buf(runs * keys * 4);
+            let mut uoff = gpu.buf((runs + 1) * 4);
+            let mut o = 0;
+            for (run, chunk) in lists.chunks(8).enumerate() {
+                uoff.u32s_mut()[run] = o as u32;
+                for key in 0..keys as u32 {
+                    let mask = (chunk.iter().enumerate())
+                        .fold(0, |m, (s, l)| m | (l.contains(&key) as u32) << s);
+                    if mask != 0 {
+                        usel.u32s_mut()[o] = key | mask << 24;
+                        o += 1;
+                    }
+                }
+            }
+            uoff.u32s_mut()[runs] = o as u32;
+
+            let sink = sink_window.is_some();
             let scale = 1.0 / (hd as f32).sqrt();
-            let mut b = gpu.batch();
-            b.call(
-                name,
-                &[
-                    qb.at(0).into(),
-                    kb.at(0).into(),
-                    vb.at(0).into(),
-                    part.at(0).into(),
-                    ml.at(0).into(),
-                    sel.at(0).into(),
-                    off.at(0).into(),
-                    nh.into(),
-                    nkv.into(),
-                    scale.into(),
-                    pos.into(),
-                    (use_sel as u32).into(),
-                    chunks.into(),
-                    window.into(),
-                ],
-                [nkv, t, chunks],
-                hd / 2,
-            );
-            b.barrier();
-            b.call(
-                "attn_join",
-                &[
-                    part.at(0).into(),
-                    ml.at(0).into(),
-                    gb.at(0).into(),
-                    out.at(0).into(),
-                    hd.into(),
-                    nh.into(),
-                    chunks.into(),
-                    (sink_window.is_some() as u32).into(),
-                ],
-                [nh, t, 1],
-                hd,
-            );
-            b.run();
-            for (ti, list) in lists.iter().enumerate() {
-                for h in 0..nh {
-                    let qh = &q[(ti * nh + h) * hd..][..hd];
+            let [qb, gb, sb] = [&q, &gate, &sinks].map(|x| gpu.upload(&[x]));
+            let (kb, vb) = (halves(&gpu, &k), halves(&gpu, &v));
+            let half =
+                |x: &mut Vec<f32>| x.iter_mut().for_each(|x| *x = f16_to_f32(Half::new(*x).0));
+            half(&mut k);
+            half(&mut v);
+            let want: Vec<f32> = (0..t)
+                .flat_map(|ti| (0..nh).map(move |h| (ti, h)))
+                .flat_map(|(ti, h)| {
                     let at = |x: &[f32], key: u32| {
-                        x[(key as usize * nkv + h / (nh / nkv)) * hd..][..hd].to_vec()
+                        x[(key as usize * nkv + h / group) * hd..][..hd].to_vec()
                     };
-                    let s: Vec<f32> = list
+                    let qh = &q[(ti * nh + h) * hd..][..hd];
+                    let s: Vec<f32> = lists[ti]
                         .iter()
                         .map(|&key| {
                             at(&k, key).iter().zip(qh).map(|(a, b)| a * b).sum::<f32>() * scale
                         })
                         .collect();
-                    let m = s
-                        .iter()
-                        .fold(sink_window.map_or(f32::MIN, |_| sinks[h]), |a, &b| a.max(b));
-                    let mut want = vec![0.0f32; hd];
-                    let mut sum = sink_window.map_or(0.0, |_| (sinks[h] - m).exp());
-                    for (&key, s) in list.iter().zip(&s) {
+                    let first = if sink { sinks[h] } else { f32::MIN };
+                    let m = s.iter().fold(first, |a, &b| a.max(b));
+                    let mut o = vec![0.0f32; hd];
+                    let mut sum = if sink { (sinks[h] - m).exp() } else { 0.0 };
+                    for (&key, s) in lists[ti].iter().zip(&s) {
                         let p = (s - m).exp();
                         sum += p;
-                        want.iter_mut()
-                            .zip(at(&v, key))
-                            .for_each(|(w, v)| *w += p * v);
+                        o.iter_mut().zip(at(&v, key)).for_each(|(o, v)| *o += p * v);
                     }
                     let gt = &gate[(ti * nh * 2 + h * 2 + 1) * hd..][..hd];
-                    let got = &out.f32s()[(ti * nh + h) * hd..][..hd];
-                    for ((a, w), g) in got.iter().zip(&want).zip(gt) {
-                        let b = if sink_window.is_some() {
-                            w / sum
-                        } else {
-                            w / sum / (1.0 + (-g).exp())
-                        };
-                        assert!(
-                            (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
-                            "{name} pos {pos} sel {use_sel} window {sink_window:?} t {ti} head {h}: {a} vs {b}"
-                        );
-                    }
+                    o.into_iter().zip(gt).map(move |(o, g)| {
+                        let gate = if sink { 1.0 } else { 1.0 + (-g).exp() };
+                        o / sum / gate
+                    })
+                })
+                .collect();
+            let check = |name: &str, out: &Buf| {
+                for (i, (a, b)) in out.f32s().iter().zip(&want).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
+                        "{name} hd {hd} pos {pos} t {t} sel {use_sel} window {sink_window:?} \
+                         at {i}: {a} vs {b}"
+                    );
                 }
+            };
+            let out = || gpu.buf(t * nh * hd * 4);
+
+            if hd <= 256 {
+                let few = match hd {
+                    64 => "attn_few_64",
+                    128 => "attn_few_128",
+                    _ => "attn_few_256",
+                };
+                let part = gpu.buf(t * nh * chunks * hd * 4);
+                let ml = gpu.buf(t * nh * chunks * 8);
+                let y = out();
+                let mut b = gpu.batch();
+                b.call(
+                    few,
+                    &[
+                        qb.at(0).into(),
+                        kb.at(0).into(),
+                        vb.at(0).into(),
+                        part.at(0).into(),
+                        ml.at(0).into(),
+                        sel.at(0).into(),
+                        off.at(0).into(),
+                        nh.into(),
+                        nkv.into(),
+                        scale.into(),
+                        pos.into(),
+                        (use_sel as u32).into(),
+                        chunks.into(),
+                        window.into(),
+                    ],
+                    [nkv, t, chunks],
+                    hd / 2,
+                );
+                b.barrier();
+                let aux = if sink { &sb } else { &gb };
+                b.call(
+                    "attn_join",
+                    &[
+                        part.at(0).into(),
+                        ml.at(0).into(),
+                        aux.at(0).into(),
+                        y.at(0).into(),
+                        hd.into(),
+                        nh.into(),
+                        chunks.into(),
+                        (sink as u32).into(),
+                    ],
+                    [nh, t, 1],
+                    hd,
+                );
+                b.run();
+                check("attn_few", &y);
+            }
+            // The others: `attn` and `fattn` have no lists, the sink ones no
+            // gate, `attention` and `fattn_union` no sinks or window.
+            if !use_sel {
+                let y = out();
+                let mut b = gpu.batch();
+                crate::model::fattn(
+                    &mut b,
+                    [qb.at(0), kb.at(0), vb.at(0), y.at(0), sb.at(0), gb.at(0)],
+                    hd,
+                    nh,
+                    nkv,
+                    pos,
+                    t,
+                    window,
+                    (sink, !sink),
+                    scale,
+                );
+                b.run();
+                check("fattn", &y);
+            }
+            if sink {
+                let y = out();
+                let mut b = gpu.batch();
+                b.call(
+                    "attn",
+                    &[
+                        qb.at(0).into(),
+                        kb.at(0).into(),
+                        vb.at(0).into(),
+                        y.at(0).into(),
+                        sb.at(0).into(),
+                        hd.into(),
+                        nh.into(),
+                        nkv.into(),
+                        pos.into(),
+                        window.into(),
+                        1u32.into(),
+                        scale.into(),
+                    ],
+                    [nh, t, 1],
+                    hd.next_multiple_of(32).min(1024),
+                );
+                b.run();
+                check("attn", &y);
+            } else if hd <= 256 {
+                let y = out();
+                let mut b = gpu.batch();
+                b.call(
+                    "attention",
+                    &[
+                        qb.at(0).into(),
+                        kb.at(0).into(),
+                        vb.at(0).into(),
+                        gb.at(0).into(),
+                        y.at(0).into(),
+                        sel.at(0).into(),
+                        off.at(0).into(),
+                        hd.into(),
+                        nh.into(),
+                        nkv.into(),
+                        pos.into(),
+                        (use_sel as u32).into(),
+                        scale.into(),
+                    ],
+                    [nh, t, 1],
+                    hd,
+                );
+                b.run();
+                check("attention", &y);
+                let y = out();
+                let mut b = gpu.batch();
+                let pos0 = if use_sel { u32::MAX } else { pos as u32 };
+                b.call(
+                    match hd {
+                        64 => "fattn_union_64",
+                        128 => "fattn_union_128",
+                        _ => "fattn_union_256",
+                    },
+                    &[
+                        qb.at(0).into(),
+                        kb.at(0).into(),
+                        vb.at(0).into(),
+                        gb.at(0).into(),
+                        y.at(0).into(),
+                        usel.at(0).into(),
+                        uoff.at(0).into(),
+                        nh.into(),
+                        nkv.into(),
+                        scale.into(),
+                        t.into(),
+                        pos0.into(),
+                    ],
+                    [nkv, runs, 1],
+                    4 * hd,
+                );
+                b.run();
+                check("fattn_union", &y);
             }
         }
     }

@@ -1005,8 +1005,8 @@ kernel void norm_rope(device const float *x [[buffer(0)]], device float *y [[buf
 // Causal attention for one (head h, token t), online softmax over keys in
 // blocks of hd. Keys: 0 ..= pos0 + t, or sel[off[t] .. off[t+1]) when use_sel.
 // out[t][h*hd + i] = attn * sigmoid(gate[t*gs + h*2hd + hd + i]). Grid (nh, T); hd threads.
-kernel void attention(device const float *q [[buffer(0)]], device const float *K [[buffer(1)]],
-                      device const float *V [[buffer(2)]], device const float *gate [[buffer(3)]],
+kernel void attention(device const float *q [[buffer(0)]], device const half *K [[buffer(1)]],
+                      device const half *V [[buffer(2)]], device const float *gate [[buffer(3)]],
                       device float *out [[buffer(4)]], device const uint *sel [[buffer(5)]],
                       device const uint *off [[buffer(6)]], constant uint &hd [[buffer(7)]],
                       constant uint &nh [[buffer(8)]], constant uint &nkv [[buffer(9)]],
@@ -1029,10 +1029,10 @@ kernel void attention(device const float *q [[buffer(0)]], device const float *K
         float s = -INFINITY;
         if (j < n) {
             uint key = use_sel ? ks[j] : j;
-            device const float4 *kr = (device const float4 *)(K + ((ulong)key * nkv + g) * hd);
+            device const half4 *kr = (device const half4 *)(K + ((ulong)key * nkv + g) * hd);
             threadgroup const float4 *q4 = (threadgroup const float4 *)qs;
             float4 a = 0;
-            for (uint i = 0; i < hd / 4; i++) a += kr[i] * q4[i];
+            for (uint i = 0; i < hd / 4; i++) a += float4(kr[i]) * q4[i];
             s = (a.x + a.y + a.z + a.w) * scale;
         }
         // block max
@@ -1069,8 +1069,8 @@ kernel void attention(device const float *q [[buffer(0)]], device const float *K
 // time as `fattn`. It leaves O = sum exp(s - m) V, unnormalised, in
 // part[t][h][c] and (m, sum) in ml[t][h][c]; `attn_join` merges the C chunks.
 template <uint HD>
-kernel void attn_few(device const float *q [[buffer(0)]], device const float *K [[buffer(1)]],
-                     device const float *V [[buffer(2)]], device float *part [[buffer(3)]],
+kernel void attn_few(device const float *q [[buffer(0)]], device const half *K [[buffer(1)]],
+                     device const half *V [[buffer(2)]], device float *part [[buffer(3)]],
                      device float2 *ml [[buffer(4)]], device const uint *sel [[buffer(5)]],
                      device const uint *off [[buffer(6)]], constant uint &nh [[buffer(7)]],
                      constant uint &nkv [[buffer(8)]], constant float &scale [[buffer(9)]],
@@ -1152,7 +1152,7 @@ kernel void attn_few(device const float *q [[buffer(0)]], device const float *K 
 }
 #define ATTN_FEW(d)                                                                             \
     template [[host_name("attn_few_" #d)]] kernel void attn_few<d>(device const float *,        \
-        device const float *, device const float *, device float *, device float2 *,           \
+        device const half *, device const half *, device float *, device float2 *,           \
         device const uint *, device const uint *, constant uint &, constant uint &,              \
         constant float &, constant uint &, constant uint &, constant uint &, constant uint &, uint3, uint, uint, uint);
 ATTN_FEW(64)
@@ -1187,6 +1187,17 @@ kernel void attn_join(device const float *part [[buffer(0)]], device const float
 }
 
 // ---------- shared ops (model-independent; see src/model/ops.rs) ----------
+
+// y[i] = x[i] as f16, for the key and value caches: nearest, ties to even,
+// and out of range stops at 65504, as `Half::new`. The test is on the bits,
+// which fast math leaves alone, so a NaN stays one.
+kernel void narrow(device const float *x [[buffer(0)]], device half *y [[buffer(1)]],
+                   constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    uint b = as_type<uint>(x[i]), a = b & 0x7fffffffu;
+    if (a > 0x477fe000u && a <= 0x7f800000u) b = (b & 0x80000000u) | 0x477fe000u;
+    y[i] = half(as_type<float>(b));
+}
 
 // y[t][i] += x[sel[t] * xs + i] (sel: identity unless use_sel); xs = 0 broadcasts
 // one row (a bias). Grid (n, T).
@@ -1246,8 +1257,8 @@ kernel void rope(device float *x [[buffer(0)]], constant uint &hd [[buffer(1)]],
 // lo = pos0 + t + 1 - window when window > 0; online softmax in blocks. With
 // use_sink, sinks[h] is one more logit with no value. q, out: [t][nh*hd];
 // K, V: [pos][nkv*hd]. Grid (nh, T); threadgroup of max(hd, 32) threads.
-kernel void attn(device const float *q [[buffer(0)]], device const float *K [[buffer(1)]],
-                 device const float *V [[buffer(2)]], device float *out [[buffer(3)]],
+kernel void attn(device const float *q [[buffer(0)]], device const half *K [[buffer(1)]],
+                 device const half *V [[buffer(2)]], device float *out [[buffer(3)]],
                  device const float *sinks [[buffer(4)]], constant uint &hd [[buffer(5)]],
                  constant uint &nh [[buffer(6)]], constant uint &nkv [[buffer(7)]],
                  constant uint &pos0 [[buffer(8)]], constant uint &window [[buffer(9)]],
@@ -1269,10 +1280,10 @@ kernel void attn(device const float *q [[buffer(0)]], device const float *K [[bu
         uint j = b + tid;
         float s = -INFINITY;
         if (j < end) {
-            device const float4 *kr = (device const float4 *)(K + ((ulong)j * nkv + g) * hd);
+            device const half4 *kr = (device const half4 *)(K + ((ulong)j * nkv + g) * hd);
             threadgroup const float4 *q4 = (threadgroup const float4 *)qs;
             float4 a = 0;
-            for (uint i = 0; i < hd / 4; i++) a += kr[i] * q4[i];
+            for (uint i = 0; i < hd / 4; i++) a += float4(kr[i]) * q4[i];
             s = (a.x + a.y + a.z + a.w) * scale;
         }
         float bm = simd_max(s);
@@ -1544,8 +1555,8 @@ kernel void route_scatter(device const uint *eid [[buffer(0)]], constant uint &k
 // output is scaled by sigmoid(gate[t][h][hd + i]) (gate rows 2 hd per head).
 // q: [t][nh][HD], K and V: [key][nkv][HD], out: [t][nh][HD].
 template <uint HD>
-kernel void fattn(device const float *q [[buffer(0)]], device const float *K [[buffer(1)]],
-                  device const float *V [[buffer(2)]], device float *out [[buffer(3)]],
+kernel void fattn(device const float *q [[buffer(0)]], device const half *K [[buffer(1)]],
+                  device const half *V [[buffer(2)]], device float *out [[buffer(3)]],
                   device const float *sinks [[buffer(4)]], device const float *gate [[buffer(5)]],
                   constant uint &nh [[buffer(6)]], constant uint &nkv [[buffer(7)]],
                   constant uint &pos0 [[buffer(8)]], constant uint &T [[buffer(9)]],
@@ -1642,8 +1653,8 @@ kernel void fattn(device const float *q [[buffer(0)]], device const float *K [[b
     }
 }
 #define FATTN(d)                                                                             \
-    template [[host_name("fattn_" #d)]] kernel void fattn<d>(device const float *, device const float *, \
-        device const float *, device float *, device const float *, device const float *,       \
+    template [[host_name("fattn_" #d)]] kernel void fattn<d>(device const float *, device const half *, \
+        device const half *, device float *, device const float *, device const float *,       \
         constant uint &, constant uint &, constant uint &, constant uint &, constant uint &,     \
         constant uint &, constant uint &, constant float &, uint2, uint, uint);
 FATTN(64)
@@ -1660,8 +1671,8 @@ FATTN(512)
 // are 0 .. the run's last position, each token taking those up to its own.
 // The 8 tokens share every key and value load.
 template <uint HD>
-kernel void fattn_union(device const float *q [[buffer(0)]], device const float *K [[buffer(1)]],
-                        device const float *V [[buffer(2)]], device const float *gate [[buffer(3)]],
+kernel void fattn_union(device const float *q [[buffer(0)]], device const half *K [[buffer(1)]],
+                        device const half *V [[buffer(2)]], device const float *gate [[buffer(3)]],
                         device float *out [[buffer(4)]], device const uint *sel [[buffer(5)]],
                         device const uint *off [[buffer(6)]], constant uint &nh [[buffer(7)]],
                         constant uint &nkv [[buffer(8)]], constant float &scale [[buffer(9)]],
@@ -1762,7 +1773,7 @@ kernel void fattn_union(device const float *q [[buffer(0)]], device const float 
 }
 #define FATTN_UNION(d)                                                                          \
     template [[host_name("fattn_union_" #d)]] kernel void fattn_union<d>(device const float *, \
-        device const float *, device const float *, device const float *, device float *,         \
+        device const half *, device const half *, device const float *, device float *,         \
         device const uint *, device const uint *, constant uint &, constant uint &,                \
         constant float &, constant uint &, constant uint &, uint2, uint, uint, uint);
 FATTN_UNION(64)

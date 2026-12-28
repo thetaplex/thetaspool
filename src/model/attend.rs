@@ -10,6 +10,7 @@ use crate::kv::{Half, KvRef};
 use crate::quant::f16_to_f32;
 use crate::team;
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 /// Lanes of a vector: the query heads taken together.
 const L: usize = 8;
@@ -30,6 +31,8 @@ const NEAR: usize = 1 << 19;
 const INLINE: usize = 1 << 11;
 /// `exp` is exactly zero below this.
 const ZERO: f32 = -104.0;
+/// Jobs a thread gets in the value pass of a lone token, at least.
+const JOBS: usize = 4;
 /// How many keys ahead the loops ask for.
 const AHEAD: usize = 16;
 
@@ -382,7 +385,7 @@ fn attend_on<E: Elem>(
     // tokens and one KV head, and does all of its work. Otherwise the keys of
     // a set, and then its heads in pairs, are shared out.
     let threads = rayon::current_num_threads();
-    if q.len() * nkv >= 4 * threads {
+    if q.len() > 1 && q.len() * nkv >= 4 * threads {
         // The positions any token reads: `base..end`.
         let span = |k: &Keys| match *k {
             Keys::Span(lo, hi) => (lo, hi),
@@ -444,6 +447,9 @@ fn attend_on<E: Elem>(
         let k = Rows::cached(h, kc, s.g);
         scores(h, s, k, &keys[s.token], bias, *from, sc);
     });
+    // The value sums of one or two heads at a time. Each pair's dimensions are
+    // cut into ranges, so that every thread gets several jobs; a range adds in
+    // the same order as a whole head.
     let mut pairs: Vec<(usize, usize, &mut [f32])> = out
         .iter_mut()
         .flat_map(|o| o.chunks_mut(group * hd))
@@ -455,11 +461,31 @@ fn attend_on<E: Elem>(
                 .map(move |(p, o)| (i, 2 * p, o))
         })
         .collect();
-    each(&mut pairs, small, |(i, lane, o)| {
+    let parts = (JOBS * threads).div_ceil(pairs.len().max(1));
+    let len = hd.div_ceil(parts).next_multiple_of(SLICE);
+    let weights: Vec<OnceLock<Vec<[f32; 2]>>> = pairs.iter().map(|_| OnceLock::new()).collect();
+    let mut jobs = vec![];
+    for (pair, (i, lane, o)) in pairs.iter_mut().enumerate() {
+        let mut heads: Vec<_> = o.chunks_mut(hd).map(|o| o.chunks_mut(len)).collect();
+        for d in (0..hd).step_by(len) {
+            let o: Vec<&mut [f32]> = heads.iter_mut().filter_map(Iterator::next).collect();
+            jobs.push((pair, *i, *lane, d, o));
+        }
+    }
+    each(&mut jobs, small, |(pair, i, lane, d, o)| {
         let s = &sets[*i];
-        let w = softmax(h, s, *lane, &sc[*i], sinks);
-        let v = Rows::cached(h, vc, s.g);
-        values(h, &w, 0, v, &keys[s.token], 2.min(s.n - *lane), o);
+        let w = weights[*pair].get_or_init(|| softmax(h, s, *lane, &sc[*i], sinks));
+        let mut v = Rows::cached(h, vc, s.g);
+        v.offset += *d;
+        let h = Heads {
+            hd: o[0].len(),
+            ..h
+        };
+        let mut sum = vec![0.0; o.len() * h.hd];
+        values(h, w, 0, v, &keys[s.token], o.len(), &mut sum);
+        for (o, sum) in o.iter_mut().zip(sum.chunks(h.hd)) {
+            o.copy_from_slice(sum);
+        }
     });
     out
 }

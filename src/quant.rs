@@ -7,6 +7,7 @@
 //! weights dot in f32.
 
 use crate::gguf::GgmlType;
+use crate::model::dot8x4;
 use crate::team;
 mod split;
 use rayon::prelude::*;
@@ -245,24 +246,10 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
-        Q5K => {
-            let (d, dmin) = (f16(b, 0), f16(b, 2));
-            let sc = &b[4..16];
-            let qh = &b[16..48];
-            let qs = &b[48..176];
-            for k in 0..4 {
-                let (s1, m1) = scale_min_k4(2 * k, sc);
-                let (s2, m2) = scale_min_k4(2 * k + 1, sc);
-                let (u1, u2) = (1u8 << (2 * k), 2u8 << (2 * k));
-                let q = &qs[32 * k..32 * (k + 1)];
-                for l in 0..32 {
-                    let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
-                    let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
-                    y[64 * k + l] = d * s1 * ((q[l] & 0xF) + h1) as f32 - dmin * m1;
-                    y[64 * k + 32 + l] = d * s2 * ((q[l] >> 4) + h2) as f32 - dmin * m2;
-                }
-            }
-        }
+        #[cfg(target_arch = "aarch64")]
+        Q5K => q5k_neon(b, y),
+        #[cfg(not(target_arch = "aarch64"))]
+        Q5K => q5k_scalar(b, y),
         Q6K => {
             let d = f16(b, 208);
             for n in 0..2 {
@@ -284,6 +271,72 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
         t => panic!("dequantisation of {t:?} is not implemented"),
+    }
+}
+
+/// One Q5_K super-block (256 values): the portable decoder.
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+fn q5k_scalar(b: &[u8], y: &mut [f32]) {
+    let (d, dmin) = (f16(b, 0), f16(b, 2));
+    let sc = &b[4..16];
+    let qh = &b[16..48];
+    let qs = &b[48..176];
+    for k in 0..4 {
+        let (s1, m1) = scale_min_k4(2 * k, sc);
+        let (s2, m2) = scale_min_k4(2 * k + 1, sc);
+        let (u1, u2) = (1u8 << (2 * k), 2u8 << (2 * k));
+        let q = &qs[32 * k..32 * (k + 1)];
+        for l in 0..32 {
+            let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+            let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+            y[64 * k + l] = d * s1 * ((q[l] & 0xF) + h1) as f32 - dmin * m1;
+            y[64 * k + 32 + l] = d * s2 * ((q[l] >> 4) + h2) as f32 - dmin * m2;
+        }
+    }
+}
+
+/// [`q5k_scalar`] 16 values at a time, with the same rounding.
+#[cfg(target_arch = "aarch64")]
+fn q5k_neon(b: &[u8], y: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let (d, dmin) = (f16(b, 0), f16(b, 2));
+    let (b, y) = (&b[..176], &mut y[..256]);
+    let sc = &b[4..16];
+    // SAFETY: NEON is baseline; loads stay inside `b` (176 bytes) and stores
+    // inside `y` (256 values), both checked above.
+    unsafe {
+        for k in 0..4 {
+            for half in 0..2 {
+                let (s, m) = scale_min_k4(2 * k + half, sc);
+                let (scale, min) = (vdupq_n_f32(d * s), vdupq_n_f32(dmin * m));
+                let bit = vdupq_n_u8(1 << (2 * k + half));
+                for at in [0, 16] {
+                    let q = vld1q_u8(b.as_ptr().add(48 + 32 * k + at));
+                    let low = if half == 0 {
+                        vandq_u8(q, vdupq_n_u8(0xF))
+                    } else {
+                        vshrq_n_u8(q, 4)
+                    };
+                    let high = vtstq_u8(vld1q_u8(b.as_ptr().add(16 + at)), bit);
+                    let v = vorrq_u8(low, vandq_u8(high, vdupq_n_u8(16)));
+                    let (a, c) = (vmovl_u8(vget_low_u8(v)), vmovl_high_u8(v));
+                    let out = y.as_mut_ptr().add(64 * k + 32 * half + at);
+                    for (i, w) in [
+                        vmovl_u16(vget_low_u16(a)),
+                        vmovl_high_u16(a),
+                        vmovl_u16(vget_low_u16(c)),
+                        vmovl_high_u16(c),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        // Not fused, as the portable code.
+                        let w = vsubq_f32(vmulq_f32(scale, vcvtq_f32_u32(w)), min);
+                        vst1q_f32(out.add(4 * i), w);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -484,12 +537,7 @@ impl<'a> QMatrix<'a> {
             match quantised[j] {
                 Some(l) if straight => rows(m, r0, std::slice::from_ref(&q[lists[l][0]]), out),
                 Some(l) => rows(m, r0, &seen[l], out),
-                None => {
-                    let n = out.len() / xs.len();
-                    for (o, x) in out.chunks_mut(n).zip(*xs) {
-                        m.rows_dot(r0, x, o);
-                    }
-                }
+                None => m.rows_dot_many(r0, xs, out),
             }
         };
         if team::engaged() {
@@ -567,9 +615,7 @@ impl<'a> QMatrix<'a> {
             if q8 {
                 rows(self, r0, &xq, out);
             } else {
-                for (o, x) in out.chunks_mut(n).zip(xs) {
-                    self.rows_dot(r0, x.as_ref(), o);
-                }
+                self.rows_dot_many(r0, xs, out);
             }
             for (y, o) in ys.iter_mut().zip(out.chunks(n)) {
                 y[r0..r0 + n].copy_from_slice(o);
@@ -581,6 +627,9 @@ impl<'a> QMatrix<'a> {
     /// `out[k] = row_dot(r0 + k, x)`. BF16 (ARM64 and AVX2 x86-64) and F32
     /// (AVX2 x86-64) run 4 rows at once: the same 8-lane sums in the same order.
     fn rows_dot(&self, r0: usize, x: &[f32], out: &mut [f32]) {
+        if self.block_rows(r0, &[x], out) {
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         if matches!(self.ty, GgmlType::BF16 | GgmlType::F32)
             && x.len().is_multiple_of(8)
@@ -614,6 +663,41 @@ impl<'a> QMatrix<'a> {
         for (j, o) in out.iter_mut().enumerate().skip(k) {
             *o = self.row_dot(r0 + j, x);
         }
+    }
+
+    /// [`Self::rows_dot`] for every token of `xs`, into `out` token by token.
+    fn rows_dot_many(&self, r0: usize, xs: &[impl AsRef<[f32]>], out: &mut [f32]) {
+        if self.block_rows(r0, xs, out) {
+            return;
+        }
+        let n = out.len() / xs.len();
+        for (o, x) in out.chunks_mut(n).zip(xs) {
+            self.rows_dot(r0, x.as_ref(), o);
+        }
+    }
+
+    /// A quantised type with no integer path (such as Q5_K): dequantise each
+    /// row once for all of `xs` and take 4 rows together, with the sums of
+    /// [`Self::row_dot`]. False, and nothing done, for other matrices.
+    fn block_rows(&self, r0: usize, xs: &[impl AsRef<[f32]>], out: &mut [f32]) -> bool {
+        let cols = self.cols;
+        if matches!(self.ty, GgmlType::F32 | GgmlType::BF16) || !cols.is_multiple_of(8) {
+            return false;
+        }
+        let n = out.len() / xs.len();
+        let mut wide = vec![0.0; 4 * cols];
+        for k in (0..n).step_by(4) {
+            let take = (n - k).min(4);
+            for (j, w) in wide.chunks_mut(cols).take(take).enumerate() {
+                self.row_into(r0 + k + j, w);
+            }
+            let w: [&[f32]; 4] = std::array::from_fn(|j| &wide[j * cols..][..cols]);
+            for (t, x) in xs.iter().enumerate() {
+                let y = dot8x4(x.as_ref(), w);
+                out[t * n + k..][..take].copy_from_slice(&y[..take]);
+            }
+        }
+        true
     }
 
     /// `ys[t] = W xs[t]` for a batch: each tile of rows is read once for all
@@ -650,9 +734,7 @@ impl<'a> QMatrix<'a> {
             } else {
                 // Float weights: the same dots as `matvec`, the tile's
                 // rows read from cache for every token after the first.
-                for (o, x) in buf.chunks_mut(n).zip(xs) {
-                    self.rows_dot(r0, x.as_ref(), o);
-                }
+                self.rows_dot_many(r0, xs, &mut buf);
             }
             buf
         };
@@ -2917,6 +2999,50 @@ mod tests {
                 b[1] &= 0x3b;
                 b[3] &= 0x3b;
             }
+        }
+    }
+
+    #[test]
+    fn float_path_rows_match_row_by_row_dots() {
+        for ty in [GgmlType::Q5K, GgmlType::Q5_1, GgmlType::Q4_1] {
+            let (cols, rows) = (512, 37);
+            let (be, bb) = ty.block().unwrap();
+            let mut data: Vec<u8> = (0..rows * cols / be * bb)
+                .map(|i| (i * 37 % 251) as u8)
+                .collect();
+            data.chunks_mut(bb).for_each(|b| sane(ty, b));
+            let m = QMatrix::new(ty, rows, cols, &data);
+            let xs: Vec<Vec<f32>> = (1..=5)
+                .map(|k| {
+                    (0..cols)
+                        .map(|i| (i as f32 * 0.13 * k as f32).sin())
+                        .collect()
+                })
+                .collect();
+            for (y, x) in m.matmul(&xs).iter().zip(&xs) {
+                let mut want = vec![0.0; rows];
+                m.matvec_f32(x, &mut want);
+                let mut one = vec![0.0; rows];
+                m.matvec(x, &mut one);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(y), bits(&want), "{ty:?}");
+                assert_eq!(bits(&one), bits(&want), "{ty:?}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_q5k_matches_scalar() {
+        for seed in 0..50u64 {
+            let mut b: Vec<u8> = (0..176u64)
+                .map(|i| (((i + 1) * (seed + 3) * 2654435761) >> 11) as u8)
+                .collect();
+            sane(GgmlType::Q5K, &mut b);
+            let (mut got, mut want) = ([0.0f32; 256], [0.0f32; 256]);
+            q5k_neon(&b, &mut got);
+            q5k_scalar(&b, &mut want);
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "seed {seed}");
         }
     }
 

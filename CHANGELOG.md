@@ -13,6 +13,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- Inkling 2 Mini on the CPU is faster: prompt 21.8 to 28.5 tok/s and reply 9.0 to 9.9 tok/s (M3 Pro, mean of 3 pairs of 512 tokens). Its attention and small matrix products cost less. Q5_K tensors, also in other models, are decoded with NEON on ARM64 and once per row in a batch. Text is unchanged.
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
 

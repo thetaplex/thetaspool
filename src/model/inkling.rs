@@ -11,8 +11,8 @@
 
 use super::ops::{Act, CpuOps, Ffn, Ops};
 use super::{
-    Arch, Config, Inkling, LayerState, Model, Probe, Route, State, Undo, bad, dot8, each_token,
-    rms, sigmoid, softcap, timed,
+    Arch, Config, Inkling, LayerState, Model, Probe, Route, State, Undo, bad, dot8, dot8x4,
+    each_token, rms, sigmoid, softcap, timed,
 };
 use crate::gguf::Gguf;
 use serde_json::Value;
@@ -347,18 +347,34 @@ impl RelAttention<'_> {
             };
             let (qh, rh) = (&q[t][h * hd..][..hd], &rel[t][h * rb..][..rb]);
             let at = h / group * hd;
-            let mut s: Vec<f32> = (lo..=p)
-                .map(|j| {
-                    let row = self.table.get((p - j) * rb..(p - j + 1) * rb);
-                    let bias = row.map_or(0.0, |r| dot8(r, rh));
-                    dot8(qh, &k[j * step + at..][..hd]) * scale + (bias - sinks[t][h])
-                })
-                .collect();
+            let n = p + 1 - lo;
+            let key = |j: usize| &k[j * step + at..][..hd];
+            let logit = |j: usize, dot: f32| {
+                let row = self.table.get((p - j) * rb..(p - j + 1) * rb);
+                let bias = row.map_or(0.0, |r| dot8(r, rh));
+                dot * scale + (bias - sinks[t][h])
+            };
+            // Keys go 4 at a time, then the rest one by one.
+            let fours = lo + n / 4 * 4;
+            let mut s: Vec<f32> = Vec::with_capacity(n);
+            for j in (lo..fours).step_by(4) {
+                let d = dot8x4(qh, [key(j), key(j + 1), key(j + 2), key(j + 3)]);
+                s.extend(d.into_iter().enumerate().map(|(i, d)| logit(j + i, d)));
+            }
+            s.extend((fours..=p).map(|j| logit(j, dot8(qh, key(j)))));
             softmax(&mut s, 0.0);
+            let value = |j: usize| &v[j * step + at..][..hd];
             let mut out = vec![0.0; hd];
-            for (j, a) in (lo..=p).zip(s) {
-                let vj = &v[j * step + at..][..hd];
-                out.iter_mut().zip(vj).for_each(|(o, v)| *o += a * v);
+            for j in (lo..fours).step_by(4) {
+                let a: &[f32; 4] = s[j - lo..][..4].try_into().expect("4 weights");
+                let [v0, v1, v2, v3] = [value(j), value(j + 1), value(j + 2), value(j + 3)];
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = *o + a[0] * v0[i] + a[1] * v1[i] + a[2] * v2[i] + a[3] * v3[i];
+                }
+            }
+            for j in fours..=p {
+                let a = s[j - lo];
+                out.iter_mut().zip(value(j)).for_each(|(o, v)| *o += a * v);
             }
             out
         });
@@ -529,14 +545,15 @@ impl Model {
             (q, k, v)
         };
 
-        let (mut q, mut key, mut val, mut rel, sinks) = timed("attn qkv", || {
-            (
-                o.linear(&w("attn_q"), None, &xq),
-                o.linear(&w("attn_k"), None, &xk),
-                o.linear(&w("attn_v"), None, &xv),
-                o.linear(&w("attn_rel"), None, &xq),
-                o.linear(&w("attn_sink_proj"), None, &xq),
-            )
+        let [mut q, mut key, mut val, mut rel, sinks, gate] = timed("attn qkv", || {
+            o.linear_each([
+                (&w("attn_q"), &xq),
+                (&w("attn_k"), &xk),
+                (&w("attn_v"), &xv),
+                (&w("attn_rel"), &xq),
+                (&w("attn_sink_proj"), &xq),
+                (&w("attn_gate"), &xq),
+            ])
         });
         let n = k.conv_len;
         let short = &mut st.short[4 * slot..4 * slot + 4];
@@ -591,7 +608,6 @@ impl Model {
             buckets: k.rel_buckets,
         };
         let mut a = timed("attention", || attention.run(&q, &rel, &sinks, kc, vc, pos));
-        let gate = o.linear(&w("attn_gate"), None, &xq);
         for (a, g) in a.iter_mut().zip(&gate) {
             a.iter_mut().zip(g).for_each(|(a, &g)| *a *= sigmoid(g));
         }

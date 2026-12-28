@@ -39,7 +39,7 @@ pub(super) struct Tuned {
 
 /// The (lanes, tile) shapes timed for one token and for more.
 const SHAPES: [&[(u32, u32)]; 2] = [
-    &[(1, 1), (4, 1), (16, 1)],
+    &[(1, 1), (4, 1), (16, 1), (16, 4)],
     &[(1, 1), (1, 4), (4, 4), (16, 4)],
 ];
 /// Tokens whose rows the timing run for more than one token picks from: more

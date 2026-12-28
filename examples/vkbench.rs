@@ -29,7 +29,7 @@ fn main() {
     // 96 matrices of 3072 x 3072 Q8_0.
     let weights: &'static [u8] = vec![0x3c; 96 * 3072 * 3072 / 32 * 34].leak();
     let shapes = [1, 4, 16, 32, 64].map(|l| (l, 1)).into_iter();
-    for (lanes, tile) in shapes.chain([1, 4, 16, 64].map(|l| (l, 4))) {
+    for (lanes, tile) in shapes.chain([1, 4, 8, 16, 32, 64].map(|l| (l, 4))) {
         let v = Vulkan::with_shape(lanes, tile).expect("no Vulkan");
         if (lanes, tile) == (1, 1) {
             println!("{}", v.name());

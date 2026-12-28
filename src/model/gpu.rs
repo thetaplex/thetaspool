@@ -39,7 +39,7 @@ fn glu(act: ops::Act) -> Glu {
 /// in kernels.metal): `bufs` are q, K, V, out, sinks, gate; `flags` are
 /// (use sinks, use gate).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fattn(
+pub(crate) fn fattn(
     b: &mut Batch,
     bufs: [crate::metal::Ref; 6],
     hd: usize,
@@ -162,6 +162,16 @@ pub(super) fn attn_few(
         ],
         [nh, t, 1],
         hd,
+    );
+}
+
+/// `y = x` as f16 over `n` values (`narrow` in kernels.metal).
+pub(crate) fn narrow(b: &mut Batch, x: crate::metal::Ref, y: crate::metal::Ref, n: usize) {
+    b.call(
+        "narrow",
+        &[x.into(), y.into(), n.into()],
+        [n.div_ceil(256), 1, 1],
+        256,
     );
 }
 
@@ -1559,24 +1569,29 @@ impl Model {
     ) -> (Wrapped, Wrapped) {
         let kvdim = self.kvdim();
         let ks = self.gmm(g, b, &format!("{p}.attn_k.weight"), x, t);
-        let (kc, vc) = (kc.full_mut(), vc.full_mut());
+        let (kc, vc) = (kc.device_mut(), vc.device_mut());
         kc.resize((pos + t) * kvdim);
         vc.resize((pos + t) * kvdim);
         let (kw, vw) = (kc.gpu(g), vc.gpu(g));
+        // In f32 first: the products and `norm_rope` write no f16.
+        let (kn32, vn32) = (g.buf_dirty(t * kvdim * 4), g.buf_dirty(t * kvdim * 4));
         let (vm, vwt) = self.gm(g, &format!("{p}.attn_v.weight"));
-        b.matmul(&vm, &vwt, x.at(0), None, t, vw.at(pos * kvdim));
+        b.matmul(&vm, &vwt, x.at(0), None, t, vn32.at(0));
         b.barrier();
         let kn = self.gv(g, &format!("{p}.attn_k_norm.weight"));
         self.norm_rope_gpu(
             b,
             &ks,
-            kw.at(pos * kvdim),
+            kn32.at(0),
             &kn,
             self.cfg.n_kv,
             self.cfg.head_dim,
             t,
             pos,
         );
+        narrow(b, vn32.at(0), vw.half(pos * kvdim), t * kvdim);
+        b.barrier();
+        narrow(b, kn32.at(0), kw.half(pos * kvdim), t * kvdim);
         (kw, vw)
     }
 

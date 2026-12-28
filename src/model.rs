@@ -18,6 +18,9 @@ use attend::{Heads, Keys};
 
 #[cfg(target_os = "macos")]
 mod gpu;
+// For the kernel tests in metal/mod.rs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use gpu::{fattn, narrow};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::io;
@@ -820,10 +823,11 @@ struct Undo {
 }
 
 impl LayerState {
-    fn empty_attn(full: bool) -> Self {
+    /// An attention layer with nothing in it, its caches as `kv`.
+    fn empty_attn(kv: &Kv) -> Self {
         Self::Attn {
-            k: Kv::new(full),
-            v: Kv::new(full),
+            k: kv.clone(),
+            v: kv.clone(),
             idx_raw: vec![],
             idx_blocks: Blocks::default(),
         }
@@ -1179,7 +1183,12 @@ impl Model {
         budget::Shape {
             fixed: (linear * state as u64 + short as u64) * 4,
             // Keys and values, and the indexer's raw and pooled keys.
-            per_position: kv as u64 * if self.full_kv() { 8 } else { 4 }
+            per_position: kv as u64
+                * if matches!(self.empty_kv(), Kv::Full(_)) {
+                    8
+                } else {
+                    4
+                }
                 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
             per_batch_token: self.widths().batch_token_bytes(),
         }
@@ -1534,21 +1543,26 @@ impl Model {
             .collect()
     }
 
-    /// Keep f32 keys and values on the CPU too, so that a test can compare
-    /// with an f32 reference or with a GPU. Call before [`Self::new_state`].
+    /// For tests only: keep f32 keys and values on the CPU, to compare with an
+    /// f32 reference. No effect on Metal or CUDA. Call before
+    /// [`Self::new_state`].
     #[doc(hidden)]
     pub fn keep_f32_kv(&mut self) {
         self.f32_kv = true;
     }
 
-    /// Whether the caches of new states are f32.
-    fn full_kv(&self) -> bool {
-        self.f32_kv || matches!(self.backend(), "metal" | "cuda")
+    /// An empty key or value cache, as this backend keeps them.
+    fn empty_kv(&self) -> Kv {
+        match self.backend() {
+            "metal" | "cuda" => Kv::Device(Store::default()),
+            _ if self.f32_kv => Kv::Full(vec![]),
+            _ => Kv::Half(vec![]),
+        }
     }
 
     pub fn new_state(&self) -> State {
         let c = &self.cfg;
-        let full = self.full_kv();
+        let kv_cache = self.empty_kv();
         let conv_dim = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let layers = (0..c.slots())
             .map(|l| {
@@ -1558,7 +1572,7 @@ impl Model {
                         ssm: Store::zeros(c.lin_nv * c.lin_dv * c.lin_dk),
                     }
                 } else {
-                    LayerState::empty_attn(full)
+                    LayerState::empty_attn(&kv_cache)
                 }
             })
             .collect();
@@ -1580,7 +1594,7 @@ impl Model {
                     .flat_map(|_| widths.map(|w| vec![0.0; (k.conv_len - 1) * w]))
                     .collect()
             }),
-            mtp: LayerState::empty_attn(full),
+            mtp: LayerState::empty_attn(&kv_cache),
             tapped: vec![],
             pending: None,
             paired: None,

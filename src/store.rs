@@ -1,5 +1,5 @@
-//! `Store`: a growable f32 buffer in page-aligned memory, used for sequence
-//! state (DeltaNet states, attention keys and values). The CPU reads and
+//! `Store`: a growable buffer of f32 or f16 in page-aligned memory, used for
+//! sequence state (DeltaNet states, attention keys and values). The CPU reads and
 //! writes it as a slice; on macOS the GPU reads and writes the same memory
 //! through a no-copy Metal buffer, so either backend can work on one state.
 //! On CUDA, kernels may update the GPU copy in place and leave the RAM copy
@@ -7,6 +7,7 @@
 
 use crate::io::AlignedBuf;
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 #[cfg(feature = "cuda")]
 use std::sync::{
@@ -29,31 +30,44 @@ struct CudaStore {
     sync: Mutex<()>,
 }
 
+/// A value a [`Store`] can hold.
+///
+/// # Safety
+/// Any bytes, all zeros too, must be a valid value.
+pub unsafe trait Elem: Copy + Default + Send + Sync + 'static {}
+// SAFETY: every bit pattern is an f32, and every one a `Half`'s u16.
+unsafe impl Elem for f32 {}
+unsafe impl Elem for crate::kv::Half {}
+
+/// Lengths and indices count values, not bytes.
 #[derive(Default)]
-pub struct Store {
+pub struct Store<T: Elem = f32> {
     /// The Metal buffer over `buf`, made on first GPU use, and what frees
     /// `buf` once GPU work that may use it is done (see `retire`).
     #[cfg(target_os = "macos")]
     gpu: Option<(crate::metal::Wrapped, crate::metal::Reclaim)>,
     buf: UnsafeCell<Option<AlignedBuf>>,
     len: usize,
+    elem: PhantomData<T>,
     /// The CUDA copy, when used on an NVIDIA GPU.
     #[cfg(feature = "cuda")]
     dev: Option<CudaStore>,
 }
 
 // SAFETY: `buf` is only mutated through `&self` inside `sync_host`, serialised
-// by `CudaStore::sync` before any `&[f32]` is handed out via `Deref`.
-unsafe impl Sync for Store {}
+// by `CudaStore::sync` before any `&[T]` is handed out via `Deref`.
+unsafe impl<T: Elem> Sync for Store<T> {}
 
-impl Store {
+impl<T: Elem> Store<T> {
+    const SIZE: usize = size_of::<T>();
+
     pub fn zeros(n: usize) -> Self {
         let mut s = Self::default();
         s.resize(n);
         s
     }
 
-    pub fn from_slice(x: &[f32]) -> Self {
+    pub fn from_slice(x: &[T]) -> Self {
         let mut s = Self::default();
         s.extend_from_slice(x);
         s
@@ -68,7 +82,10 @@ impl Store {
     }
 
     fn cap(&mut self) -> usize {
-        self.buf.get_mut().as_ref().map_or(0, |b| b.len() / 4)
+        self.buf
+            .get_mut()
+            .as_ref()
+            .map_or(0, |b| b.len() / Self::SIZE)
     }
 
     /// Room for at least `n` values, keeping the contents.
@@ -77,8 +94,8 @@ impl Store {
             return;
         }
         let cap = n.max(2 * self.cap()).max(1024);
-        let mut buf = AlignedBuf::new(cap * 4);
-        let copy = self.len * 4;
+        let mut buf = AlignedBuf::new(cap * Self::SIZE);
+        let copy = self.len * Self::SIZE;
         buf.as_mut_slice()[..copy].copy_from_slice(&self.bytes()[..copy]);
         self.retire();
         *self.buf.get_mut() = Some(buf);
@@ -112,12 +129,13 @@ impl Store {
         let dirty = c.ram_dirty.load(Ordering::Acquire);
         if dirty < self.len {
             // SAFETY: `self.buf` has capacity >= `self.len`; `c.sync` serialises
-            // concurrent readers, and no `&[f32]` exists while `ram_dirty < self.len`.
+            // concurrent readers, and no `&[T]` exists while `ram_dirty < self.len`.
             let dst = unsafe {
                 let b = (*self.buf.get()).as_mut().expect("Store host buffer");
-                &mut b.as_mut_slice()[dirty * 4..self.len * 4]
+                &mut b.as_mut_slice()[dirty * Self::SIZE..self.len * Self::SIZE]
             };
-            c.gpu.read_into(c.buf.ptr() + 4 * dirty as u64, dst);
+            c.gpu
+                .read_into(c.buf.ptr() + (Self::SIZE * dirty) as u64, dst);
             c.ram_dirty.store(usize::MAX, Ordering::Release);
         }
     }
@@ -131,7 +149,7 @@ impl Store {
         self.len = n;
         self.stale(old);
         if n > old {
-            self.raw_mut()[old..].fill(0.0);
+            self.raw_mut()[old..].fill(T::default());
         }
     }
 
@@ -146,7 +164,7 @@ impl Store {
         }
     }
 
-    pub fn extend_from_slice(&mut self, x: &[f32]) {
+    pub fn extend_from_slice(&mut self, x: &[T]) {
         #[cfg(feature = "cuda")]
         self.sync_host();
         let old = self.len;
@@ -172,17 +190,17 @@ impl Store {
         let len = self.len;
         let cap = self.cap().max(len).max(1);
         if let Some(c) = &mut self.dev {
-            if c.buf.bytes() < len * 4 {
-                let next = g.buf(cap * 4);
+            if c.buf.bytes() < len * Self::SIZE {
+                let next = g.buf(cap * Self::SIZE);
                 let keep = c.gpu_clean.min(len);
-                g.copy_d2d(next.ptr(), c.buf.ptr(), keep * 4);
+                g.copy_d2d(next.ptr(), c.buf.ptr(), keep * Self::SIZE);
                 c.buf = next;
                 c.gpu_clean = keep;
             }
         } else {
             self.dev = Some(CudaStore {
                 gpu: g.clone(),
-                buf: g.buf(cap * 4),
+                buf: g.buf(cap * Self::SIZE),
                 gpu_clean: 0,
                 ram_dirty: AtomicUsize::new(usize::MAX),
                 sync: Mutex::new(()),
@@ -192,10 +210,13 @@ impl Store {
         let p = c.buf.ptr();
         if c.gpu_clean < len {
             let host = match self.buf.get_mut() {
-                Some(b) => unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<f32>(), len) },
+                Some(b) => unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<T>(), len) },
                 None => &[],
             };
-            g.put(p + 4 * c.gpu_clean as u64, &host[c.gpu_clean..len]);
+            g.put(
+                p + (Self::SIZE * c.gpu_clean) as u64,
+                &host[c.gpu_clean..len],
+            );
             c.gpu_clean = len;
         }
         p
@@ -222,17 +243,17 @@ impl Store {
         self.reserve_total(new_len);
         let cap = self.cap().max(new_len).max(1);
         if let Some(c) = &mut self.dev {
-            if c.buf.bytes() < new_len * 4 {
-                let next = g.buf(cap * 4);
+            if c.buf.bytes() < new_len * Self::SIZE {
+                let next = g.buf(cap * Self::SIZE);
                 let keep = c.gpu_clean.min(old_len);
-                g.copy_d2d(next.ptr(), c.buf.ptr(), keep * 4);
+                g.copy_d2d(next.ptr(), c.buf.ptr(), keep * Self::SIZE);
                 c.buf = next;
                 c.gpu_clean = keep;
             }
         } else {
             self.dev = Some(CudaStore {
                 gpu: g.clone(),
-                buf: g.buf(cap * 4),
+                buf: g.buf(cap * Self::SIZE),
                 gpu_clean: 0,
                 ram_dirty: AtomicUsize::new(usize::MAX),
                 sync: Mutex::new(()),
@@ -242,10 +263,13 @@ impl Store {
         let p = c.buf.ptr();
         if c.gpu_clean < old_len {
             let host = match self.buf.get_mut() {
-                Some(b) => unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<f32>(), old_len) },
+                Some(b) => unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<T>(), old_len) },
                 None => &[],
             };
-            g.put(p + 4 * c.gpu_clean as u64, &host[c.gpu_clean..old_len]);
+            g.put(
+                p + (Self::SIZE * c.gpu_clean) as u64,
+                &host[c.gpu_clean..old_len],
+            );
         }
         c.gpu_clean = new_len;
         let d = c.ram_dirty.get_mut();
@@ -260,12 +284,14 @@ impl Store {
     pub fn from_cuda(&mut self, g: &crate::cuda::Cuda) {
         let len = self.len;
         let p = self.dev.as_ref().expect("CUDA copy").buf.ptr();
-        let v = g.read(p, len);
-        self.raw_mut().copy_from_slice(&v);
+        let v = self.raw_mut();
+        // SAFETY: `len` values are `len * SIZE` bytes, and any bytes are values.
+        let v = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), len * Self::SIZE) };
+        g.read_into(p, v);
         *self.dev.as_mut().unwrap().ram_dirty.get_mut() = usize::MAX;
     }
 
-    fn raw_mut(&mut self) -> &mut [f32] {
+    fn raw_mut(&mut self) -> &mut [T] {
         let len = self.len;
         match self.buf.get_mut() {
             Some(b) => unsafe {
@@ -288,15 +314,15 @@ impl Store {
     }
 }
 
-impl Drop for Store {
+impl<T: Elem> Drop for Store<T> {
     fn drop(&mut self) {
         self.retire();
     }
 }
 
-impl Deref for Store {
-    type Target = [f32];
-    fn deref(&self) -> &[f32] {
+impl<T: Elem> Deref for Store<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
         #[cfg(feature = "cuda")]
         self.sync_host();
         // SAFETY: `sync_host` completed any GPU -> RAM copy before returning,
@@ -308,8 +334,8 @@ impl Deref for Store {
     }
 }
 
-impl DerefMut for Store {
-    fn deref_mut(&mut self) -> &mut [f32] {
+impl<T: Elem> DerefMut for Store<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
         #[cfg(feature = "cuda")]
         self.sync_host();
         self.stale(0);
@@ -317,7 +343,7 @@ impl DerefMut for Store {
     }
 }
 
-impl Clone for Store {
+impl<T: Elem> Clone for Store<T> {
     fn clone(&self) -> Self {
         Self::from_slice(self)
     }
@@ -339,5 +365,17 @@ mod tests {
         s.resize(4);
         assert_eq!(&s[..], &[0.0, 2.0, 0.0, 0.0]);
         assert_eq!(&s.clone()[..], &s[..]);
+    }
+
+    #[test]
+    fn counts_f16_values() {
+        use crate::kv::Half;
+        let mut s = Store::<Half>::zeros(3);
+        s.extend_from_slice(&vec![Half(7); 5001]);
+        assert_eq!(s.len(), 5004);
+        assert_eq!(&s[2..4], &[Half(0), Half(7)]);
+        s.truncate(3);
+        s.resize(4);
+        assert_eq!(&s.clone()[..], &[Half(0); 4]);
     }
 }

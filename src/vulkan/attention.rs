@@ -245,8 +245,8 @@ mod tests {
             let sinks: Vec<f32> = (0..nh).map(|h| value(h) + 1.0).collect();
             for sinks in [None, Some(sinks.as_slice())] {
                 // Two sequences; the first is rewound and resumed.
-                let mut kc = [Kv::new(false), Kv::new(false)];
-                let mut vc = [Kv::new(false), Kv::new(false)];
+                let mut kc = [Kv::Half(vec![]), Kv::Half(vec![])];
+                let mut vc = [Kv::Half(vec![]), Kv::Half(vec![])];
                 let steps = [
                     (0, 0, 70),
                     (0, 70, 1),

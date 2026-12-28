@@ -2157,17 +2157,17 @@ fn gemma4_batches_snapshots_and_rewinds() {
 fn gemma4_gpu_matches_cpu() {
     let dir = tmpdir("gemma-gpu");
     let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % G_VOCAB as u32).collect();
+    // Both keep f16 keys and values, and their sums differ in the last bits:
+    // one that rounds the other way moves a logit as in `near_f16`.
     let check = |a: &[f32], b: &[f32], at: usize| {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
-            assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{at}: {x} vs {y}");
+            assert!((x - y).abs() < 0.03, "{at}: {x} vs {y}");
         }
     };
     for (swa_hd, full_hd) in [(256, 512), (G_HD, G_HD_FULL)] {
         let (path, _) = build_gemma_sized(&dir, true, false, swa_hd, full_hd);
-        let mut cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
-        // Metal keeps f32 keys and values: compare like with like.
-        cpu.keep_f32_kv();
+        let cpu = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
         for budget in [1 << 30, 1] {
             let gpu = Model::open(&path, None, budget, 2).unwrap();
             if gpu.backend() != "metal" {

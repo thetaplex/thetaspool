@@ -1420,6 +1420,18 @@ impl Model {
         self.mm_q(&self.m(name), xs)
     }
 
+    /// `xs` times two matrices: on Vulkan in one submission.
+    fn mm_pair(&self, names: [&str; 2], xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        #[cfg(feature = "vulkan")]
+        if names.iter().all(|n| self.g.get(n).is_ok())
+            && let Some(y) = self.vulkan_each(&names.map(|n| self.m(n)), xs)
+            && let Ok([a, b]) = <[_; 2]>::try_from(y)
+        {
+            return (a, b);
+        }
+        (self.mm(names[0], xs), self.mm(names[1], xs))
+    }
+
     fn mm_q(&self, m: &QMatrix, xs: &[impl AsRef<[f32]> + Sync]) -> Vec<Vec<f32>> {
         #[cfg(target_os = "macos")]
         if let Some(g) = self.gpu.as_ref().filter(|g| g.supports(m)) {
@@ -2764,7 +2776,7 @@ impl Model {
                     let [g, u] = self.mm_one([&gate, &up], x);
                     (vec![g], vec![u])
                 } else {
-                    (self.mm(&gate, xs), self.mm(&up, xs))
+                    self.mm_pair([&gate, &up], xs)
                 };
                 let hmid: Vec<Vec<f32>> = g
                     .iter()

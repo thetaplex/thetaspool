@@ -1,10 +1,10 @@
-# 43. The request reserve counts all private memory
+# 43. The budget counts all private memory, and Linux watches free memory
 
 Date: 2026-12-28
 
 ## Status
 
-Accepted. Corrects the sizes of ADR 27.
+Accepted. Corrects the sizes of ADR 27 and extends its decision 3 to Linux.
 
 ## Context
 
@@ -14,27 +14,30 @@ root, so every expert was locked. The default budget left 0.7 GB besides the
 experts, and the reserve for the request (ADR 27) was too small to make the
 cache give up experts:
 
-- activations were counted as 80 bytes of hidden size for each batch token;
-  measured private memory is 90 to 159 bytes;
-- the tokenizer (250 to 350 MB), loaded after the budget is set, was not
-  counted;
+- activations were counted as 80 bytes of hidden size for each batch token,
+  less than the batch code makes;
+- the tokenizer, loaded after the budget was set, was not counted;
 - on Linux, evicting a locked expert did not unlock it, because the pages
-  belong to the map of the whole file.
+  belong to the map of the whole file;
+- in a cgroup, file pages counted as used memory.
 
 ## Decision
 
-- Count activations as 180 bytes of hidden size for each batch token (196 with
-  an EAGLE-3 draft model).
-- Count the tokenizer as 1,350 bytes for each vocabulary entry.
-- Unlock an expert when it is dropped on every Unix, not only on macOS.
-- Do not lock more experts once the background load has stopped.
+- Load the tokenizer before the default budget is set, on a thread beside the
+  rest of the start. The budget then sees its real size.
+- Derive the activation bytes of a batch token from the model's shapes: the
+  rows that the widest layer makes (`Widths::batch_token_bytes`).
+- Unlock an expert when it is dropped on every Unix, and lock no more experts
+  once the background load has stopped.
+- On Linux, as on Windows, the default budget gives way when free memory runs
+  short. In a cgroup, file pages that are not locked count as free.
 
 ## Consequences
 
 - A model whose experts almost fill the free memory streams a few of them in a
   long request, and is not killed.
-- A model that already streams gives up about 0.5 GB more of cache for a long
-  prompt.
-- A model with room to spare does not change.
-- The sizes are measurements from four models. A new architecture with larger
-  activations needs a new measurement.
+- The reserve is an upper estimate for some models, so a streaming model can
+  give up more cache than it needs on a long prompt.
+- The free-memory watch looks at most every 250 ms, on expert requests. It is
+  a second guard, not a replacement for the reserve.
+- A new batch path that makes more rows needs a new term in `Widths`.

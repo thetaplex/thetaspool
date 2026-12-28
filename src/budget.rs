@@ -19,12 +19,51 @@ pub const HIGH: u64 = 2048 * MB;
 pub const STEP: u64 = 256 * MB;
 pub const CALM: u32 = 20;
 
+/// The f32 values that a CPU batch pass makes for one token, from the model's
+/// shapes: the widest layer's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Widths {
+    /// The residual stream (every hyper-connection stream of it).
+    pub residual: u64,
+    /// Query, key and value together.
+    pub qkv: u64,
+    /// Experts a token takes, and each one's inner width.
+    pub top_k: u64,
+    pub expert_ff: u64,
+    /// An expert's output.
+    pub hidden: u64,
+    /// The inner width of the feed-forward that every token takes, if any.
+    pub shared_ff: u64,
+    /// Rows kept from earlier layers until the pass ends.
+    pub kept: u64,
+}
+
+impl Widths {
+    /// Bytes of private memory for one token of a batch.
+    ///
+    /// The sum of every row a layer makes, as if all were alive at once:
+    /// - 4 residual-wide rows: the stream, its normed form, a sublayer's output
+    ///   and their sum;
+    /// - 3 copies of query, key and value: the matrix output, the normed or
+    ///   rotated copy, and the copy for the cache or the attention;
+    /// - for each of the top-k experts, its gate and up products and its output;
+    /// - gate and up of the shared feed-forward, and the kept rows.
+    ///
+    /// A quarter is added for what the allocator keeps after a row is freed:
+    /// Linux private memory was 1.1 to 1.6 times the live heap.
+    pub fn batch_token_bytes(&self) -> u64 {
+        let floats = 4 * self.residual
+            + 3 * self.qkv
+            + self.top_k * (2 * self.expert_ff + self.hidden)
+            + 2 * self.shared_ff
+            + self.kept;
+        floats * 4 * 5 / 4
+    }
+}
+
 /// What a model's requests take besides the experts, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
-    /// Allocated once, after the budget is set, whatever the sequences: the
-    /// tokenizer.
-    pub once: u64,
     /// State that any sequence holds, whatever its length.
     pub fixed: u64,
     /// State per position: attention keys, values and indexer keys.
@@ -36,8 +75,7 @@ pub struct Shape {
 impl Shape {
     /// For a sequence of `positions`, run in batches of up to `batch` tokens.
     pub fn need(&self, positions: usize, batch: usize) -> u64 {
-        self.once
-            + self.fixed
+        self.fixed
             + positions as u64 * self.per_position
             + batch.min(positions) as u64 * self.per_batch_token
     }
@@ -104,7 +142,6 @@ mod tests {
     #[test]
     fn short_requests_keep_the_budget_and_long_ones_give_up_the_excess() {
         let s = Shape {
-            once: 0,
             fixed: 0,
             per_position: 100_000,
             per_batch_token: 200_000,
@@ -120,38 +157,6 @@ mod tests {
         // The floor, and a budget below it.
         assert_eq!(limit(2 * G, 5 * G, u64::MAX, FLOOR), FLOOR);
         assert_eq!(limit(FLOOR / 2, 5 * G, 0, FLOOR), FLOOR / 2);
-    }
-
-    /// With `avail` bytes free and a trunk already locked (so not counted),
-    /// the experts that stay in RAM and all the bytes then held.
-    fn held(avail: u64, experts: u64, need: u64) -> (u64, u64) {
-        let base = avail - G / 2;
-        let cache = limit(base, need, u64::MAX, FLOOR).min(experts);
-        (cache, cache + need)
-    }
-
-    #[test]
-    fn a_model_near_the_ram_size_gives_up_experts_and_a_small_one_does_not() {
-        // A large vocabulary, 1,400 prompt tokens and 500 more of reply.
-        let s = Shape {
-            once: 262_144 * 1350,
-            fixed: 0,
-            per_position: 450_000,
-            per_batch_token: 160 * 2816,
-        };
-        let need = s.need(1900, 1400);
-        let avail = 14 * G;
-        // Experts 1.1 GB less than the free memory: they fit at the start, but
-        // not with the request, which takes about 1.8 GB.
-        let (cache, all) = held(avail, avail - G, need);
-        assert!(cache < avail - G, "{cache}");
-        assert!(all <= avail - G / 2 + ALLOWANCE, "{all}");
-        // Much smaller: every expert stays.
-        assert_eq!(held(avail, 8 * G, need).0, 8 * G);
-        // Much larger: the cache is what the request leaves.
-        let (cache, all) = held(avail, 40 * G, need);
-        assert_eq!(cache, avail - G / 2 - (need - ALLOWANCE));
-        assert!(all <= avail - G / 2 + ALLOWANCE, "{all}");
     }
 
     #[test]

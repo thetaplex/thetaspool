@@ -13,7 +13,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
-- CPU attention on ARM64 is faster when one or two query heads share a KV head, as in most Gemma 4 layers (M3 Pro). The text does not change.
+- CPU prompts are faster on ARM64 when one or two query heads share a KV head, as in most Gemma 4 layers: about 9% for a 1,390-token Gemma 4 prompt (M3 Pro). The text does not change.
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
 

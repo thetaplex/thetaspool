@@ -708,6 +708,9 @@ impl Vulkan {
             }
             let rounded = size.next_power_of_two().min(self.max_range.max(size));
             *slot = Some(self.alloc(rounded, kind).ok()?);
+            if rounded >= 1 << 20 && std::env::var_os("THETASPOOL_PROFILE").is_some() {
+                eprintln!("vulkan: a buffer grew to {} MB", rounded >> 20);
+            }
         }
         slot.as_ref().map(|b| (b.buf, b.set, b.ptr))
     }

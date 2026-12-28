@@ -235,8 +235,20 @@ impl Vulkan {
         let theirs = timed(". vk cpu experts", || self.on_cpu(job, cache, &cpu));
         let mut sums = vec![vec![0.0f32; d]; t];
         if let Some(out) = out {
+            let since = std::time::Instant::now();
             if let Err(e) = timed(". vk wait", || self.wait()) {
                 return Err(io::Error::other(format!("vulkan: {e}")));
+            }
+            // One line a layer of a prompt, to see which layers and which
+            // pass are slow.
+            if t > 1 && std::env::var_os("THETASPOOL_PROFILE").is_some() {
+                eprintln!(
+                    "vulkan: layer {}: {t} tokens, {} experts here and {} on the CPU, waited {:.1} ms",
+                    job.layer,
+                    gpu.len(),
+                    cpu.len(),
+                    since.elapsed().as_secs_f64() * 1e3
+                );
             }
             let p = st.down.as_ref().expect("read back").ptr.cast::<f32>();
             let y = unsafe { std::slice::from_raw_parts(p, out) };

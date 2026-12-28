@@ -19,6 +19,7 @@ All notable changes are recorded here. The format follows
 - Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which was about 1 ms of each reply token (M3 Pro). The text does not change.
 - The CPU keeps attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). Metal and CUDA keep f32.
 - CPU replies are faster: each thread takes neighbouring work first (ADR 47). The text does not change.
+- On machines with two kinds of core, CPU prompts use all physical cores and replies still use the performance cores. `--threads` sets both. GPU backends do not change (ADR 49).
 - gpt-oss on macOS uses the thread team for CPU replies, as other models do: 25.5 to 27.0 tok/s (M3 Pro, mean of 6 pairs). The text does not change (ADR 48).
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.

@@ -436,11 +436,11 @@ impl<'a> QMatrix<'a> {
         assert_eq!(y.len(), self.rows);
         // Aim for ~4 chunks per thread so small-row matrices still balance across threads,
         // keeping the chunk a multiple of 4 for the 4-row SIMD kernels.
-        let chunk = if self.rows >= 32 * 4 * rayon::current_num_threads() {
+        let chunk = if self.rows >= 32 * 4 * team::threads() {
             32
         } else {
             self.rows
-                .div_ceil(4 * rayon::current_num_threads())
+                .div_ceil(4 * team::threads())
                 .next_multiple_of(4)
                 .clamp(4, 32)
         };
@@ -769,7 +769,7 @@ impl<'a> QMatrix<'a> {
         }
         // Tiles of rows: at least 4 a thread when the matrix has the rows for
         // it, or few-row matrices leave threads (and the slow cores) idle.
-        let tile_rows = (self.rows / (4 * rayon::current_num_threads()))
+        let tile_rows = (self.rows / (4 * team::threads()))
             .next_multiple_of(4)
             .clamp(4, 32);
         let engaged = team::engaged();

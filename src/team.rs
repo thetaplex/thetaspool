@@ -144,6 +144,31 @@ pub struct Guard {
     _not_send: PhantomData<*const ()>,
 }
 
+/// Threads a reply may use, the caller included; all of the pool until set.
+static REPLY: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Keep the team to `n` threads while the rayon pool, which reads prompts, may
+/// be larger (ADR 49).
+pub fn set_reply(n: usize) {
+    REPLY.store(n.max(1), Ordering::Relaxed);
+}
+
+/// Threads of a reply.
+pub fn reply_threads() -> usize {
+    REPLY
+        .load(Ordering::Relaxed)
+        .min(rayon::current_num_threads())
+}
+
+/// Threads that parallel work from this thread runs on: cut work for this many.
+pub fn threads() -> usize {
+    if engaged() {
+        SIZE.get().min(reply_threads())
+    } else {
+        rayon::current_num_threads()
+    }
+}
+
 pub fn enter() -> Guard {
     enter_sized(usize::MAX)
 }
@@ -151,7 +176,10 @@ pub fn enter() -> Guard {
 /// [`enter`], using at most `size` threads, the current one included.
 pub fn enter_sized(size: usize) -> Guard {
     Guard {
-        prev: (ENTERED.replace(true), SIZE.replace(size)),
+        prev: (
+            ENTERED.replace(true),
+            SIZE.replace(size.min(REPLY.load(Ordering::Relaxed))),
+        ),
         _not_send: PhantomData,
     }
 }
@@ -530,6 +558,18 @@ mod tests {
             std::thread::sleep(Duration::from_micros(if i % 3 == 0 { 300 } else { 0 }));
             check(2 + i % 31);
         }
+    }
+
+    #[test]
+    fn a_reply_count_above_the_pool_is_the_pool() {
+        set_reply(rayon::current_num_threads() + 8);
+        assert_eq!(reply_threads(), rayon::current_num_threads());
+        let _team = enter();
+        assert_eq!(threads(), rayon::current_num_threads());
+        check(100);
+        let _one = enter_sized(1);
+        assert!(threads() == 1 || !engaged());
+        check(100);
     }
 
     #[test]

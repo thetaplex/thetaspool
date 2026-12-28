@@ -299,7 +299,7 @@ fn attend_on<E: Elem>(
     // Enough tokens to keep every thread busy: each unit is some neighbouring
     // tokens and one KV head, and does all of its work. Otherwise the keys of
     // a set, and then its heads in pairs, are shared out.
-    let threads = rayon::current_num_threads();
+    let threads = team::threads();
     if q.len() * nkv >= 4 * threads {
         // The positions any token reads: `base..end`.
         let span = |k: &Keys| match *k {

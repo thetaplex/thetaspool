@@ -124,10 +124,6 @@ fn main() {
         println!("{USAGE}");
         return;
     }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(a.get("threads", default_threads()))
-        .build_global()
-        .unwrap_or_else(|e| die(e));
     let path = a.pos.get(1).map(PathBuf::from);
     match (a.pos.first().map(String::as_str), path) {
         (Some("run"), Some(p)) => run(&p, &a),
@@ -229,44 +225,77 @@ fn list() {
     }
 }
 
-/// Compute threads: performance cores where exposed (Apple silicon, hybrid
-/// Linux), otherwise physical cores (SMT hyperthreads contend for the same SIMD
-/// units and starve background I/O threads at barriers).
-fn default_threads() -> usize {
+/// The threads of the rayon pool, which reads prompts on the CPU, and of a
+/// reply. `--threads` sets both. Without it the CPU backend reads prompts on
+/// all physical cores and replies on [`performance_cores`]; with a GPU the
+/// pool stays at the latter, as more is not measured there (ADR 49).
+fn thread_counts(flag: Option<usize>, reply: usize, cores: usize, cpu: bool) -> (usize, usize) {
+    match flag.filter(|&n| n > 0) {
+        Some(n) => (n, n),
+        None if cpu => (cores.max(reply), reply),
+        None => (reply, reply),
+    }
+}
+
+/// Build the thread pool. Call before any compute.
+fn start_threads(a: &Args, cpu: bool) {
+    let flag = a.has("threads").then(|| a.get("threads", 0));
+    let (pool, reply) = thread_counts(flag, performance_cores(), physical_cores(), cpu);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(pool)
+        .build_global()
+        .unwrap_or_else(|e| die(e));
+    thetaspool::team::set_reply(reply);
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_cores(name: &std::ffi::CStr) -> Option<usize> {
+    let (mut n, mut len) = (0i32, size_of::<i32>());
+    let ok = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut n).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok == 0 && n > 0).then_some(n as usize)
+}
+
+/// Performance cores where exposed (Apple silicon, hybrid Linux), otherwise
+/// physical cores (SMT hyperthreads contend for the same SIMD units and starve
+/// background I/O threads at barriers).
+fn performance_cores() -> usize {
     #[cfg(target_os = "macos")]
-    {
-        let (mut n, mut len) = (0i32, size_of::<i32>());
-        let name = c"hw.perflevel0.physicalcpu";
-        let ok = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&raw mut n).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if ok == 0 && n > 0 {
-            return n as usize;
-        }
+    if let Some(n) = sysctl_cores(c"hw.perflevel0.physicalcpu") {
+        return n;
     }
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(s) = std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
-            let p_cpus = parse_cpu_list(&s);
-            let p_cores = unique_cores(&p_cpus);
-            if p_cores >= 4 {
-                return p_cores;
-            }
-            if p_cores > 0 {
-                return p_cpus.len().max(p_cores);
-            }
+    if let Ok(s) = std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
+        let p_cpus = parse_cpu_list(&s);
+        let p_cores = unique_cores(&p_cpus);
+        if p_cores >= 4 {
+            return p_cores;
         }
-        if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
-            let cores = unique_cores(&parse_cpu_list(&s));
-            if cores > 0 {
-                return cores;
-            }
+        if p_cores > 0 {
+            return p_cpus.len().max(p_cores);
+        }
+    }
+    physical_cores()
+}
+
+/// Physical cores of all kinds.
+fn physical_cores() -> usize {
+    #[cfg(target_os = "macos")]
+    if let Some(n) = sysctl_cores(c"hw.physicalcpu") {
+        return n;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+        let cores = unique_cores(&parse_cpu_list(&s));
+        if cores > 0 {
+            return cores;
         }
     }
     #[cfg(windows)]
@@ -610,6 +639,7 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
     } else {
         Model::open(path, mtp, 0, io)?
     };
+    start_threads(a, m.backend() == "cpu");
     let mut trunk_note = String::new();
     // The split head is private memory, like the trunk's copy, in place of its
     // part of that copy.
@@ -1106,6 +1136,7 @@ fn bench_io(path: &Path, a: &Args) {
     let top_k = g
         .meta_u64(&format!("{arch}.expert_used_count"))
         .unwrap_or(8) as usize;
+    start_threads(a, false);
     let store = ExpertStore::open(&g, layers).unwrap_or_else(|e| die(e));
     let expert_layers: Vec<usize> = (0..layers).filter(|&l| store.has_experts(l)).collect();
     let (num_experts, expert_bytes) = (store.num_experts, store.expert_bytes);
@@ -1268,6 +1299,17 @@ mod tests {
         assert!(a.has("raw-output"));
         assert_eq!(a.get("n", 0), 4);
         assert_eq!(a.flags["mtp"], "mtp.gguf");
+    }
+
+    #[test]
+    fn prompts_use_all_cores_on_the_cpu_and_threads_sets_both() {
+        assert_eq!(thread_counts(None, 5, 11, true), (11, 5));
+        assert_eq!(thread_counts(None, 5, 11, false), (5, 5));
+        // Fewer than 4 performance cores: their logical CPUs can outnumber all cores.
+        assert_eq!(thread_counts(None, 4, 3, true), (4, 4));
+        assert_eq!(thread_counts(Some(1), 5, 11, true), (1, 1));
+        assert_eq!(thread_counts(Some(16), 5, 11, true), (16, 16));
+        assert_eq!(thread_counts(Some(0), 5, 11, true), (11, 5));
     }
 
     #[test]

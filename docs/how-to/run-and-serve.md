@@ -206,9 +206,10 @@ weights take on the GPU, and `THETASPOOL_VULKAN=0` turns it off. Intel and
 Qualcomm Adreno integrated GPUs use the CPU by default, because it is faster.
 `THETASPOOL_VULKAN=1` forces Vulkan.
 
-On the CPU, `--threads N` sets the compute threads. The default is the
-performance cores on Apple silicon and on hybrid Linux CPUs, else the physical
-cores ([details](../reference/cli.md#thetaspool-run-model-options)).
+On the CPU, `--threads N` sets the compute threads of prompts and replies. By
+default prompts use all physical cores, and replies use the performance cores on
+Apple silicon and on hybrid Linux CPUs, else all physical cores
+([details](../reference/cli.md#thetaspool-run-model-options)).
 
 ```bash
 thetaspool run qwen4 --cpu --threads 4 -p "Hi"

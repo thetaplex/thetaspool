@@ -709,14 +709,24 @@ impl<'a> QMatrix<'a> {
         } else {
             (0..count).into_par_iter().map(tile).collect()
         };
-        let mut ys = vec![vec![0.0; self.rows]; t];
-        for (i, buf) in tiles.iter().enumerate() {
-            let n = buf.len() / t;
-            for (y, o) in ys.iter_mut().zip(buf.chunks(n)) {
-                y[i * tile_rows..i * tile_rows + n].copy_from_slice(o);
+        // Each token's row from the tiles. A big output is tens of MB, so
+        // the threads share the copy and the page faults; below 1 MB the
+        // fork-join costs more than the copy (measured on an M3 Pro).
+        let gather = |j: usize| {
+            let mut y = Vec::with_capacity(self.rows);
+            for buf in &tiles {
+                let n = buf.len() / t;
+                y.extend_from_slice(&buf[j * n..(j + 1) * n]);
             }
+            y
+        };
+        if self.rows * t < 1 << 18 {
+            (0..t).map(gather).collect()
+        } else if engaged {
+            team::map(t, gather)
+        } else {
+            (0..t).into_par_iter().map(gather).collect()
         }
-        ys
     }
 
     /// Reference path: dequantise to f32 and dot (no activation quantisation).

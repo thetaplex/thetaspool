@@ -20,33 +20,16 @@ use std::sync::Mutex;
 
 mod attention;
 mod experts;
+mod tune;
 pub(crate) use attention::Attention;
 pub(crate) use experts::Moe;
-
-/// A matrix pipeline and its shape.
-#[derive(Clone, Copy)]
-struct Kernel {
-    pipeline: vk::Pipeline,
-    lanes: u32,
-    tile: u32,
-}
-
-impl Kernel {
-    /// Threads across for a matrix of `rows`.
-    fn threads(self, rows: usize) -> usize {
-        rows.div_ceil(self.tile as usize) * self.lanes as usize
-    }
-}
+use std::sync::OnceLock;
+use tune::Kernel;
 
 /// Tokens per thread (`NT` in matvec.comp).
 const NT: usize = 8;
 /// Threads per workgroup, the `local_size_x` of every shader.
 const WG: usize = 64;
-/// Threads that share a matrix row (`LANES` in matvec.comp) by default, or
-/// `THETASPOOL_VULKAN_LANES`; `cargo run --example vkbench` compares them.
-const LANES: u32 = 16;
-/// Rows a thread takes for more than one token (`TILE` in matvec.comp).
-const TILE: u32 = 4;
 /// Bytes past each weight matrix, so the shader's unaligned word reads at the
 /// end of a row stay inside the buffer.
 const PAD: usize = 16;
@@ -137,8 +120,12 @@ pub struct Vulkan {
     name: String,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    /// Per weight type, the matrix kernel for one token and for more.
-    pipelines: Vec<(GgmlType, [Kernel; 2])>,
+    /// The matrix kernels of each of `TYPES`, timed on first use (tune.rs).
+    tuned: [OnceLock<Option<tune::Tuned>>; TYPES.len()],
+    /// Shapes not to time, for one token and for more.
+    forced: [Option<(u32, u32)>; 2],
+    /// Seconds an empty submission takes.
+    latency: OnceLock<f64>,
     act: vk::Pipeline,
     sum: vk::Pipeline,
     pool: vk::DescriptorPool,
@@ -215,19 +202,19 @@ impl Vulkan {
             return None;
         }
         let quiet = mode.is_none();
-        let number = |name| env_flag(name).and_then(|v| v.parse().ok());
+        let number = |name| env_flag(name).and_then(|v| v.parse::<u32>().ok());
         let lanes = number("THETASPOOL_VULKAN_LANES")
-            .filter(|n: &u32| n.is_power_of_two() && *n <= WG as u32)
-            .unwrap_or(LANES);
+            .filter(|n| n.is_power_of_two() && *n <= WG as u32)
+            .map(|n| (n, 1));
         let tile = number("THETASPOOL_VULKAN_TILE")
             .filter(|n| [1, 4].contains(n))
-            .unwrap_or(TILE);
+            .map(|n| (1, n));
         match unsafe {
             Self::init(
                 mode.as_deref() == Some("cpu"),
                 force_integrated(&mode),
                 quiet,
-                [(lanes, 1), (1, tile)],
+                [lanes, tile],
             )
         } {
             Ok(v) => Some(v),
@@ -307,7 +294,7 @@ impl Vulkan {
     pub fn with_shape(lanes: u32, tile: u32) -> Option<Self> {
         let mut v = Self::new()?;
         v.single = true;
-        v.respecialize([(lanes, tile); 2]).ok()?;
+        v.respecialize((lanes, tile));
         Some(v)
     }
 
@@ -315,7 +302,7 @@ impl Vulkan {
         allow_cpu: bool,
         force_integrated: bool,
         quiet: bool,
-        shapes: [(u32, u32); 2],
+        forced: [Option<(u32, u32)>; 2],
     ) -> Result<Self, String> {
         #[cfg(unix)]
         let quiet = quiet.then(QuietStderr::new);
@@ -500,17 +487,6 @@ impl Vulkan {
                 )
             }
             .map_err(err("pipeline layout"))?;
-            let mut pipelines = Vec::new();
-            for (ty, spv) in TYPES {
-                let [one, many] = shapes.map(|(lanes, tile)| {
-                    pipeline(&device, layout, spv, &[lanes, tile]).map(|pipeline| Kernel {
-                        pipeline,
-                        lanes,
-                        tile,
-                    })
-                });
-                pipelines.push((ty, [one?, many?]));
-            }
             let act = pipeline(&device, layout, spv!("act"), &[])?;
             let sum = pipeline(&device, layout, spv!("sum"), &[])?;
             let sizes = [vk::DescriptorPoolSize::default()
@@ -546,11 +522,9 @@ impl Vulkan {
             .map_err(err("command buffer"))?[0];
             let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
                 .map_err(err("fence"))?;
-            Ok((
-                set_layout, layout, pipelines, act, sum, pool, cmd_pool, cmd, fence,
-            ))
+            Ok((set_layout, layout, act, sum, pool, cmd_pool, cmd, fence))
         })();
-        let (set_layout, layout, pipelines, act, sum, pool, cmd_pool, cmd, fence) = match made {
+        let (set_layout, layout, act, sum, pool, cmd_pool, cmd, fence) = match made {
             Ok(m) => m,
             Err(e) => {
                 unsafe { device.destroy_device(None) };
@@ -574,7 +548,9 @@ impl Vulkan {
             name,
             set_layout,
             layout,
-            pipelines,
+            tuned: Default::default(),
+            forced,
+            latency: OnceLock::new(),
             act,
             sum,
             pool,
@@ -606,35 +582,31 @@ impl Vulkan {
         self.shared_budget
     }
 
-    /// Matrix pipelines again, for other shapes: (threads that share a row,
-    /// rows a thread takes), for one token and for more.
-    fn respecialize(&mut self, shapes: [(u32, u32); 2]) -> Result<(), String> {
-        for (p, (_, spv)) in self.pipelines.iter_mut().zip(TYPES) {
-            for (old, (lanes, tile)) in p.1.iter_mut().zip(shapes) {
-                let new = pipeline(&self.device, self.layout, spv, &[lanes, tile])?;
-                unsafe { self.device.destroy_pipeline(old.pipeline, None) };
-                *old = Kernel {
-                    pipeline: new,
-                    lanes,
-                    tile,
-                };
+    /// The same shape for both, for tests and `examples/vkbench.rs`.
+    fn respecialize(&mut self, shape: (u32, u32)) {
+        self.forced = [Some(shape); 2];
+        for t in &mut self.tuned {
+            if let Some(Some(t)) = t.take() {
+                for k in t.kernels {
+                    unsafe { self.device.destroy_pipeline(k.pipeline, None) };
+                }
             }
         }
-        Ok(())
     }
 
     /// Whether a matrix has a kernel.
     pub fn supports(&self, m: &QMatrix) -> bool {
-        self.kernel(m.ty, m.cols, m.data.len(), 1).is_some()
+        m.cols.is_multiple_of(32)
+            && m.data.len() + PAD <= self.max_range
+            && TYPES.iter().any(|t| t.0 == m.ty)
     }
 
+    /// The kernel for `tokens` tokens of a matrix, if it has one.
     fn kernel(&self, ty: GgmlType, cols: usize, bytes: usize, tokens: usize) -> Option<Kernel> {
-        (cols.is_multiple_of(32) && bytes + PAD <= self.max_range)
-            .then(|| {
-                let found = self.pipelines.iter().find(|p| p.0 == ty);
-                found.map(|p| p.1[usize::from(tokens > 1)])
-            })
-            .flatten()
+        if !cols.is_multiple_of(32) || bytes + PAD > self.max_range {
+            return None;
+        }
+        Some(self.tuned(ty)?.kernels[usize::from(tokens > 1)])
     }
 
     /// Whether work on `tokens` tokens is worth a submission here.
@@ -893,7 +865,11 @@ impl Vulkan {
         if ms.is_empty() || xs.is_empty() || !self.takes(xs.len()) {
             return None;
         }
-        let pipelines = ms
+        let of: Vec<_> = ms.iter().map(|m| (m.ty, m.data.len())).collect();
+        if !self.faster(&of, xs.len()) {
+            return None;
+        }
+        let kernels = ms
             .iter()
             .map(|m| self.kernel(m.ty, m.cols, m.data.len(), xs.len()))
             .collect::<Option<Vec<_>>>()?;
@@ -905,10 +881,39 @@ impl Vulkan {
         }
         let mut st = self.st.lock().unwrap();
         let st = &mut *st;
-        let weights = ms
+        let jobs = ms
             .iter()
-            .map(|m| self.weights(st, m))
+            .zip(kernels)
+            .map(|(m, k)| Some((k, self.weights(st, m)?)))
             .collect::<Option<Vec<_>>>()?;
+        let y = timed(". vk matmul", || self.products(st, ms, &jobs, xs))?;
+        let mut y = y.as_slice();
+        Some(
+            ms.iter()
+                .map(|m| {
+                    let (these, rest) = y.split_at(xs.len() * m.rows);
+                    y = rest;
+                    these.chunks(m.rows).map(<[f32]>::to_vec).collect()
+                })
+                .collect(),
+        )
+    }
+
+    /// Each of `ms` times each of `xs`, one row of results after another, in
+    /// one submission; `jobs` has each matrix's kernel and weights.
+    fn products(
+        &self,
+        st: &mut State,
+        ms: &[QMatrix],
+        jobs: &[(Kernel, vk::DescriptorSet)],
+        xs: &[impl AsRef<[f32]>],
+    ) -> Option<Vec<f32>> {
+        let (ntok, cols) = (xs.len(), ms[0].cols);
+        let xn = ntok * cols;
+        let yn: usize = ms.iter().map(|m| ntok * m.rows).sum();
+        if (xn + yn) * 4 > self.max_range {
+            return None;
+        }
         let (up, _, upp) = self.grow(&mut st.up, xn * 4, Kind::Up)?;
         let (work, set, _) = self.grow(&mut st.work, (xn + yn) * 4, Kind::Local)?;
         let (down, _, downp) = self.grow(&mut st.down, yn * 4, Kind::Down)?;
@@ -918,13 +923,13 @@ impl Vulkan {
             let at = unsafe { upp.cast::<f32>().add(t * cols) };
             unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), at, cols) };
         }
-        let ok = timed(". vk matmul", || {
-            self.submit(|_| {
+        let ok = self
+            .submit(|_| {
                 self.copy(up, 0, work, 0, xn * 4);
                 self.barrier();
                 self.bind(1, set);
                 let mut y_off = xn;
-                for ((m, kernel), &w) in ms.iter().zip(&pipelines).zip(&weights) {
+                for (m, &(kernel, w)) in ms.iter().zip(jobs) {
                     let push = [
                         0,
                         m.rows,
@@ -939,29 +944,19 @@ impl Vulkan {
                     .map(|v| v as u32);
                     self.bind(0, w);
                     let x = kernel.threads(m.rows);
-                    self.dispatch(kernel.pipeline, &push, x, ntok.div_ceil(NT));
+                    self.dispatch(kernel.pipeline, &push, x, ntok.div_ceil(kernel.nt));
                     y_off += ntok * m.rows;
                 }
                 self.barrier();
                 self.copy(work, xn * 4, down, 0, yn * 4);
             })
-            .and_then(|()| self.wait())
-        });
+            .and_then(|()| self.wait());
         if let Err(e) = ok {
             // A lost device or a driver error: let the CPU do these products.
             eprintln!("vulkan: {e}; running this product on the CPU");
             return None;
         }
-        let mut out = unsafe { std::slice::from_raw_parts(downp.cast::<f32>(), yn) };
-        Some(
-            ms.iter()
-                .map(|m| {
-                    let (these, rest) = out.split_at(ntok * m.rows);
-                    out = rest;
-                    these.chunks(m.rows).map(<[f32]>::to_vec).collect()
-                })
-                .collect(),
-        )
+        Some(unsafe { std::slice::from_raw_parts(downp.cast::<f32>(), yn) }.to_vec())
     }
 }
 
@@ -1045,10 +1040,9 @@ impl Drop for Vulkan {
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
             let attention = self.st.get_mut().unwrap().attention.iter().map(|p| p.1);
-            for p in self
-                .pipelines
-                .iter()
-                .flat_map(|p| p.1.map(|k| k.pipeline))
+            let tuned = self.tuned.iter().filter_map(|t| t.get().copied().flatten());
+            for p in tuned
+                .flat_map(|t| t.kernels.map(|k| k.pipeline))
                 .chain(attention)
                 .chain([self.act, self.sum])
             {
@@ -1179,15 +1173,32 @@ mod tests {
     /// Needs a Vulkan driver; skipped (passes) without one. CI machines have
     /// none, so run it locally, with `THETASPOOL_VULKAN=cpu` for llvmpipe, or
     /// `=1` on a Mac with MoltenVK.
+    /// Kernels timed on a matrix, as outside tests, then the gate. Skipped
+    /// (passes) without a Vulkan device.
+    #[test]
+    fn kernels_are_timed() {
+        let Some(v) = Vulkan::new() else {
+            eprintln!("no Vulkan device, skipping");
+            return;
+        };
+        for (ty, _) in TYPES {
+            let t = v.tuned(ty).expect("a kernel");
+            assert!(t.kernels.iter().all(|k| k.lanes > 0 && k.nt > 0));
+        }
+        // Too little work to pay for a submission, then plenty.
+        assert!(!v.faster(&[(GgmlType::Q8_0, 34)], 1));
+        v.faster(&[(GgmlType::Q8_0, 1 << 30)], 64);
+    }
+
     #[test]
     fn matvec_matches_cpu() {
-        let Some(mut v) = Vulkan::with_shape(LANES, 1) else {
+        let Some(mut v) = Vulkan::with_shape(1, 1) else {
             eprintln!("no Vulkan device, skipping");
             return;
         };
         eprintln!("vulkan device: {}", v.name());
-        for shape in [(1, 1), (LANES, 1), (64, 1), (1, 4), (4, 4), (64, 4)] {
-            v.respecialize([shape; 2]).unwrap();
+        for shape in [(1, 1), (16, 1), (64, 1), (1, 4), (4, 4), (64, 4)] {
+            v.respecialize(shape);
             check_all(&v);
         }
     }

@@ -8,7 +8,7 @@
 //! order, copy every expert each time once the model does not fit. An expert
 //! without a slot runs on the CPU while the GPU computes the others.
 
-use super::{Buf, Kind, NONE, NT, PAD, State, Vulkan};
+use super::{Buf, Kind, NONE, PAD, State, Vulkan};
 use crate::experts::ExpertCache;
 use crate::gguf::GgmlType;
 use crate::model::ops::{Act, expert_on};
@@ -162,14 +162,14 @@ impl Vulkan {
         let Some(s) = Shapes::of(cache, layer) else {
             return false;
         };
-        let st = self.st.lock().unwrap();
-        self.takes(tokens)
-            && st.slots.most > 0
-            && s.size <= st.slots.size
+        // Kernels first: timing one takes the state's lock.
+        let kernels = self.takes(tokens)
             && (0..3).all(|p| {
                 self.kernel(s.ty[p], s.cols[p], s.bytes[p], tokens)
                     .is_some()
-            })
+            });
+        let st = self.st.lock().unwrap();
+        kernels && st.slots.most > 0 && s.size <= st.slots.size
     }
 
     /// Each token's weighted sum of its experts' outputs. Experts that are not
@@ -520,7 +520,7 @@ impl Vulkan {
                 kernel.pipeline,
                 &push,
                 kernel.threads(s.rows[p]),
-                n_users.div_ceil(NT),
+                n_users.div_ceil(kernel.nt),
             );
         };
         // Each expert with its users and the users before it.

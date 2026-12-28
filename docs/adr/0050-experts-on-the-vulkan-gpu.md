@@ -29,17 +29,30 @@ host-visible, which is a small window on a GPU without resizable BAR.
   that must be copied in first take a submission of their own.
 - Expert and trunk weight types: MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K.
   Others stay on the CPU.
-- One product thread per matrix row and 8 tokens. No optional shader feature:
-  core Vulkan 1.1 only. Sums are f32.
+- Trunk products run on the GPU too: several of the same input in one
+  submission (q, k and v; the shared expert's gate and up).
+- Attention of gpt-oss, Gemma 4 and Inkling runs on the GPU, over a copy of
+  the CPU's f16 keys and values that takes the new rows with each call.
+- A matrix kernel has two shapes: threads that share a row, or rows that a
+  thread takes. The best differs by GPU, so each weight type is timed on its
+  first use, for one token and for more, and the fastest shape is kept. No
+  list of vendors or models. A product goes to the GPU only when an empty
+  submission plus its time there beats the CPU's time, from the same timing.
+  Experts are not gated.
+- A discrete GPU is chosen before an integrated one, and a device that
+  defaults to the CPU does not hide another.
+- No optional shader feature: core Vulkan 1.1 only. Sums are f32.
 - Portability drivers (MoltenVK) are accepted. A Mac uses Vulkan only when
   `THETASPOOL_VULKAN` is set.
 
 ## Consequences
 
 - Greedy text can differ from the CPU's, which takes 8-bit activations
-  (ADR 44), and can depend on which experts were on the GPU.
+  (ADR 44). As the timing decides where a small product runs, near ties can
+  also differ between runs.
 - On an integrated GPU the cached experts are a second copy in RAM.
   `VK_EXT_external_memory_host` could import the model file instead.
-- Attention and norms stay on the CPU, so a layer still moves its activations
-  both ways.
+- Norms, RoPE, Qwen4's attention and DeltaNet stay on the CPU, and a layer
+  still waits for the GPU several times. One submission a layer is the next
+  step.
 - Integrated GPUs still leave one-token passes to the CPU, experts included.

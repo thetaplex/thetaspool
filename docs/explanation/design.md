@@ -90,7 +90,7 @@ change. Qwen updates the draft cache without running the draft block's experts
 |---|---|
 | Metal (Apple silicon) | Whole layers (ADR 4). When all experts fit, they stay resident on the GPU (ADR 35) |
 | CUDA (NVIDIA) | Qwen4 layers (ADR 15), with experts split between GPU and CPU (ADR 22). gpt-oss: single operations (ADR 7) |
-| Vulkan (other GPUs) | Trunk matrices and routed experts of MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K weights; attention and norms stay on the CPU (ADR 17, ADR 50) |
+| Vulkan (other GPUs) | Trunk matrices and routed experts of MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K weights; attention of gpt-oss, Gemma 4 and Inkling; norms and the rest stay on the CPU (ADR 17, ADR 50) |
 
 The GPU libraries load at run time. Without a GPU, the CPU path runs.
 

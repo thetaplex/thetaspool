@@ -8,12 +8,12 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
-- Gemma 4 26B A4B (`gemma4`), text only, on Metal and the CPU: CUDA and Vulkan GPUs are not used for it yet (ADR 41). The short name `gemma4` is Google's QAT Q4_0 file (14.4 GB). An existing `config.yaml` needs the new entry (ADR 39).
-- Inkling 2 Mini (`inkling2_loop`), text only, on the CPU: a GPU is not used for it yet. The short name `inkling` is bartowski's Q4_K_M file (18.7 GB). An existing `config.yaml` needs the new entry (ADR 40).
+- Gemma 4 26B A4B (`gemma4`), text only, on Metal, Vulkan and the CPU: CUDA GPUs are not used for it yet (ADR 41). The short name `gemma4` is Google's QAT Q4_0 file (14.4 GB). An existing `config.yaml` needs the new entry (ADR 39).
+- Inkling 2 Mini (`inkling2_loop`), text only, on the CPU and Vulkan: Metal and CUDA are not used for it yet. The short name `inkling` is bartowski's Q4_K_M file (18.7 GB). An existing `config.yaml` needs the new entry (ADR 40).
 
 ### Changed
 
-- Vulkan runs the routed experts on the GPU, and keeps weights in the GPU's own memory: MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K (ADR 50). The default memory budget of a discrete GPU is now 9/10 of its free memory.
+- Vulkan runs the routed experts on the GPU, and keeps weights in the GPU's own memory: MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K (ADR 50). Trunk products and the attention of gpt-oss, Gemma 4 and Inkling run there too, with kernel shapes timed on first use. A discrete GPU is chosen before an integrated one. The default memory budget of a discrete GPU is now 9/10 of its free memory.
 - CPU prompts are faster on ARM64 when one or two query heads share a KV head, as in most Gemma 4 layers: about 9% for a 1,390-token Gemma 4 prompt (M3 Pro). The text does not change.
 - Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which takes a reply token from 55 to 53 ms and a prompt from 66 to 70 tok/s (M3 Pro, 6 pairs). The text does not change.
 - Inkling 2 Mini on the CPU is faster: prompt 21.9 to 43.8 tok/s and reply 8.7 to 11.5 tok/s (M3 Pro, mean of 3 runs, a 1,474-token prompt and a 512-token reply). The reply wording can differ from earlier versions.

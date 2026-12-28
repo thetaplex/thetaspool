@@ -35,7 +35,7 @@ shaders:
 run model prompt="Write a haiku about SSDs.":
     cargo run --release -- run {{model}} -p "{{prompt}}"
 
-# Kernel throughput benchmark (pass ROWS=256 or RAYON_NUM_THREADS=1 via env)
+# Kernel throughput benchmark, one thread and all, 256 and 512 bits (ROWS, COLS, TYPE via env)
 bench:
     cargo bench --bench matvec
 

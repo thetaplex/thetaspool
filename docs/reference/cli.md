@@ -181,8 +181,8 @@ On Windows, Task Scheduler XML cannot set environment variables, so the task pas
 | Variable | Meaning |
 |---|---|
 | `THETASPOOL_MODELS` | Folder for pulled models. Default `~/.thetaspool/models` |
-| `THETASPOOL_VULKAN` | `0` turns Vulkan off. `1` forces it on Intel and Qualcomm Adreno integrated GPUs, which use the CPU by default |
-| `THETASPOOL_VULKAN_GB` | Most memory, in GB, for weights on the Vulkan GPU. Default a quarter of the memory heap |
+| `THETASPOOL_VULKAN` | `0` turns Vulkan off. `1` forces it on Intel and Qualcomm Adreno integrated GPUs, which use the CPU by default. A Mac uses Vulkan (a build with the `vulkan` feature and MoltenVK) only when this is set |
+| `THETASPOOL_VULKAN_GB` | Most memory, in GB, for weights on the Vulkan GPU. Default: a quarter of the memory heap on an integrated GPU, else 9/10 of its free memory |
 | `THETASPOOL_VRAM_GB` | Most VRAM, in GB, for CUDA. Default the free VRAM less 0.5 GB |
 | `THETASPOOL_SIMD` | x86-64 with AVX-512: `avx2` keeps the CPU kernels to 256-bit registers, `avx512` uses 512-bit ones. Default: each kernel is timed at both widths when the model loads and the faster one is used; `THETASPOOL_PROFILE` shows the choice (ADR 46) |
 | `THETASPOOL_PROFILE` | Set it to print the time and calls of each step on stderr |

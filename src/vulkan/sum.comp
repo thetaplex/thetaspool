@@ -1,0 +1,36 @@
+// Each token's weighted sum of its experts' outputs, their output bias added
+// (ADR 50).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
+
+layout(push_constant) uniform P {
+    uint d;
+    uint tab_off; // per token: first entry and count
+    uint ent_off; // per entry: output row, weight, bias row or NONE
+    uint out_off;
+} p;
+
+#define NONE 0xFFFFFFFFu
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= p.d) {
+        return;
+    }
+    uint t = gl_GlobalInvocationID.y;
+    uint first = m[p.tab_off + 2u * t];
+    uint n = m[p.tab_off + 2u * t + 1u];
+    float s = 0.0;
+    for (uint e = first; e < first + n; e++) {
+        uint at = p.ent_off + 3u * e;
+        float v = uintBitsToFloat(m[m[at] + r]);
+        if (m[at + 2u] != NONE) {
+            v += uintBitsToFloat(m[m[at + 2u] + r]);
+        }
+        s += v * uintBitsToFloat(m[at + 1u]);
+    }
+    m[p.out_off + t * p.d + r] = floatBitsToUint(s);
+}

@@ -1482,6 +1482,14 @@ impl ExpertCache {
         (cells.into_iter().map(Pending).collect(), slow)
     }
 
+    /// The gate, up and down matrices of `layer`'s experts as (type, rows,
+    /// cols); None for a layer without experts.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn shapes(&self, layer: usize) -> Option<[(GgmlType, usize, usize); 3]> {
+        let s = self.store.layers.get(layer)?.as_ref()?;
+        Some(s.map(|s| (s.ty, s.rows, s.cols)))
+    }
+
     /// Fetch experts for one layer, loading misses in parallel.
     pub fn get(&self, layer: usize, ids: &[usize]) -> io::Result<Vec<Arc<Expert>>> {
         self.get_pending(layer, ids)

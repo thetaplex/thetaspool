@@ -16,7 +16,7 @@ use std::io;
 
 /// An expert's activation between its gate and up products.
 #[derive(Clone, Copy)]
-pub(super) enum Act {
+pub(crate) enum Act {
     /// `silu(gate) * up`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SwiGlu,
@@ -210,7 +210,7 @@ fn routes<O: Ops>(o: &mut O, logits: &O::A, k: usize) -> Vec<Route> {
 
 /// Routed expert `ex` on its tokens `xe`; `bias` holds the layer's gate, up
 /// and down biases and the expert's id.
-fn expert_on(
+pub(crate) fn expert_on(
     ex: &Expert,
     xe: &[&[f32]],
     act: Act,
@@ -582,6 +582,15 @@ impl CpuOps<'_> {
     ) -> io::Result<Vec<Vec<f32>>> {
         let m = self.0;
         let (d, top_k) = (m.cfg.hidden, m.cfg.top_k);
+        #[cfg(feature = "vulkan")]
+        if let Some(v) = m.vulkan_for(layer, xs.len()) {
+            let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));
+            let biases = f.bias.then(|| (bias("gate"), bias("up"), bias("down")));
+            let slices = biases
+                .as_ref()
+                .map(|(g, u, d)| [g, u, d].map(|b| b.as_ref()));
+            return m.vulkan_experts(v, layer, routes, xs, f.act, slices);
+        }
         let (experts, users) = m.route_experts_pending(layer, routes);
         let ids = expert_ids(routes);
         let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));

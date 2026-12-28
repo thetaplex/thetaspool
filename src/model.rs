@@ -35,7 +35,7 @@ mod eagle;
 mod early;
 mod gemma4;
 mod inkling;
-mod ops;
+pub(crate) mod ops;
 mod oss;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -255,16 +255,24 @@ pub(crate) fn timed<T>(label: &'static str, f: impl FnOnce() -> T) -> T {
     }
     let t = std::time::Instant::now();
     let r = f();
-    let dt = t.elapsed().as_secs_f64();
+    tally(label, t.elapsed().as_secs_f64(), 1);
+    r
+}
+
+/// Adds `dt` seconds and `n` calls to `label`, when profiling: for counts.
+pub(crate) fn tally(label: &'static str, dt: f64, n: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("THETASPOOL_PROFILE").is_some()) {
+        return;
+    }
     let mut p = PROFILE.lock().unwrap();
     match p.iter_mut().find(|e| e.0 == label) {
         Some(e) => {
             e.1 += dt;
-            e.2 += 1;
+            e.2 += n;
         }
-        None => p.push((label, dt, 1)),
+        None => p.push((label, dt, n)),
     }
-    r
 }
 
 /// The profiled steps since the last call, as (label, seconds, calls), and
@@ -987,7 +995,7 @@ impl Model {
         let store = Arc::new(ExpertStore::open(&g, cfg.layers + mtp.is_some() as usize)?);
         // Matrices the GPU multiplies besides the experts; the embedding
         // tables are only read row by row, on the CPU.
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
         let trunk: usize = g
             .tensors
             .iter()
@@ -1030,8 +1038,11 @@ impl Model {
             } else {
                 None
             },
+            // A Mac starts Vulkan only when the variable asks for it.
             #[cfg(feature = "vulkan")]
-            vulkan: if other_gpu {
+            vulkan: if other_gpu
+                && (!cfg!(target_os = "macos") || std::env::var_os("THETASPOOL_VULKAN").is_some())
+            {
                 crate::vulkan::Vulkan::new()
             } else {
                 None
@@ -1044,6 +1055,20 @@ impl Model {
             eagle,
             split: None,
             f32_kv: false,
+        };
+        #[cfg(feature = "vulkan")]
+        let model = {
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut model = model;
+            if let Some(v) = &model.vulkan {
+                v.plan(&model.experts, model.cfg.layers, trunk);
+                // Asked for on a Mac: in place of Metal.
+                #[cfg(target_os = "macos")]
+                {
+                    model.gpu = None;
+                }
+            }
+            model
         };
         // ponytail: the CUDA and Vulkan passes do not copy out the streams
         // EAGLE-3 reads without a wait at each tapped layer.
@@ -1218,6 +1243,63 @@ impl Model {
             return v.shared_memory_budget();
         }
         0
+    }
+
+    /// The Vulkan GPU, when it runs the experts of `layer` for `tokens`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vulkan_for(&self, layer: usize, tokens: usize) -> Option<&crate::vulkan::Vulkan> {
+        self.vulkan
+            .as_ref()
+            .filter(|v| self.backend() == "vulkan" && v.takes_experts(&self.experts, layer, tokens))
+    }
+
+    /// Each token's experts on `v`, weighted and summed.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_experts(
+        &self,
+        v: &crate::vulkan::Vulkan,
+        layer: usize,
+        routes: &[Route],
+        xs: &[Vec<f32>],
+        act: ops::Act,
+        bias: Option<[&[f32]; 3]>,
+    ) -> io::Result<Vec<Vec<f32>>> {
+        let (ids, users) = route_users(routes);
+        let users: Vec<Vec<(usize, f32)>> = users
+            .into_iter()
+            .map(|us| {
+                us.into_iter()
+                    .map(|(t, s)| (t, routes[t].1[s] / routes[t].2))
+                    .collect()
+            })
+            .collect();
+        let job = crate::vulkan::Moe {
+            layer,
+            ids: &ids,
+            users: &users,
+            xs,
+            act,
+            bias,
+        };
+        v.experts(&job, &self.experts)
+    }
+
+    /// Run one-token work on Vulkan even on an integrated GPU, with at most
+    /// `slots` experts in its memory and buffers of at most `range` bytes, for
+    /// tests.
+    #[cfg(feature = "vulkan")]
+    #[doc(hidden)]
+    pub fn force_vulkan(&mut self, slots: usize, range: usize) {
+        if let Some(v) = &mut self.vulkan {
+            v.force(slots, range);
+        }
+    }
+
+    /// Experts in the Vulkan GPU's memory.
+    #[cfg(feature = "vulkan")]
+    #[doc(hidden)]
+    pub fn vulkan_experts_held(&self) -> usize {
+        self.vulkan.as_ref().map_or(0, |v| v.held_experts())
     }
 
     /// The selected Vulkan device, if any.
@@ -2569,7 +2651,14 @@ impl Model {
         // Start routed-expert reads before the shared expert. The shared
         // expert's three matmuls then overlap the routed experts' disk I/O
         // instead of running after every routed expert has arrived.
-        let pending = (self.backend() != "cuda").then(|| {
+        // Vulkan takes the routed experts, and reads those it lacks itself.
+        #[cfg(feature = "vulkan")]
+        let vulkan = self.vulkan_for(layer, xs.len());
+        #[cfg(feature = "vulkan")]
+        let on_vulkan = vulkan.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let on_vulkan = false;
+        let pending = (self.backend() != "cuda" && !on_vulkan).then(|| {
             if !early {
                 let pending = self.experts.get_pending(layer, &ids);
                 self.experts.chosen(layer, &ids, &users);
@@ -2580,7 +2669,7 @@ impl Model {
             pending
         });
         // After the requested reads, the guess for the next layer.
-        if early && layer + 1 < c.layers && self.early.active() {
+        if early && !on_vulkan && layer + 1 < c.layers && self.early.active() {
             self.read_ahead(layer + 1, || {
                 Some(vec![early::drift(inputs, layer, &xs[0])?])
             });
@@ -2628,6 +2717,7 @@ impl Model {
             (pending, _, alone) => {
                 let outs = match pending {
                     Some(pending) => self.run_pending(pending, &toks, xs),
+                    None if on_vulkan => Ok(vec![]),
                     None => self.expert_outputs(layer, &ids, &toks, xs),
                 }?;
                 Ok((outs, alone.expect("computed when not merged")))
@@ -2641,22 +2731,30 @@ impl Model {
         for (ti, s, o) in per_expert.into_iter().flatten() {
             outs[ti][s] = o;
         }
-        let sgw = self.vec(&format!("{p}.ffn_gate_inp_shexp.weight"));
-        Ok(xs
+        // Each token's routed experts, weighted and summed.
+        let mut sums: Vec<Vec<f32>> = routes
             .iter()
-            .zip(&routes)
             .zip(outs)
-            .zip(&shared)
-            .map(|(((x, (_, ws, wsum)), outs), s)| {
+            .map(|((_, ws, wsum), outs)| {
                 let mut y = vec![0.0f32; c.hidden];
                 for (o, w) in outs.iter().zip(ws) {
                     y.iter_mut().zip(o).for_each(|(y, o)| *y += o * w / wsum);
                 }
-                let sg = sigmoid(dot(&sgw, x));
-                y.iter_mut().zip(s).for_each(|(y, s)| *y += sg * s);
                 y
             })
-            .collect())
+            .collect();
+        #[cfg(feature = "vulkan")]
+        if let Some(v) = vulkan {
+            sums = timed("experts", || {
+                self.vulkan_experts(v, layer, &routes, xs, ops::Act::SwiGlu, None)
+            })?;
+        }
+        let sgw = self.vec(&format!("{p}.ffn_gate_inp_shexp.weight"));
+        for ((y, x), s) in sums.iter_mut().zip(xs).zip(&shared) {
+            let sg = sigmoid(dot(&sgw, x));
+            y.iter_mut().zip(s).for_each(|(y, s)| *y += sg * s);
+        }
+        Ok(sums)
     }
 
     /// Per token: top-k expert ids and their softmax weights (unnormalised, sum).

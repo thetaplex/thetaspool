@@ -6,11 +6,10 @@
 //! a driver runs on the CPU. Shaders are GLSL (`matvec.comp`) compiled to
 //! SPIR-V ahead of time with `just shaders`; the `.spv` files are checked in.
 //!
-//! This first step runs the trunk's matrix products (`Model::mm`) for Q8_0
-//! and Q4_K weights; every other type, and the routed experts, stay on the
-//! CPU. Weights are copied once into host-visible memory, which on an
-//! integrated GPU is the same RAM the CPU uses. Each product waits for its
-//! result, as the CUDA path's `matmul` does.
+//! The trunk's matrix products (`Model::mm`) and the routed experts
+//! (`experts.rs`, ADR 50) run here; attention, norms and every weight type
+//! without a shader stay on the CPU. Weights are copied into the GPU's own
+//! memory, through a staging buffer when the CPU cannot write it.
 
 use crate::gguf::GgmlType;
 use crate::quant::QMatrix;
@@ -18,26 +17,59 @@ use ash::vk;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Tokens per workgroup (`NT` in matvec.comp).
-const NT: usize = 8;
-/// Rows per dispatch dimension, the minimum `maxComputeWorkGroupCount`.
-const MAX_GROUPS: usize = 65535;
-/// Bytes past each weight matrix, so the shader's unaligned word reads at the
-/// end of a Q8_0 row stay inside the buffer.
-const PAD: usize = 16;
+mod experts;
+pub(crate) use experts::Moe;
 
-static Q8_0_SPV: &[u8] = include_bytes!("matvec_q8_0.spv");
-static Q4K_SPV: &[u8] = include_bytes!("matvec_q4k.spv");
+/// Tokens per thread (`NT` in matvec.comp).
+const NT: usize = 8;
+/// Threads per workgroup, the `local_size_x` of every shader.
+const WG: usize = 64;
+/// Bytes past each weight matrix, so the shader's unaligned word reads at the
+/// end of a row stay inside the buffer.
+const PAD: usize = 16;
+/// Push constant bytes: the most any shader has, 9 words.
+const PUSH: usize = 36;
+/// No index list, or no bias (`NONE` in the shaders).
+const NONE: u32 = u32::MAX;
+/// Descriptor sets: one per weight buffer, and one for the work buffer.
+const SETS: u32 = 4096;
+
+macro_rules! spv {
+    ($name:literal) => {
+        include_bytes!(concat!($name, ".spv")).as_slice()
+    };
+}
 
 /// Weight types with a kernel, and their SPIR-V.
-const TYPES: [(GgmlType, &[u8]); 2] = [(GgmlType::Q8_0, Q8_0_SPV), (GgmlType::Q4K, Q4K_SPV)];
+const TYPES: [(GgmlType, &[u8]); 6] = [
+    (GgmlType::Q8_0, spv!("matvec_q8_0")),
+    (GgmlType::Q4_0, spv!("matvec_q4_0")),
+    (GgmlType::IQ4NL, spv!("matvec_iq4nl")),
+    (GgmlType::MXFP4, spv!("matvec_mxfp4")),
+    (GgmlType::Q4K, spv!("matvec_q4k")),
+    (GgmlType::Q5K, spv!("matvec_q5k")),
+];
 
-/// A host-visible storage buffer, mapped for its whole life.
+/// A buffer with memory of its own.
 struct Buf {
     buf: vk::Buffer,
     mem: vk::DeviceMemory,
     size: usize,
+    /// Mapped for its whole life when host-visible, else null.
     ptr: *mut u8,
+    /// Names the buffer to the shaders; null for staging buffers.
+    set: vk::DescriptorSet,
+}
+
+/// What a buffer is for, which picks its memory type.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The GPU's own memory: weights and the work buffer.
+    Local,
+    /// Host memory the CPU writes and the GPU copies from.
+    Up,
+    /// Host memory the GPU copies to and the CPU reads.
+    Down,
 }
 
 struct State {
@@ -45,28 +77,36 @@ struct State {
     /// None when they did not fit the budget.
     weights: HashMap<(usize, usize), Option<Buf>>,
     weight_bytes: usize,
-    /// Activations in and results out, grown as needed.
-    x: Option<Buf>,
-    y: Option<Buf>,
+    /// The routed experts held in the GPU's memory.
+    slots: experts::Slots,
+    /// Inputs, activations and results of one submission, grown as needed.
+    up: Option<Buf>,
+    work: Option<Buf>,
+    down: Option<Buf>,
 }
 
 pub struct Vulkan {
     _entry: ash::Entry,
     instance: ash::Instance,
+    physical: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
-    mem_type: u32,
+    /// Memory type of each [`Kind`].
+    types: [u32; 3],
     max_range: usize,
     budget: usize,
     /// On an integrated GPU, device-local allocations consume system RAM too.
     shared_budget: usize,
     integrated: bool,
+    /// Run one-token work even on an integrated GPU, for tests.
+    single: bool,
     name: String,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipelines: Vec<(GgmlType, vk::Pipeline)>,
+    act: vk::Pipeline,
+    sum: vk::Pipeline,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -106,7 +146,8 @@ impl Vulkan {
     /// `THETASPOOL_VULKAN=cpu`, which tests use.
     pub fn new() -> Option<Self> {
         let mode = env_flag("THETASPOOL_VULKAN");
-        if mode.as_deref() == Some("0") {
+        // A Mac runs on Metal unless the variable asks for Vulkan.
+        if mode.as_deref() == Some("0") || (mode.is_none() && cfg!(target_os = "macos")) {
             return None;
         }
         let quiet = mode.is_none();
@@ -168,6 +209,20 @@ impl Drop for QuietStderr {
     }
 }
 
+/// Every buffer: storage, and copies both ways.
+const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+
+/// Whether `name` is one of the extensions `listed`.
+fn has(listed: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
+    listed
+        .iter()
+        .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
+}
+
 /// A `map_err` for a failed call named `what`.
 fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e}")
@@ -183,13 +238,20 @@ impl Vulkan {
         let app = vk::ApplicationInfo::default()
             .application_name(c"thetaspool")
             .api_version(vk::API_VERSION_1_1);
-        let instance = unsafe {
-            entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app),
-                None,
-            )
+        // Drivers that are not fully conformant, such as MoltenVK, are only
+        // listed when the portability extension is asked for.
+        let listed = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map_err(err("instance extensions"))?;
+        let portable = has(&listed, ash::khr::portability_enumeration::NAME);
+        let wanted = [ash::khr::portability_enumeration::NAME.as_ptr()];
+        let mut ici = vk::InstanceCreateInfo::default().application_info(&app);
+        if portable {
+            ici = ici
+                .enabled_extension_names(&wanted)
+                .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
         }
-        .map_err(err("create instance"))?;
+        let instance =
+            unsafe { entry.create_instance(&ici, None) }.map_err(err("create instance"))?;
         // From here on, `instance` is destroyed on error by `Fail`.
         let fail = Fail(&instance);
         let pds = unsafe { instance.enumerate_physical_devices() }.map_err(err("devices"))?;
@@ -233,10 +295,24 @@ impl Vulkan {
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qf)
             .queue_priorities(&prio)];
+        let listed = unsafe { instance.enumerate_device_extension_properties(pd) }
+            .map_err(err("device extensions"))?;
+        let memory_budget = has(&listed, ash::ext::memory_budget::NAME);
+        // The portability subset must be enabled where it is listed.
+        let wanted: Vec<_> = [
+            ash::khr::portability_subset::NAME,
+            ash::ext::memory_budget::NAME,
+        ]
+        .into_iter()
+        .filter(|n| has(&listed, n))
+        .map(std::ffi::CStr::as_ptr)
+        .collect();
         let device = unsafe {
             instance.create_device(
                 pd,
-                &vk::DeviceCreateInfo::default().queue_create_infos(&qci),
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&qci)
+                    .enabled_extension_names(&wanted),
                 None,
             )
         }
@@ -248,12 +324,7 @@ impl Vulkan {
         // answer is the same for every buffer of this usage.
         let usable = unsafe {
             device
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(4)
-                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
-                    None,
-                )
+                .create_buffer(&vk::BufferCreateInfo::default().size(4).usage(USAGE), None)
                 .map(|b| {
                     let bits = device.get_buffer_memory_requirements(b).memory_type_bits;
                     device.destroy_buffer(b, None);
@@ -261,44 +332,69 @@ impl Vulkan {
                 })
                 .unwrap_or(0)
         };
-        // Host-visible, coherent memory; on an integrated GPU also device-local.
-        let mp = unsafe { instance.get_physical_device_memory_properties(pd) };
-        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mut budgets = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default();
+        if memory_budget {
+            mp2 = mp2.push_next(&mut budgets);
+        }
+        unsafe { instance.get_physical_device_memory_properties2(pd, &mut mp2) };
+        let mp = mp2.memory_properties;
         let types = &mp.memory_types[..mp.memory_type_count as usize];
-        let pick = |extra: vk::MemoryPropertyFlags| {
-            types.iter().enumerate().position(|(i, t)| {
-                usable & (1 << i) != 0 && t.property_flags.contains(want | extra)
-            })
-        };
-        let Some(mem_type) = pick(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|| pick(vk::MemoryPropertyFlags::empty()))
-        else {
+        let heap_of = |i: usize| types[i].heap_index as usize;
+        let size_of = |i: usize| mp.memory_heaps[heap_of(i)].size;
+        let has_flags = |i: usize, f| usable & (1 << i) != 0 && types[i].property_flags.contains(f);
+        use vk::MemoryPropertyFlags as F;
+        let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+        // The GPU's own memory: its largest device-local heap (a discrete GPU
+        // may also have a small one the CPU can write), and of that heap a
+        // host-visible type if there is one.
+        let local = (0..types.len())
+            .filter(|&i| has_flags(i, F::DEVICE_LOCAL))
+            .max_by_key(|&i| (size_of(i), has_flags(i, host)))
+            .or_else(|| (0..types.len()).find(|&i| has_flags(i, host)));
+        let up = (0..types.len())
+            .filter(|&i| has_flags(i, host))
+            .min_by_key(|&i| has_flags(i, F::DEVICE_LOCAL));
+        let down = (0..types.len())
+            .find(|&i| has_flags(i, host | F::HOST_CACHED))
+            .or(up);
+        let (Some(local), Some(up), Some(down)) = (local, up, down) else {
             unsafe { device.destroy_device(None) };
-            return Err(format!(
-                "{name}: no host-visible memory for storage buffers"
-            ));
+            return Err(format!("{name}: no memory for storage buffers"));
         };
-        let mem_type = mem_type as u32;
-        let heap = mp.memory_heaps[types[mem_type as usize].heap_index as usize].size as usize;
-        // Trunk weights take at most THETASPOOL_VULKAN_GB, else a quarter of
-        // the heap: on an integrated GPU that heap is the system RAM the
-        // expert cache also needs.
+        let heap = size_of(local) as usize;
+        // THETASPOOL_VULKAN_GB, else: on an integrated GPU a quarter of the
+        // heap, which is the system RAM the CPU's expert cache also needs; on
+        // a discrete one 9/10 of what the heap has free, or 8/10 of the heap
+        // where the driver does not say, for the work buffers and the driver.
+        let auto = if integrated {
+            heap / 4
+        } else if memory_budget {
+            let i = heap_of(local);
+            budgets.heap_budget[i].saturating_sub(budgets.heap_usage[i]) as usize / 10 * 9
+        } else {
+            heap / 10 * 8
+        };
         let budget = env_flag("THETASPOOL_VULKAN_GB")
             .and_then(|v| v.parse::<f64>().ok())
-            .map_or(heap / 4, |gb| (gb * 1e9) as usize);
+            .map_or(auto, |gb| (gb * 1e9) as usize);
+        if env_flag("THETASPOOL_PROFILE").is_some() {
+            eprintln!(
+                "vulkan: {name}, integrated {integrated}, memory types local {local} (mapped {}), up {up}, down {down}, heap {:.1} GB, budget {:.1} GB, memory_budget {memory_budget}, max storage range {} MB",
+                has_flags(local, host),
+                heap as f64 / 1e9,
+                budget as f64 / 1e9,
+                props.limits.max_storage_buffer_range >> 20,
+            );
+        }
 
         // Everything below belongs to `device`; on error, destroying the
         // device and instance is enough for a process that then runs on the CPU.
         let made = (|| -> Result<_, String> {
-            let bindings: Vec<_> = (0..3)
-                .map(|i| {
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(i)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                })
-                .collect();
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)];
             let set_layout = unsafe {
                 device.create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -308,8 +404,9 @@ impl Vulkan {
             .map_err(err("descriptor layout"))?;
             let pc = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(16)];
-            let sl = [set_layout];
+                .size(PUSH as u32)];
+            // Set 0 holds weights, set 1 the work buffer.
+            let sl = [set_layout; 2];
             let layout = unsafe {
                 device.create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -319,8 +416,7 @@ impl Vulkan {
                 )
             }
             .map_err(err("pipeline layout"))?;
-            let mut pipelines = Vec::new();
-            for (ty, spv) in TYPES {
+            let pipeline = |spv: &[u8]| -> Result<vk::Pipeline, String> {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))
                     .map_err(|e| format!("SPIR-V: {e}"))?;
                 let module = unsafe {
@@ -344,29 +440,26 @@ impl Vulkan {
                     )
                 };
                 unsafe { device.destroy_shader_module(module, None) };
-                let p = p.map_err(|(_, e)| format!("compute pipeline: {e}"))?;
-                pipelines.push((ty, p[0]));
+                Ok(p.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0])
+            };
+            let mut pipelines = Vec::new();
+            for (ty, spv) in TYPES {
+                pipelines.push((ty, pipeline(spv)?));
             }
+            let (act, sum) = (pipeline(spv!("act"))?, pipeline(spv!("sum"))?);
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(3)];
+                .descriptor_count(SETS)];
             let pool = unsafe {
                 device.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(SETS)
                         .pool_sizes(&sizes),
                     None,
                 )
             }
             .map_err(err("descriptor pool"))?;
-            let set = unsafe {
-                device.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool)
-                        .set_layouts(&sl),
-                )
-            }
-            .map_err(err("descriptor set"))?[0];
             let cmd_pool = unsafe {
                 device.create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -388,10 +481,10 @@ impl Vulkan {
             let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
                 .map_err(err("fence"))?;
             Ok((
-                set_layout, layout, pipelines, pool, set, cmd_pool, cmd, fence,
+                set_layout, layout, pipelines, act, sum, pool, cmd_pool, cmd, fence,
             ))
         })();
-        let (set_layout, layout, pipelines, pool, set, cmd_pool, cmd, fence) = match made {
+        let (set_layout, layout, pipelines, act, sum, pool, cmd_pool, cmd, fence) = match made {
             Ok(m) => m,
             Err(e) => {
                 unsafe { device.destroy_device(None) };
@@ -402,27 +495,32 @@ impl Vulkan {
         Ok(Self {
             _entry: entry,
             instance,
+            physical: pd,
             device,
             queue,
-            mem_type,
+            types: [local as u32, up as u32, down as u32],
             max_range: props.limits.max_storage_buffer_range as usize,
             budget,
             shared_budget: if integrated { budget } else { 0 },
             integrated,
+            single: false,
             name,
             set_layout,
             layout,
             pipelines,
+            act,
+            sum,
             pool,
-            set,
             cmd_pool,
             cmd,
             fence,
             st: Mutex::new(State {
                 weights: HashMap::new(),
                 weight_bytes: 0,
-                x: None,
-                y: None,
+                slots: experts::Slots::default(),
+                up: None,
+                work: None,
+                down: None,
             }),
         })
     }
@@ -440,78 +538,243 @@ impl Vulkan {
 
     /// Whether a matrix has a kernel.
     pub fn supports(&self, m: &QMatrix) -> bool {
-        m.cols.is_multiple_of(32)
-            && m.data.len() + PAD <= self.max_range
-            && self.pipelines.iter().any(|p| p.0 == m.ty)
+        self.kernel(m.ty, m.cols, m.data.len()).is_some()
     }
 
-    fn alloc(&self, size: usize) -> Result<Buf, vk::Result> {
+    fn kernel(&self, ty: GgmlType, cols: usize, bytes: usize) -> Option<vk::Pipeline> {
+        (cols.is_multiple_of(32) && bytes + PAD <= self.max_range)
+            .then(|| self.pipelines.iter().find(|p| p.0 == ty).map(|p| p.1))
+            .flatten()
+    }
+
+    /// Whether work on `tokens` tokens is worth a submission here.
+    fn takes(&self, tokens: usize) -> bool {
+        self.single || use_vulkan(self.integrated, tokens)
+    }
+
+    fn alloc(&self, size: usize, kind: Kind) -> Result<Buf, vk::Result> {
         let d = &self.device;
+        let mem_type = self.types[kind as usize];
         let buf = unsafe {
             d.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size as u64)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .usage(USAGE)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )
         }?;
-        let req = unsafe { d.get_buffer_memory_requirements(buf) };
-        if req.memory_type_bits & (1 << self.mem_type) == 0 {
-            unsafe { d.destroy_buffer(buf, None) };
-            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
-        }
-        let mem = match unsafe {
-            d.allocate_memory(
+        let mut b = Buf {
+            buf,
+            mem: vk::DeviceMemory::null(),
+            size,
+            ptr: std::ptr::null_mut(),
+            set: vk::DescriptorSet::null(),
+        };
+        let filled = (|| unsafe {
+            let req = d.get_buffer_memory_requirements(buf);
+            if req.memory_type_bits & (1 << mem_type) == 0 {
+                return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+            }
+            b.mem = d.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
-                    .memory_type_index(self.mem_type),
+                    .memory_type_index(mem_type),
                 None,
-            )
-        } {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe { d.destroy_buffer(buf, None) };
-                return Err(e);
+            )?;
+            d.bind_buffer_memory(buf, b.mem, 0)?;
+            let mp = self
+                .instance
+                .get_physical_device_memory_properties(self.physical);
+            if mp.memory_types[mem_type as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            {
+                let flags = vk::MemoryMapFlags::empty();
+                b.ptr = d.map_memory(b.mem, 0, vk::WHOLE_SIZE, flags)?.cast();
             }
-        };
-        let mapped = unsafe {
-            d.bind_buffer_memory(buf, mem, 0)
-                .and_then(|()| d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()))
-        };
-        match mapped {
-            Ok(ptr) => Ok(Buf {
-                buf,
-                mem,
-                size,
-                ptr: ptr.cast(),
-            }),
+            if kind == Kind::Local {
+                let sl = [self.set_layout];
+                b.set = d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.pool)
+                        .set_layouts(&sl),
+                )?[0];
+                let info = [vk::DescriptorBufferInfo::default()
+                    .buffer(buf)
+                    .range(vk::WHOLE_SIZE)];
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(b.set)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&info)],
+                    &[],
+                );
+            }
+            Ok(())
+        })();
+        match filled {
+            Ok(()) => Ok(b),
             Err(e) => {
-                unsafe {
-                    d.destroy_buffer(buf, None);
-                    d.free_memory(mem, None);
-                }
+                self.free(b);
                 Err(e)
             }
         }
     }
 
+    /// Only when no submission is running.
     fn free(&self, b: Buf) {
         unsafe {
+            if b.set != vk::DescriptorSet::null() {
+                let _ = self.device.free_descriptor_sets(self.pool, &[b.set]);
+            }
             self.device.destroy_buffer(b.buf, None);
             self.device.free_memory(b.mem, None);
         }
     }
 
-    /// `slot` grown to at least `size` bytes.
-    fn scratch(&self, slot: &mut Option<Buf>, size: usize) -> Option<vk::Buffer> {
+    /// `slot` grown to at least `size` bytes: its buffer, set and mapping.
+    fn grow(
+        &self,
+        slot: &mut Option<Buf>,
+        size: usize,
+        kind: Kind,
+    ) -> Option<(vk::Buffer, vk::DescriptorSet, *mut u8)> {
         if slot.as_ref().is_none_or(|b| b.size < size) {
             if let Some(b) = slot.take() {
                 self.free(b);
             }
-            *slot = Some(self.alloc(size.next_power_of_two()).ok()?);
+            let rounded = size.next_power_of_two().min(self.max_range.max(size));
+            *slot = Some(self.alloc(rounded, kind).ok()?);
         }
-        slot.as_ref().map(|b| b.buf)
+        slot.as_ref().map(|b| (b.buf, b.set, b.ptr))
+    }
+
+    /// Record `commands` and start them; [`Self::wait`] for the end.
+    fn submit(&self, commands: impl FnOnce(vk::CommandBuffer)) -> Result<(), vk::Result> {
+        let (d, c) = (&self.device, self.cmd);
+        unsafe {
+            d.begin_command_buffer(
+                c,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            commands(c);
+            // Make the results visible to the CPU's reads.
+            self.barrier();
+            d.end_command_buffer(c)?;
+            let cbs = [c];
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                self.fence,
+            )
+        }
+    }
+
+    fn wait(&self) -> Result<(), vk::Result> {
+        unsafe {
+            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.device.reset_fences(&[self.fence])
+        }
+    }
+
+    /// Everything recorded before is done, and visible to everything after.
+    /// ponytail: one full barrier; narrower stages if a profile shows them.
+    fn barrier(&self) {
+        use vk::{AccessFlags as A, PipelineStageFlags as S};
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ)];
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd,
+                S::ALL_COMMANDS,
+                S::ALL_COMMANDS | S::HOST,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    fn copy(&self, from: vk::Buffer, at: usize, to: vk::Buffer, to_at: usize, len: usize) {
+        let region = [vk::BufferCopy {
+            src_offset: at as u64,
+            dst_offset: to_at as u64,
+            size: len as u64,
+        }];
+        unsafe { self.device.cmd_copy_buffer(self.cmd, from, to, &region) };
+    }
+
+    /// Set `set` of the pipeline layout.
+    fn bind(&self, set: u32, what: vk::DescriptorSet) {
+        unsafe {
+            self.device.cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                set,
+                &[what],
+                &[],
+            );
+        }
+    }
+
+    /// `pipeline` over `x` by `y` threads.
+    fn dispatch(&self, pipeline: vk::Pipeline, push: &[u32], x: usize, y: usize) {
+        let push: Vec<u8> = push.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (d, c) = (&self.device, self.cmd);
+        unsafe {
+            d.cmd_bind_pipeline(c, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_push_constants(c, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+            d.cmd_dispatch(c, x.div_ceil(WG) as u32, y as u32, 1);
+        }
+    }
+
+    /// The trunk matrix `m` in the GPU's memory, copied there on first use;
+    /// None when it does not fit.
+    fn weights(&self, st: &mut State, m: &QMatrix) -> Option<vk::DescriptorSet> {
+        let key = (m.data.as_ptr() as usize, m.data.len());
+        if !st.weights.contains_key(&key) {
+            let size = (m.data.len() + PAD).next_multiple_of(4);
+            let b = (st.weight_bytes + st.slots.bytes() + size <= self.budget)
+                .then(|| self.alloc(size, Kind::Local).ok())
+                .flatten();
+            let b = b.and_then(|b| match self.fill(&b, m.data) {
+                Ok(()) => Some(b),
+                Err(e) => {
+                    eprintln!("vulkan: copying weights: {e}");
+                    self.free(b);
+                    None
+                }
+            });
+            if b.is_some() {
+                st.weight_bytes += size;
+            }
+            st.weights.insert(key, b);
+        }
+        st.weights[&key].as_ref().map(|b| b.set)
+    }
+
+    /// `data` and the padding after it into the new buffer `to`.
+    fn fill(&self, to: &Buf, data: &[u8]) -> Result<(), vk::Result> {
+        let write = |p: *mut u8| unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            std::ptr::write_bytes(p.add(data.len()), 0, to.size - data.len());
+        };
+        if !to.ptr.is_null() {
+            write(to.ptr);
+            return Ok(());
+        }
+        let staging = self.alloc(to.size, Kind::Up)?;
+        write(staging.ptr);
+        let done = self
+            .submit(|_| self.copy(staging.buf, 0, to.buf, 0, to.size))
+            .and_then(|()| self.wait());
+        self.free(staging);
+        done
     }
 
     /// `m` times each of `xs`, waiting for the result; None when `m` has no
@@ -520,125 +783,56 @@ impl Vulkan {
         // On integrated GPUs, one-token decoding does not amortise Vulkan's
         // command submission and fence wait. Let the CPU's SIMD matvec handle
         // it; retain Vulkan for batched prompt work.
-        if !self.supports(m) || xs.is_empty() || !use_vulkan(self.integrated, xs.len()) {
+        if xs.is_empty() || !self.takes(xs.len()) {
             return None;
         }
-        let pipeline = self.pipelines.iter().find(|p| p.0 == m.ty)?.1;
+        let pipeline = self.kernel(m.ty, m.cols, m.data.len())?;
         let ntok = xs.len();
-        let (xn, yn) = (ntok * m.cols * 4, ntok * m.rows * 4);
-        if xn > self.max_range || yn > self.max_range {
+        let (xn, yn) = (ntok * m.cols, ntok * m.rows);
+        if (xn + yn) * 4 > self.max_range {
             return None;
         }
         let mut st = self.st.lock().unwrap();
         let st = &mut *st;
-
-        let key = (m.data.as_ptr() as usize, m.data.len());
-        if !st.weights.contains_key(&key) {
-            let size = m.data.len() + PAD;
-            let b = (st.weight_bytes + size <= self.budget)
-                .then(|| self.alloc(size).ok())
-                .flatten();
-            if let Some(b) = &b {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(m.data.as_ptr(), b.ptr, m.data.len());
-                    std::ptr::write_bytes(b.ptr.add(m.data.len()), 0, PAD);
-                }
-                st.weight_bytes += size;
-            }
-            st.weights.insert(key, b);
-        }
-        let w = st.weights[&key].as_ref()?.buf;
-        let x = self.scratch(&mut st.x, xn)?;
-        let y = self.scratch(&mut st.y, yn)?;
-
-        let xp = st.x.as_ref().unwrap().ptr.cast::<f32>();
+        let w = self.weights(st, m)?;
+        let (up, _, upp) = self.grow(&mut st.up, xn * 4, Kind::Up)?;
+        let (work, set, _) = self.grow(&mut st.work, (xn + yn) * 4, Kind::Local)?;
+        let (down, _, downp) = self.grow(&mut st.down, yn * 4, Kind::Down)?;
         for (t, v) in xs.iter().enumerate() {
             let v = v.as_ref();
             assert_eq!(v.len(), m.cols);
-            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), xp.add(t * m.cols), m.cols) };
+            let at = unsafe { upp.cast::<f32>().add(t * m.cols) };
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), at, m.cols) };
         }
-
-        let infos = [w, x, y].map(|b| {
-            [vk::DescriptorBufferInfo::default()
-                .buffer(b)
-                .offset(0)
-                .range(vk::WHOLE_SIZE)]
-        });
-        let writes: Vec<_> = infos
-            .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info)
+        let push = [
+            0,
+            m.rows,
+            m.cols,
+            m.row_bytes(),
+            ntok,
+            0,
+            NONE as usize,
+            xn,
+            m.rows,
+        ]
+        .map(|v| v as u32);
+        let ok = self
+            .submit(|_| {
+                self.copy(up, 0, work, 0, xn * 4);
+                self.barrier();
+                self.bind(0, w);
+                self.bind(1, set);
+                self.dispatch(pipeline, &push, m.rows, ntok.div_ceil(NT));
+                self.barrier();
+                self.copy(work, xn * 4, down, 0, yn * 4);
             })
-            .collect();
-        let push: [u32; 4] = [
-            m.rows as u32,
-            m.cols as u32,
-            m.row_bytes() as u32,
-            ntok as u32,
-        ];
-        let push: Vec<u8> = push.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let gx = m.rows.min(MAX_GROUPS) as u32;
-        let gz = m.rows.div_ceil(MAX_GROUPS) as u32;
-        let gy = ntok.div_ceil(NT) as u32;
-        let d = &self.device;
-        let ok = unsafe {
-            d.update_descriptor_sets(&writes, &[]);
-            let c = self.cmd;
-            d.begin_command_buffer(
-                c,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )
-            .and_then(|()| {
-                d.cmd_bind_pipeline(c, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_bind_descriptor_sets(
-                    c,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.layout,
-                    0,
-                    &[self.set],
-                    &[],
-                );
-                d.cmd_push_constants(c, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
-                d.cmd_dispatch(c, gx, gy, gz);
-                // Make the results visible to the CPU's reads below.
-                let mb = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
-                d.cmd_pipeline_barrier(
-                    c,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &mb,
-                    &[],
-                    &[],
-                );
-                d.end_command_buffer(c)
-            })
-            .and_then(|()| {
-                let cbs = [c];
-                d.queue_submit(
-                    self.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&cbs)],
-                    self.fence,
-                )
-            })
-            .and_then(|()| d.wait_for_fences(&[self.fence], true, u64::MAX))
-            .and_then(|()| d.reset_fences(&[self.fence]))
-        };
+            .and_then(|()| self.wait());
         if let Err(e) = ok {
             // A lost device or a driver error: let the CPU do this product.
             eprintln!("vulkan: {e}; running this product on the CPU");
             return None;
         }
-        let yp = st.y.as_ref().unwrap().ptr.cast::<f32>();
-        let out = unsafe { std::slice::from_raw_parts(yp, ntok * m.rows) };
+        let out = unsafe { std::slice::from_raw_parts(downp.cast::<f32>(), yn) };
         Some(out.chunks(m.rows).map(<[f32]>::to_vec).collect())
     }
 }
@@ -659,20 +853,28 @@ impl Drop for Vulkan {
             .weights
             .drain()
             .filter_map(|(_, b)| b)
-            .chain(st.x.take())
-            .chain(st.y.take())
+            .chain(st.slots.drain())
+            .chain(st.up.take())
+            .chain(st.work.take())
+            .chain(st.down.take())
             .collect();
         unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        for b in bufs {
+            self.free(b);
+        }
+        unsafe {
             let d = &self.device;
-            let _ = d.device_wait_idle();
-            for b in bufs {
-                d.destroy_buffer(b.buf, None);
-                d.free_memory(b.mem, None);
-            }
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
-            for &(_, p) in &self.pipelines {
+            for p in self
+                .pipelines
+                .iter()
+                .map(|p| p.1)
+                .chain([self.act, self.sum])
+            {
                 d.destroy_pipeline(p, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -719,7 +921,7 @@ mod tests {
         assert!(!force_integrated(&Some("0".to_string())));
     }
 
-    /// A random-ish matrix of `ty` with sane f16 scales.
+    /// A random-ish matrix of `ty` with sane scales.
     fn matrix(ty: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
         let (be, bb) = ty.block().unwrap();
         let mut s = seed;
@@ -734,16 +936,17 @@ mod tests {
         let f16 = |r: u8| ((7u16 << 10) | ((r as u16) << 2)).to_le_bytes();
         for blk in data.chunks_mut(bb) {
             match ty {
-                GgmlType::Q8_0 => {
-                    let a = f16(blk[0]);
-                    blk[..2].copy_from_slice(&a);
-                }
-                GgmlType::Q4K => {
+                // E8M0: 2^-8 to 2^-5.
+                GgmlType::MXFP4 => blk[0] = 119 + blk[0] % 4,
+                GgmlType::Q4K | GgmlType::Q5K => {
                     let (a, b) = (f16(blk[0]), f16(blk[2]));
                     blk[..2].copy_from_slice(&a);
                     blk[2..4].copy_from_slice(&b);
                 }
-                _ => unreachable!(),
+                _ => {
+                    let a = f16(blk[0]);
+                    blk[..2].copy_from_slice(&a);
+                }
             }
         }
         data
@@ -763,10 +966,13 @@ mod tests {
             .collect();
         let got = v.matmul(&m, &xs).expect("vulkan matmul");
         assert_eq!(got.len(), ntok);
+        let weights: Vec<Vec<f32>> = (0..rows).map(|r| m.row(r)).collect();
         for (t, (x, y)) in xs.iter().zip(&got).enumerate() {
             for (r, &g) in y.iter().enumerate() {
-                let want: f32 = m.row(r).iter().zip(x).map(|(w, x)| w * x).sum();
-                let tol = 1e-3 * (1.0 + want.abs());
+                let terms = weights[r].iter().zip(x).map(|(w, x)| w * x);
+                let (want, size) = terms.fold((0.0f32, 0.0f32), |a, v| (a.0 + v, a.1 + v.abs()));
+                // f32 sums in another order.
+                let tol = 1e-5 * size + 1e-6;
                 assert!(
                     (g - want).abs() <= tol,
                     "{ty:?} {rows}x{cols} token {t} row {r}: {g} vs {want}"
@@ -776,27 +982,26 @@ mod tests {
     }
 
     /// Needs a Vulkan driver; skipped (passes) without one. CI machines have
-    /// none, so run it locally, with `THETASPOOL_VULKAN=cpu` for llvmpipe.
+    /// none, so run it locally, with `THETASPOOL_VULKAN=cpu` for llvmpipe, or
+    /// `=1` on a Mac with MoltenVK.
     #[test]
     fn matvec_matches_cpu() {
-        let Some(v) = Vulkan::new() else {
+        let Some(mut v) = Vulkan::new() else {
             eprintln!("no Vulkan device, skipping");
             return;
         };
         eprintln!("vulkan device: {}", v.name());
-        for ntok in [1, 3, 8, 13] {
-            // Integrated GPUs leave one-token products to the CPU.
-            if !use_vulkan(v.integrated, ntok) {
-                continue;
+        v.single = true;
+        for (ty, _) in TYPES {
+            let (be, _) = ty.block().unwrap();
+            for ntok in [1, 2, 3, 4, 5, 6, 7, 8, 9, 67] {
+                check(&v, ty, 37, be.max(96), ntok);
             }
-            check(&v, GgmlType::Q8_0, 37, 96, ntok);
-            check(&v, GgmlType::Q8_0, 64, 2048, ntok);
-            check(&v, GgmlType::Q4K, 37, 256, ntok);
-            check(&v, GgmlType::Q4K, 64, 2048, ntok);
+            check(&v, ty, 5, be * 7, 3);
+            check(&v, ty, 65, 2048, 9);
         }
-        // More rows than one dispatch dimension holds.
-        check(&v, GgmlType::Q8_0, MAX_GROUPS + 3, 32, 2);
-        // An odd number of Q8_0 blocks, so rows start unaligned.
+        // More rows than a workgroup, and Q8_0 rows that start unaligned.
+        check(&v, GgmlType::Q8_0, 70_000, 32, 2);
         check(&v, GgmlType::Q8_0, 5, 32 * 7, 2);
     }
 }

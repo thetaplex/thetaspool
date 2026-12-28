@@ -29,7 +29,13 @@ check:
 # Compile the Vulkan shaders to the checked-in SPIR-V (needs glslangValidator)
 shaders:
     glslangValidator -V --target-env vulkan1.1 -DQ8_0 -o src/vulkan/matvec_q8_0.spv src/vulkan/matvec.comp
+    glslangValidator -V --target-env vulkan1.1 -DQ4_0 -o src/vulkan/matvec_q4_0.spv src/vulkan/matvec.comp
+    glslangValidator -V --target-env vulkan1.1 -DIQ4NL -o src/vulkan/matvec_iq4nl.spv src/vulkan/matvec.comp
+    glslangValidator -V --target-env vulkan1.1 -DMXFP4 -o src/vulkan/matvec_mxfp4.spv src/vulkan/matvec.comp
     glslangValidator -V --target-env vulkan1.1 -DQ4K -o src/vulkan/matvec_q4k.spv src/vulkan/matvec.comp
+    glslangValidator -V --target-env vulkan1.1 -DQ5K -o src/vulkan/matvec_q5k.spv src/vulkan/matvec.comp
+    glslangValidator -V --target-env vulkan1.1 -o src/vulkan/act.spv src/vulkan/act.comp
+    glslangValidator -V --target-env vulkan1.1 -o src/vulkan/sum.spv src/vulkan/sum.comp
 
 # Generate text: just run path/to/model.gguf "Your prompt"
 run model prompt="Write a haiku about SSDs.":

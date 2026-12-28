@@ -200,9 +200,10 @@ RAM or the SSD. `THETASPOOL_VRAM_GB` caps the VRAM it uses.
 
 Vulkan (AMD Radeon, Intel Arc, and others) needs only the GPU's normal driver,
 which includes Vulkan on current Windows and Linux. ThetaSpool then says
-`backend: vulkan` and runs the Q8_0 and Q4_K trunk matrices on the GPU; other
-work stays on the CPU (ADR 17). `THETASPOOL_VULKAN_GB` caps the memory the
-weights take on the GPU, and `THETASPOOL_VULKAN=0` turns it off. Intel and
+`backend: vulkan`, runs the trunk matrices and keeps as many experts in GPU
+memory as fit; attention, norms and the other experts run on the CPU (ADR 50).
+`THETASPOOL_VULKAN_GB` caps the memory the weights take on the GPU, and
+`THETASPOOL_VULKAN=0` turns it off. Intel and
 Qualcomm Adreno integrated GPUs use the CPU by default, because it is faster.
 `THETASPOOL_VULKAN=1` forces Vulkan.
 

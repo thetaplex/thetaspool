@@ -1,34 +1,41 @@
-// Quantised matrix times f32 vectors for the Vulkan backend (ADR 17).
+// Quantised matrix times f32 vectors for the Vulkan backend (ADR 17, ADR 50).
 // Compile once per weight type, see `just shaders`:
-//   -DQ8_0  ggml Q8_0 (34-byte blocks of 32 weights)
-//   -DQ4K   ggml Q4_K (144-byte blocks of 256 weights)
+//   -DQ8_0   ggml Q8_0 (34-byte blocks of 32 weights)
+//   -DQ4_0   ggml Q4_0 (18-byte blocks of 32)
+//   -DIQ4NL  ggml IQ4_NL (18-byte blocks of 32)
+//   -DMXFP4  ggml MXFP4 (17-byte blocks of 32)
+//   -DQ4K    ggml Q4_K (144-byte blocks of 256)
+//   -DQ5K    ggml Q5_K (176-byte blocks of 256)
 //
-// y[t * rows + r] = sum_c W[r, c] * x[t * cols + c]
+// y[t * y_stride + r] = sum_c W[r, c] * x[row(t) * cols + c]
+// row(t) is t, or the t-th entry of the index list at `idx_off`.
 //
-// One workgroup of 64 threads per row and per NT tokens; each thread takes
-// every 64th run of 32 weights, unpacks it once and dots it with NT tokens.
-// Weights are read as 32-bit words so the shader needs no 8- or 16-bit
-// storage extension; the buffer is padded so a word read past the end of an
-// unaligned Q8_0 row stays inside it.
+// One thread per matrix row and per NT tokens: it unpacks each run of 32
+// weights once and dots it with NT tokens. Weights are read as 32-bit words so
+// the shader needs no 8- or 16-bit storage extension; each matrix is padded so
+// a word read past its last row stays inside the buffer.
 #version 450
 
 layout(local_size_x = 64) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
-layout(std430, set = 0, binding = 1) readonly buffer X { float x[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer Y { float y[]; };
+// x, the index lists and y; floats as their bits.
+layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
 
 layout(push_constant) uniform P {
+    uint w_off; // bytes
     uint rows;
     uint cols;
     uint row_bytes;
     uint ntok;
+    uint x_off; // words, as the offsets below
+    uint idx_off; // NONE: token t reads row t of x
+    uint y_off;
+    uint y_stride;
 } p;
 
 #define NT 8
-#define WG 64
-
-shared float red[WG][NT];
+#define NONE 0xFFFFFFFFu
 
 // The f16 at even byte offset `o`, widened.
 float half_at(uint o) {
@@ -40,23 +47,41 @@ uint byte_at(uint o) {
     return (w[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu;
 }
 
+// The 4 bytes at any byte offset. Two shifts, as a shift by 32 is undefined.
+uint word_at(uint o) {
+    uint i = o >> 2;
+    uint sh = (o & 3u) * 8u;
+    return (w[i] >> sh) | ((w[i + 1u] << 1) << (31u - sh));
+}
+
+#if defined(IQ4NL)
+const float TABLE[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+                                  1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+#elif defined(MXFP4)
+// E2M1 values times 2; the block scale is halved to match.
+const float TABLE[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                                  0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+#endif
+
 void main() {
-    uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+    uint row = gl_GlobalInvocationID.x;
     if (row >= p.rows) {
-        return; // the whole workgroup, before any barrier
+        return;
     }
-    uint t0 = gl_WorkGroupID.y * NT;
+    uint t0 = gl_GlobalInvocationID.y * NT;
     uint nt = min(uint(NT), p.ntok - t0);
-    uint tid = gl_LocalInvocationID.x;
     uint units = p.cols / 32u;
-    uint base = row * p.row_bytes;
+    uint base = p.w_off + row * p.row_bytes;
 
     float acc[NT];
-    for (uint t = 0u; t < NT; t++) {
+    uint xs[NT];
+    for (uint t = 0u; t < nt; t++) {
         acc[t] = 0.0;
+        uint r = p.idx_off == NONE ? t0 + t : m[p.idx_off + t0 + t];
+        xs[t] = p.x_off + r * p.cols;
     }
 
-    for (uint u = tid; u < units; u += WG) {
+    for (uint u = 0u; u < units; u++) {
         float q[32];
 #if defined(Q8_0)
         uint o = base + u * 34u;
@@ -73,11 +98,44 @@ void main() {
                 q[4u * i + k] = d * float(int(v << (24u - 8u * k)) >> 24);
             }
         }
-#elif defined(Q4K)
+#elif defined(Q4_0) || defined(IQ4NL) || defined(MXFP4)
+        // Byte j holds weight j in its low 4 bits and weight j + 16 above.
+#if defined(MXFP4)
+        uint o = base + u * 17u;
+        // E8M0 exponent to f32, halved.
+        uint e = byte_at(o);
+        float d = uintBitsToFloat(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
+        uint qo = o + 1u;
+#else
+        uint o = base + u * 18u;
+        float d = half_at(o);
+        uint qo = o + 2u;
+#endif
+        for (uint i = 0u; i < 4u; i++) {
+            uint v = word_at(qo + 4u * i);
+            for (uint k = 0u; k < 4u; k++) {
+                uint lo = (v >> (8u * k)) & 0xFu;
+                uint hi = (v >> (8u * k + 4u)) & 0xFu;
+#if defined(Q4_0)
+                q[4u * i + k] = d * (float(lo) - 8.0);
+                q[16u + 4u * i + k] = d * (float(hi) - 8.0);
+#else
+                q[4u * i + k] = d * TABLE[lo];
+                q[16u + 4u * i + k] = d * TABLE[hi];
+#endif
+            }
+        }
+#elif defined(Q4K) || defined(Q5K)
         // Sub-block j of block b: 32 weights, one 6-bit scale and minimum.
         uint b = u >> 3;
         uint j = u & 7u;
+#if defined(Q4K)
         uint o = base + b * 144u;
+        uint qs = o + 16u;
+#else
+        uint o = base + b * 176u;
+        uint qs = o + 48u;
+#endif
         float d = half_at(o);
         float dmin = half_at(o + 2u);
         uint sc;
@@ -92,43 +150,36 @@ void main() {
         }
         float ds = d * float(sc);
         float dm = dmin * float(mn);
-        uint qo = o + 16u + 32u * (j >> 1);
+        uint qo = qs + 32u * (j >> 1);
         uint sh = (j & 1u) * 4u;
         for (uint i = 0u; i < 8u; i++) {
             uint v = w[(qo >> 2) + i];
+#if defined(Q5K)
+            // Bit j of the block's i-th high byte is the fifth bit.
+            uint high = w[((o + 16u) >> 2) + i];
+#endif
             for (uint k = 0u; k < 4u; k++) {
-                q[4u * i + k] = ds * float((v >> (8u * k + sh)) & 0xFu) - dm;
+                uint n = (v >> (8u * k + sh)) & 0xFu;
+#if defined(Q5K)
+                n |= ((high >> (8u * k + j)) & 1u) << 4;
+#endif
+                q[4u * i + k] = ds * float(n) - dm;
             }
         }
 #else
-#error "define Q8_0 or Q4K"
+#error "define a weight type"
 #endif
-        uint xo = u * 32u;
-        for (uint t = 0u; t < NT; t++) {
-            if (t < nt) {
-                uint xb = (t0 + t) * p.cols + xo;
-                float s = 0.0;
-                for (uint i = 0u; i < 32u; i++) {
-                    s += q[i] * x[xb + i];
-                }
-                acc[t] += s;
+        for (uint t = 0u; t < nt; t++) {
+            uint xb = xs[t] + u * 32u;
+            float s = 0.0;
+            for (uint i = 0u; i < 32u; i++) {
+                s += q[i] * uintBitsToFloat(m[xb + i]);
             }
+            acc[t] += s;
         }
     }
 
-    for (uint t = 0u; t < NT; t++) {
-        red[tid][t] = acc[t];
-    }
-    barrier();
-    for (uint s = WG / 2u; s > 0u; s >>= 1) {
-        if (tid < s) {
-            for (uint t = 0u; t < NT; t++) {
-                red[tid][t] += red[tid + s][t];
-            }
-        }
-        barrier();
-    }
-    if (tid < nt) {
-        y[(t0 + tid) * p.rows + row] = red[0][tid];
+    for (uint t = 0u; t < nt; t++) {
+        m[p.y_off + (t0 + t) * p.y_stride + row] = floatBitsToUint(acc[t]);
     }
 }

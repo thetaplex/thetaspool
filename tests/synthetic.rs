@@ -169,6 +169,17 @@ fn build(dir: &Path, split: bool, mtp: bool) -> (PathBuf, Option<PathBuf>) {
 
 /// [`build`], with `head` as the name of the output head (`#q8`: as Q8_0).
 fn build_head(dir: &Path, split: bool, mtp: bool, head: &str) -> (PathBuf, Option<PathBuf>) {
+    build_experts(dir, split, mtp, head, "")
+}
+
+/// [`build_head`], with `exps` after the expert weights' names (`#q8`).
+fn build_experts(
+    dir: &Path,
+    split: bool,
+    mtp: bool,
+    head: &str,
+    exps: &str,
+) -> (PathBuf, Option<PathBuf>) {
     let mut seed = 0x9E37_79B9_7F4A_7C15;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let mat = |t: &mut Vec<_>, name: String, cols: u64, rows: u64, seed: &mut u64| {
@@ -341,7 +352,7 @@ fn build_head(dir: &Path, split: bool, mtp: bool, head: &str) -> (PathBuf, Optio
         let ff = if l == LAYERS { 2 * FF } else { FF };
         for (n, c, r) in [("gate", D, ff), ("up", D, ff), ("down", ff, D)] {
             t.push((
-                format!("{p}.ffn_{n}_exps.weight"),
+                format!("{p}.ffn_{n}_exps.weight{exps}"),
                 vec![c, r, EXPERTS],
                 rand(c * r * EXPERTS, 1.0 / (c as f32).sqrt(), &mut seed),
             ));
@@ -1372,6 +1383,11 @@ fn build_oss(dir: &Path) -> PathBuf {
 }
 
 fn build_oss_with(dir: &Path, head: &str, n_heads: u64, n_kv: u64) -> PathBuf {
+    build_oss_experts(dir, head, n_heads, n_kv, "")
+}
+
+/// [`build_oss_with`], with `exps` after the expert weights' names (`#q8`).
+fn build_oss_experts(dir: &Path, head: &str, n_heads: u64, n_kv: u64, exps: &str) -> PathBuf {
     const L: u64 = 2;
     let mut seed = 0x1234_5678_9ABC_DEF1;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
@@ -1400,7 +1416,8 @@ fn build_oss_with(dir: &Path, head: &str, n_heads: u64, n_kv: u64) -> PathBuf {
         tensor(format!("{p}.post_attention_norm.weight"), vec![D]);
         tensor(format!("{p}.attn_sinks.weight"), vec![n_heads]);
         for (name, cols, rows) in [("gate", D, FF), ("up", D, FF), ("down", FF, D)] {
-            tensor(format!("{p}.ffn_{name}_exps.weight"), vec![cols, rows, 16]);
+            let weight = format!("{p}.ffn_{name}_exps.weight{exps}");
+            tensor(weight, vec![cols, rows, 16]);
             tensor(format!("{p}.ffn_{name}_exps.bias"), vec![rows, 16]);
         }
     }
@@ -2920,6 +2937,54 @@ fn inkling_tokenizer_takes_whole_words_before_merges() {
         let want = [&[5][..], &word, &[6]].concat();
         assert_eq!(tok.encode(text).unwrap(), want, "{pre}");
         assert_eq!(tok.decode(&want), text);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Experts on the Vulkan GPU give the CPU's logits, for gpt-oss (with biases)
+/// and Qwen4 (with a shared expert): all of them in its memory; with room for
+/// only 3, the rest on the CPU; and with a buffer limit that cuts a long batch
+/// into parts. Skipped without a Vulkan device; on a Mac set
+/// `THETASPOOL_VULKAN=1`.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_experts_match_cpu() {
+    let dir = tmpdir("vulkan");
+    let oss = build_oss_experts(&dir, "output.weight#q8", HEADS, KV, "#q8");
+    let qwen = build_experts(&dir, false, false, "output.weight#q8", "#q8").0;
+    let tokens: Vec<u32> = (0..80).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
+    let run = |m: &Model| {
+        let mut st = m.new_state();
+        // A long batch, a few tokens, then one at a time.
+        let mut out = vec![m.forward_batch(&mut st, &tokens[..70], None).unwrap()];
+        out.push(m.forward_batch(&mut st, &tokens[70..73], None).unwrap());
+        for &t in &tokens[73..] {
+            out.push(m.forward(&mut st, t, None).unwrap());
+        }
+        out
+    };
+    for (name, path) in [("gpt-oss", &oss), ("qwen4", &qwen)] {
+        let mut cpu = Model::open_cpu(path, None, 1 << 30, 2).unwrap();
+        cpu.keep_f32_kv();
+        let want = run(&cpu);
+        for (slots, range) in [(usize::MAX, usize::MAX), (3, usize::MAX), (99, 1 << 16)] {
+            let mut m = Model::open(path, None, 1 << 30, 2).unwrap();
+            if m.backend() != "vulkan" {
+                eprintln!("no Vulkan device, skipping");
+                return;
+            }
+            m.force_vulkan(slots, range);
+            m.keep_f32_kv();
+            let got = run(&m);
+            let far = (want.iter().flatten().zip(got.iter().flatten()))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            // The CPU takes 8-bit activations, the shaders f32.
+            assert!(far < 0.05, "{name}, {slots} slots: logits differ by {far}");
+            let held = m.vulkan_experts_held();
+            assert!(held > 0 && held <= slots, "{held} experts on the GPU");
+            eprintln!("{name}, {slots} slots: {held} on the GPU, logits within {far}");
+        }
     }
     std::fs::remove_dir_all(dir).ok();
 }

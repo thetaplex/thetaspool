@@ -32,9 +32,10 @@ tell which width is faster.
    timed runs at 256 bits.
    Where prompt and reply differ, each takes its faster width: the integer
    products are timed for one token (replies) and for four (prompts, and
-   drafts of 2 to 4 tokens, which run the same kernel). Every other timed
-   kernel does the same work in a call for a prompt token as for a reply token
-   (the coarse pass is reply work only), so one timing serves both.
+   drafts of 2 to 4 tokens, which run the same kernel), and attention on f16
+   rows (replies) and on the f32 rows of a prompt (ADR 45). The float rows do
+   the same work in a call for either, and the coarse pass is reply work only,
+   so one timing serves them.
 3. A 512-bit kernel gives the same bits as the 256-bit one for the same input.
    Integer sums may be added in another order. Float sums keep their lanes and
    order, so a wider register holds two rows or tokens side by side.

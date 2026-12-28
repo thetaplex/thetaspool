@@ -74,6 +74,16 @@ pub(crate) struct Heads {
 
 /// What the keys and values of a cache are made of.
 trait Elem: Copy + Default + Send + Sync {
+    /// What [`pack`] keeps a value as, for [`together`]. On x86-64 that is
+    /// f32: a batch reads each key and value once for every query, and F16C
+    /// each time cost more than the f16 rows saved.
+    type Packed: Elem;
+    /// Whether these are f16 values, converted as they are read.
+    const HALF: bool;
+
+    /// `src` as [`Self::Packed`] into `dst`, as long.
+    fn widen(src: &[Self], dst: &mut [Self::Packed]);
+
     /// The first `N` values of `s` as f32.
     fn load<const N: usize>(s: &[Self]) -> [f32; N];
 
@@ -99,7 +109,17 @@ trait Elem: Copy + Default + Send + Sync {
     unsafe fn wide2(a: *const Self, b: *const Self) -> std::arch::x86_64::__m512;
 }
 
+/// Bytes of a value in [`pack`]'s copy of f16 caches.
+pub(crate) const PACKED_BYTES: usize = size_of::<<Half as Elem>::Packed>();
+
 impl Elem for f32 {
+    type Packed = f32;
+    const HALF: bool = false;
+
+    fn widen(src: &[Self], dst: &mut [Self]) {
+        dst.copy_from_slice(src);
+    }
+
     #[inline(always)]
     fn load<const N: usize>(s: &[Self]) -> [f32; N] {
         *s.first_chunk().expect("N values")
@@ -134,6 +154,13 @@ impl Elem for f32 {
 /// `fcvtl`, baseline on ARM64 (`vcvt_f32_f16` is unstable).
 #[cfg(target_arch = "aarch64")]
 impl Elem for Half {
+    type Packed = Half;
+    const HALF: bool = true;
+
+    fn widen(src: &[Self], dst: &mut [Self]) {
+        dst.copy_from_slice(src);
+    }
+
     #[inline(always)]
     fn load<const N: usize>(s: &[Self]) -> [f32; N] {
         let s = &s[..N];
@@ -167,6 +194,15 @@ impl Elem for Half {
 
 #[cfg(not(target_arch = "aarch64"))]
 impl Elem for Half {
+    type Packed = f32;
+    const HALF: bool = true;
+
+    fn widen(src: &[Self], dst: &mut [f32]) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = f16_to_f32(s.0);
+        }
+    }
+
     #[inline(always)]
     fn load<const N: usize>(s: &[Self]) -> [f32; N] {
         let s = &s[..N];
@@ -206,6 +242,14 @@ struct F16c(Half);
 
 #[cfg(target_arch = "x86_64")]
 impl Elem for F16c {
+    type Packed = f32;
+    const HALF: bool = true;
+
+    fn widen(src: &[Self], dst: &mut [f32]) {
+        // SAFETY: a `F16c` slice is made only after F16C was detected.
+        unsafe { widen_f16c(src, dst) }
+    }
+
     #[inline(always)]
     fn load<const N: usize>(s: &[Self]) -> [f32; N] {
         use std::arch::x86_64::*;
@@ -253,6 +297,28 @@ impl Elem for F16c {
     }
 }
 
+/// [`Elem::widen`] of [`F16c`]: a function of its own, so that the conversion
+/// is inlined.
+///
+/// # Safety
+/// The CPU has F16C.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn widen_f16c(src: &[F16c], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let whole = src.len().min(dst.len()) / 8 * 8;
+    for at in (0..whole).step_by(8) {
+        // SAFETY: `at + 8` values are inside both slices.
+        unsafe {
+            let v = _mm256_cvtph_ps(_mm_loadu_si128(src.as_ptr().add(at).cast()));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(at), v);
+        }
+    }
+    for (d, s) in dst[whole..].iter_mut().zip(&src[whole..]) {
+        *d = f16_to_f32(s.0.0);
+    }
+}
+
 /// One KV head's rows of a cache: position `p` starts at `p * step + offset`.
 #[derive(Clone, Copy)]
 struct Rows<'a, E> {
@@ -281,12 +347,14 @@ impl<'a, E: Elem> Rows<'a, E> {
 
 /// Positions `base..base + len` of each KV head of a cache, side by side: a
 /// head read in its own stride crowds into a few sets of the CPU's caches.
-fn pack<E: Elem>(h: Heads, cache: &[E], base: usize, len: usize, small: bool) -> Vec<E> {
-    let mut packed = vec![E::default(); h.nkv * len * h.hd];
-    let mut heads: Vec<(usize, &mut [E])> = packed.chunks_mut(len * h.hd).enumerate().collect();
+/// The values are [`Elem::Packed`], for this call only.
+fn pack<E: Elem>(h: Heads, cache: &[E], base: usize, len: usize, small: bool) -> Vec<E::Packed> {
+    let mut packed = vec![E::Packed::default(); h.nkv * len * h.hd];
+    let mut heads: Vec<(usize, &mut [E::Packed])> =
+        packed.chunks_mut(len * h.hd).enumerate().collect();
     each(&mut heads, small, |(g, out)| {
         for (p, out) in out.chunks_mut(h.hd).enumerate() {
-            out.copy_from_slice(Rows::cached(h, cache, *g).at(base + p, h.hd));
+            E::widen(Rows::cached(h, cache, *g).at(base + p, h.hd), out);
         }
     });
     packed
@@ -573,9 +641,9 @@ fn dots_scaled<E: Elem>(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
         let kernel = if set.n <= 2 {
-            Kernel::Transposed
+            Kernel::Transposed(E::HALF)
         } else {
-            Kernel::Dots
+            Kernel::Dots(E::HALF)
         };
         if wide(kernel) {
             // SAFETY: the CPU has AVX-512F too.
@@ -1051,9 +1119,18 @@ mod avx512 {
 }
 
 /// A few µs of each attention kernel at both widths, for
-/// [`crate::quant::width::choose`]: f16 caches, as the CPU keeps them.
+/// [`crate::quant::width::choose`]: on f16 rows, as replies read them, and on
+/// the f32 rows of a prompt ([`Elem::Packed`]).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn trials() -> Vec<Trial> {
+    // 1.0 in each.
+    let mut all = trials_on(F16c(Half(0x3c00)));
+    all.extend(trials_on(1.0f32));
+    all
+}
+
+#[cfg(target_arch = "x86_64")]
+fn trials_on<E: Elem + 'static>(one: E) -> Vec<Trial> {
     const HD: usize = 128;
     const N: usize = 256;
     const HEADS: Heads = Heads {
@@ -1062,10 +1139,8 @@ pub(crate) fn trials() -> Vec<Trial> {
         hd: HD,
         scale: 0.1,
     };
-    // 1.0 as f16.
-    let cache = || vec![F16c(Half(0x3c00)); N * HD];
     let scores = |kernel, n| {
-        let cache = cache();
+        let cache = vec![one; N * HD];
         let set = Set {
             token: 0,
             g: 0,
@@ -1091,9 +1166,9 @@ pub(crate) fn trials() -> Vec<Trial> {
             run: Box::new(run),
         }
     };
-    let value_cache = cache();
-    let run = move |wide| {
-        let vc = Rows::cached(HEADS, &value_cache, 0);
+    let cache = vec![one; N * HD];
+    let values = move |wide| {
+        let vc = Rows::cached(HEADS, &cache, 0);
         let w = [[1.0 / N as f32; 2]; N];
         let mut o = [0.0; 2 * HD];
         let keys = Keys::Span(0, N);
@@ -1108,11 +1183,11 @@ pub(crate) fn trials() -> Vec<Trial> {
         std::hint::black_box(o);
     };
     vec![
-        scores(Kernel::Transposed, 2),
-        scores(Kernel::Dots, L),
+        scores(Kernel::Transposed(E::HALF), 2),
+        scores(Kernel::Dots(E::HALF), L),
         Trial {
-            kernel: Kernel::Values,
-            run: Box::new(run),
+            kernel: Kernel::Values(E::HALF),
+            run: Box::new(values),
         },
     ]
 }
@@ -1191,7 +1266,7 @@ fn values<E: Elem>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        if wide(Kernel::Values) {
+        if wide(Kernel::Values(E::HALF)) {
             // SAFETY: the CPU has AVX-512F too.
             return unsafe { avx512::values(h, w, from, vc, keys, n, o) };
         }
@@ -1355,6 +1430,14 @@ mod tests {
             }
         }
         let all: Vec<u16> = (0..=u16::MAX).collect();
+        // The batch's one conversion, a tail included.
+        let wide: Vec<F16c> = all.iter().map(|&h| F16c(Half(h))).collect();
+        let mut got = vec![0.0; wide.len() - 3];
+        F16c::widen(&wide[3..], &mut got);
+        for (a, &h) in got.iter().zip(&all[3..]) {
+            let b = f16_to_f32(h);
+            assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
+        }
         agree::<1>(&all);
         agree::<4>(&all);
         agree::<8>(&all);
@@ -1468,8 +1551,10 @@ mod tests {
                 &[false]
             };
             for &wide in widths {
-                for k in [Kernel::Transposed, Kernel::Dots, Kernel::Values] {
-                    set(k, wide);
+                for half in [false, true] {
+                    for k in [Kernel::Transposed, Kernel::Dots, Kernel::Values] {
+                        set(k(half), wide);
+                    }
                 }
                 f();
             }

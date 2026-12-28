@@ -18,7 +18,11 @@ f16, loses 15 ms a token when told to use f32 (58 against 43 ms, M3 Pro).
    the draft caches. Vulkan keeps this cache too, and its attention (ADR 50)
    reads a copy of it on the GPU.
 2. Attention converts as it reads: `fcvtl` on ARM64, F16C on x86-64 when it
-   is there, and a scalar path otherwise. There is no f32 copy of a cache.
+   is there, and a scalar path otherwise. No f32 copy of a cache is
+   kept. On x86-64 a batch converts one layer's keys and values to f32 once,
+   for that call only: converting them again for every query made a 715-token
+   gpt-oss prompt spend 21 % more time in attention than with f32 caches
+   (i7-1265U). The memory budget counts this copy (ADR 43).
 3. A value outside the f16 range is kept as the largest f16 of its sign.
    llama.cpp makes it infinity, which spoils every later token.
 4. Metal and CUDA keep f16 too.

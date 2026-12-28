@@ -21,6 +21,8 @@ All notable changes are recorded here. The format follows
 - On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
 - A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
 - A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
+- CPU replies are faster: each thread takes neighbouring work first (ADR 47). The text does not change.
+- gpt-oss on macOS uses the thread team for CPU replies, as other models do: 25.5 to 27.0 tok/s (M3 Pro, mean of 6 pairs). The text does not change (ADR 48).
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - x86-64 CPUs with AVX-512 use 512-bit kernels for the matrix products and attention. The text does not change. `THETASPOOL_SIMD=avx2` keeps the 256-bit ones (ADR 46).
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.

@@ -314,11 +314,20 @@ fn scores_avx2(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut
 fn scores_body(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
     let Heads { hd, scale, .. } = h;
     let key = |i: usize| kc.at(keys.at(from + i), hd);
-    let tiles = sc.len() / TILE * TILE;
-    for (t, sc) in sc[..tiles].chunks_exact_mut(TILE).enumerate() {
-        let k: [&[f32]; TILE] = std::array::from_fn(|i| key(t * TILE + i));
+    #[cfg(target_arch = "aarch64")]
+    let done = match set.n {
+        1 if hd % 4 == 0 => neon::scores::<1>(&set.q, key, sc),
+        2 if hd % 4 == 0 => neon::scores::<2>(&set.q, key, sc),
+        _ => 0,
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let tiles = done + (sc.len() - done) / TILE * TILE;
+    for (t, sc) in sc[done..tiles].chunks_exact_mut(TILE).enumerate() {
+        let at = done + t * TILE;
+        let k: [&[f32]; TILE] = std::array::from_fn(|i| key(at + i));
         for i in 0..TILE {
-            let ahead = t * TILE + i + AHEAD;
+            let ahead = at + i + AHEAD;
             if from + ahead < keys.len() {
                 prefetch(key(ahead));
             }
@@ -330,6 +339,77 @@ fn scores_body(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut
     }
     for s in sc.iter_mut().flatten() {
         *s *= scale;
+    }
+}
+
+/// A KV head with one or two query heads leaves most lanes of [`dots`] empty. Here
+/// the lanes are four keys instead, transposed as they are read, so every
+/// lane does work. Each score still adds its products in key order.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::Lanes;
+    use std::arch::aarch64::*;
+
+    /// Groups of four keys in flight, to hide the latency of the adds.
+    const GROUPS: usize = 4;
+
+    /// The first `N` lanes of `sc` for the keys that fill whole tiles of
+    /// `4 * GROUPS`; returns how many keys that was. `q[d][lane]` is a
+    /// multiple of 4 long.
+    #[inline(always)]
+    pub(super) fn scores<'a, const N: usize>(
+        q: &[Lanes],
+        key: impl Fn(usize) -> &'a [f32],
+        sc: &mut [Lanes],
+    ) -> usize {
+        const TILE: usize = 4 * GROUPS;
+        let hd = q.len();
+        for (t, sc) in sc.chunks_exact_mut(TILE).enumerate() {
+            let k: [&[f32]; TILE] = std::array::from_fn(|i| &key(t * TILE + i)[..hd]);
+            // SAFETY: NEON is baseline; every key holds `hd` floats, read
+            // four at a time below `hd`, a multiple of 4.
+            unsafe {
+                // -0.0: what `Iterator::sum` starts from.
+                let mut a = [[vdupq_n_f32(-0.0); N]; GROUPS];
+                for d in (0..hd).step_by(4) {
+                    for (g, a) in a.iter_mut().enumerate() {
+                        let r: [float32x4_t; 4] =
+                            std::array::from_fn(|i| vld1q_f32(k[4 * g + i].as_ptr().add(d)));
+                        let lo = (vtrn1q_f32(r[0], r[1]), vtrn1q_f32(r[2], r[3]));
+                        let hi = (vtrn2q_f32(r[0], r[1]), vtrn2q_f32(r[2], r[3]));
+                        let pair = |a, b, second: bool| {
+                            let (a, b) = (vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b));
+                            vreinterpretq_f32_f64(if second {
+                                vtrn2q_f64(a, b)
+                            } else {
+                                vtrn1q_f64(a, b)
+                            })
+                        };
+                        // `c[j][key]` is `key[d + j]`.
+                        let c = [
+                            pair(lo.0, lo.1, false),
+                            pair(hi.0, hi.1, false),
+                            pair(lo.0, lo.1, true),
+                            pair(hi.0, hi.1, true),
+                        ];
+                        for (j, c) in c.into_iter().enumerate() {
+                            for (lane, a) in a.iter_mut().enumerate() {
+                                // Multiply, then add (not fused), as `dots`.
+                                *a = vaddq_f32(*a, vmulq_n_f32(c, q[d + j][lane]));
+                            }
+                        }
+                    }
+                }
+                for (a, sc) in a.iter().zip(sc.chunks_exact_mut(4)) {
+                    for (lane, a) in a.iter().enumerate() {
+                        let mut v = [0.0f32; 4];
+                        vst1q_f32(v.as_mut_ptr(), *a);
+                        sc.iter_mut().zip(v).for_each(|(s, v)| s[lane] = v);
+                    }
+                }
+            }
+        }
+        sc.len() / TILE * TILE
     }
 }
 
@@ -603,6 +683,8 @@ mod tests {
             (2, 1, 8),
             (1, 3, 40),
             (3, 9, 12),
+            (8, 2, 256),
+            (2, 4, 64),
         ];
         for (nkv, group, hd) in shapes {
             let h = Heads {

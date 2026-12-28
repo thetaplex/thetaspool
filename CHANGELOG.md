@@ -14,10 +14,12 @@ All notable changes are recorded here. The format follows
 ### Changed
 
 - CPU prompts are faster on ARM64 when one or two query heads share a KV head, as in most Gemma 4 layers: about 9% for a 1,390-token Gemma 4 prompt (M3 Pro). The text does not change.
-- Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which was about 1 ms of each reply token (M3 Pro). The text does not change.
+- Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which takes a reply token from 55 to 53 ms and a prompt from 66 to 70 tok/s (M3 Pro, 6 pairs). The text does not change.
 - Inkling 2 Mini on the CPU is faster: prompt 21.8 to 28.5 tok/s and reply 9.0 to 9.9 tok/s (M3 Pro, mean of 3 pairs of 512 tokens). Its attention and small matrix products cost less. Q5_K tensors, also in other models, are decoded with NEON on ARM64 and once per row in a batch. Text is unchanged.
 - Inkling 2 Mini attention on the CPU uses the shared attention code, so its prompt is faster: 28.4 to 36.0 tok/s (M3 Pro, one pair, a 1,474-token prompt). Scores are summed in another order, so the reply wording can differ.
 - The CPU keeps attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). Metal and CUDA keep f32.
+- On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
+- A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - x86-64 CPUs with AVX-512 use 512-bit kernels for the matrix products. The text does not change. `THETASPOOL_SIMD=avx2` keeps the 256-bit ones (ADR 46).
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.

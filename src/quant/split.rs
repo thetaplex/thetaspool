@@ -407,6 +407,10 @@ fn coarse_kernel() -> Coarse {
         && std::arch::is_x86_feature_detected!("fma")
         && std::arch::is_x86_feature_detected!("f16c")
     {
+        if super::wide() && super::simd::has_vnni512() {
+            // SAFETY: likewise.
+            return |rows, xs| unsafe { x86::coarse_wide(rows, xs) };
+        }
         if std::arch::is_x86_feature_detected!("avxvnni") {
             // SAFETY: the features were detected above.
             return |rows, xs| unsafe { x86::coarse_vnni(rows, xs) };
@@ -483,6 +487,8 @@ mod x86 {
     const AVX2: u8 = 0;
     const VNNI: u8 = 1;
     const VNNI512: u8 = 2;
+    /// VNNI on 512-bit registers, two rows in each.
+    const WIDE: u8 = 3;
 
     #[inline(always)]
     unsafe fn coarse<const DOT: u8, const N: usize>(
@@ -508,8 +514,13 @@ mod x86 {
                 let weights = |i: usize| {
                     // These rows are what this thread reads four rows on.
                     _mm_prefetch::<_MM_HINT_T0>(p[i].wrapping_add(off + 4 * nb * HI) as *const i8);
-                    let n = halves(p[i].add(off + 2));
-                    _mm256_sub_epi8(_mm256_xor_si256(n, eight), eight)
+                    let n = _mm256_xor_si256(halves(p[i].add(off + 2)), eight);
+                    // `WIDE`'s dot takes unsigned weights: the value plus 8.
+                    if DOT == WIDE {
+                        n
+                    } else {
+                        _mm256_sub_epi8(n, eight)
+                    }
                 };
                 let w = [weights(0), weights(1), weights(2), weights(3)];
                 let scale = |i: usize| (p[i].add(off) as *const u16).read_unaligned() as i16;
@@ -535,7 +546,22 @@ mod x86 {
                             }
                         }
                     };
-                    let (i0, i1, i2, i3) = (dot(w[0]), dot(w[1]), dot(w[2]), dot(w[3]));
+                    let [i0, i1, i2, i3] = if DOT == WIDE {
+                        let vx = _mm512_broadcast_i64x4(vx);
+                        let zero = _mm512_setzero_si512();
+                        // Minus the 8 that each weight has too much.
+                        let start = _mm512_dpbusd_epi32(zero, _mm512_set1_epi8(8), vx);
+                        let start = _mm512_sub_epi32(zero, start);
+                        let two = |a: __m256i, b: __m256i| {
+                            let w = _mm512_inserti64x4(_mm512_castsi256_si512(a), b, 1);
+                            let d = _mm512_dpbusd_epi32(start, w, vx);
+                            [_mm512_castsi512_si256(d), _mm512_extracti64x4_epi64(d, 1)]
+                        };
+                        let ([i0, i1], [i2, i3]) = (two(w[0], w[1]), two(w[2], w[3]));
+                        [i0, i1, i2, i3]
+                    } else {
+                        [dot(w[0]), dot(w[1]), dot(w[2]), dot(w[3])]
+                    };
                     let h = _mm256_hadd_epi32(_mm256_hadd_epi32(i0, i1), _mm256_hadd_epi32(i2, i3));
                     let h =
                         _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
@@ -575,6 +601,11 @@ mod x86 {
         coarse_vnni512,
         VNNI512,
         "avx2,fma,f16c,avx512f,avx512vl,avx512vnni"
+    );
+    coarse_with!(
+        coarse_wide,
+        WIDE,
+        "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni"
     );
 }
 
@@ -857,5 +888,46 @@ mod tests {
         // A scale that is not finite: no planes.
         let data = q8(4, 64, |_, _| 1, |r, _| if r == 2 { 0x7c00 } else { 0x3c00 });
         assert!(SplitHead::new(&QMatrix::new(GgmlType::Q8_0, 4, 64, &data)).is_none());
+    }
+
+    /// The 512-bit coarse pass against the AVX2 one, bit for bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_coarse_matches_avx2() {
+        use std::arch::is_x86_feature_detected as has;
+        if !(super::super::simd::has_vnni512() && has!("avx512bw") && has!("avx2")) {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED avx512_coarse_matches_avx2: no AVX-512 VNNI on this CPU"
+            );
+            return;
+        }
+        let mut rng = Rng(5);
+        for nb in [1, 2, 7, 16] {
+            let data: [Vec<u8>; 4] = std::array::from_fn(|_| {
+                let mut row: Vec<u8> = (0..nb * HI).map(|_| rng.next() as u8).collect();
+                for blk in row.chunks_exact_mut(HI) {
+                    blk[1] &= 0x3b;
+                }
+                row
+            });
+            let rows: [&[u8]; 4] = std::array::from_fn(|i| data[i].as_slice());
+            let xs: Vec<Q8> = (0..TOKENS)
+                .map(|_| Q8::new(&vector(&mut rng, 32 * nb, 3.0)))
+                .collect();
+            for t in 1..=TOKENS {
+                // SAFETY: the features are detected above.
+                let (a, b) = unsafe {
+                    (
+                        x86::coarse_wide(rows, &xs[..t]),
+                        x86::coarse_avx2(rows, &xs[..t]),
+                    )
+                };
+                let bits =
+                    |v: &[[f32; 4]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&a), bits(&b), "nb={nb} tokens={t}");
+            }
+        }
     }
 }

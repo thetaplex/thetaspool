@@ -136,7 +136,7 @@ fn main() {
             if let Some(log) = a.flags.get("log").filter(|s| !s.is_empty()) {
                 thetaspool::service::redirect_log(Path::new(log)).unwrap_or_else(|e| die(e));
             }
-            let model = open_model(&p, &a, true).unwrap_or_else(|e| die(e));
+            let (model, tok) = open_model(&p, &a, true).unwrap_or_else(|e| die(e));
             // Default name: the GGUF's general.name, lower-cased with dashes.
             let default_name = model
                 .g
@@ -148,7 +148,7 @@ fn main() {
                 .replace(' ', "-");
             let name = a.get("alias", default_name);
             let bt = batch(&a, &model);
-            let engine = thetaspool::server::Engine::new(model, a.get("states", 4), bt, name)
+            let engine = thetaspool::server::Engine::new(model, tok, a.get("states", 4), bt, name)
                 .unwrap_or_else(|e| die(e));
             let mut engine = engine;
             engine.draft = if engine.model.mtp {
@@ -528,7 +528,10 @@ fn available_bytes() -> Option<u64> {
         Some(
             cgroups()
                 .filter_map(|d| {
-                    Some(cg_u64(&d, "memory.max")?.saturating_sub(cg_u64(&d, "memory.current")?))
+                    let max = cg_u64(&d, "memory.max")?;
+                    let used = cg_u64(&d, "memory.current")?;
+                    let stat = std::fs::read_to_string(d.join("memory.stat")).ok()?;
+                    Some(cgroup_free(max, used, &stat))
                 })
                 .fold(avail, u64::min),
         )
@@ -539,6 +542,19 @@ fn available_bytes() -> Option<u64> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     None
+}
+
+/// What a cgroup of limit `max` and use `used` can still give: its file
+/// pages that no one has locked count, as they do in `MemAvailable`.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_free(max: u64, used: u64, stat: &str) -> u64 {
+    let file: u64 = stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(k, _)| matches!(*k, "active_file" | "inactive_file"))
+        .filter_map(|(_, v)| v.parse::<u64>().ok())
+        .sum();
+    max.saturating_sub(used.saturating_sub(file))
 }
 
 /// This process's cgroup (v2) directory and each one above it: a limit on
@@ -618,7 +634,13 @@ fn peak_rss() -> Option<u64> {
 }
 
 /// `greedy`: the command picks top tokens, so a split head pays.
-fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
+fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<(Model, Tokenizer)> {
+    // Loaded here so that the default budget, set from the memory then free,
+    // counts it. On a thread of its own, beside the rest of the start.
+    let tok = {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || Tokenizer::from_gguf(&Gguf::open_header(&path)?))
+    };
     // A bare `--mtp`: the draft file next to the model's files.
     let mtp = match a.flags.get("mtp").map(String::as_str) {
         None => None,
@@ -693,6 +715,7 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
     // Reserve the device's maximum weight-cache allocation when sizing the
     // default expert budget, or the two budgets can overcommit system memory.
     let shared_gpu_budget = m.shared_gpu_memory_budget();
+    let tok = tok.join().expect("the tokenizer's thread")?;
     let budget = gb(
         a,
         trunk,
@@ -712,7 +735,7 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
     // the rest of the machine need it.
     if m.backend() == "cpu" && !a.has("budget-gb") {
         let free: Option<thetaspool::experts::FreeMemory> =
-            cfg!(windows).then(|| Box::new(available_bytes) as _);
+            cfg!(any(windows, target_os = "linux")).then(|| Box::new(available_bytes) as _);
         m.experts.adapt(free);
     }
     let total = m.experts.total_bytes();
@@ -763,7 +786,7 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<Model> {
             trunk_note
         );
     }
-    Ok(m)
+    Ok((m, tok))
 }
 
 /// Text to print from a generated reply. GPT-OSS normally emits Harmony
@@ -822,8 +845,7 @@ fn first_line(token: f64, text: Option<(f64, usize)>) -> String {
 
 fn run(path: &Path, a: &Args) {
     let t0 = Instant::now();
-    let model = open_model(path, a, true).unwrap_or_else(|e| die(e));
-    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let (model, tok) = open_model(path, a, true).unwrap_or_else(|e| die(e));
     let prompt = a
         .flags
         .get("p")
@@ -863,7 +885,16 @@ fn run(path: &Path, a: &Args) {
     for rep in 0..repeats {
         let s0 = model.experts.stats();
         let mut st = model.new_state();
+        let held_all = model.experts.holds_all();
         let need = model.admit(&mut st, ids.len(), ids.len() + n, batch(a, &model), 0);
+        if held_all && !model.experts.holds_all() {
+            eprintln!(
+                "this request needs {:.1} GB besides the experts: expert cache now {:.1} GB of {:.1} GB",
+                need as f64 / 1e9,
+                model.experts.budget() as f64 / 1e9,
+                model.experts.total_bytes() as f64 / 1e9
+            );
+        }
         if rep == 0
             && a.has("budget-gb")
             && let Some(free) = available_bytes()
@@ -1044,8 +1075,7 @@ fn run(path: &Path, a: &Args) {
 
 /// Print the top-10 next tokens after raw `TEXT`.
 fn next(path: &Path, a: &Args) {
-    let model = open_model(path, a, false).unwrap_or_else(|e| die(e));
-    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let (model, tok) = open_model(path, a, false).unwrap_or_else(|e| die(e));
     let ids = tok.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
     let mut st = model.new_state();
     let logits = prefill(&model, &mut st, &ids, a);
@@ -1066,8 +1096,7 @@ fn next(path: &Path, a: &Args) {
 /// Perplexity over consecutive `--ctx`-token chunks of a text file, scoring the
 /// second half of each chunk.
 fn perplexity(path: &Path, a: &Args) {
-    let model = open_model(path, a, false).unwrap_or_else(|e| die(e));
-    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let (model, tok) = open_model(path, a, false).unwrap_or_else(|e| die(e));
     let file: String = a.get("f", String::new());
     let text = std::fs::read_to_string(&file).unwrap_or_else(|e| die(format!("{file}: {e}")));
     let ids = tok.encode(&text).unwrap_or_else(|e| die(e));
@@ -1101,8 +1130,7 @@ fn perplexity(path: &Path, a: &Args) {
 /// Per layer: the sum of the hyper-connection state over all prompt tokens
 /// and token 0's first values.
 fn probe(path: &Path, a: &Args) {
-    let model = open_model(path, a, false).unwrap_or_else(|e| die(e));
-    let tok = Tokenizer::from_gguf(&model.g).unwrap_or_else(|e| die(e));
+    let (model, tok) = open_model(path, a, false).unwrap_or_else(|e| die(e));
     let ids = tok.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
     let mut st = model.new_state();
     let mut sums = vec![0f64; model.cfg.layers];
@@ -1217,6 +1245,43 @@ fn inspect(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cgroup_counts_its_file_pages_as_free() {
+        let stat = "anon 30\nfile 60\nactive_file 25\ninactive_file 15\nunevictable 20\n";
+        assert_eq!(cgroup_free(100, 90, stat), 50);
+    }
+
+    #[test]
+    fn a_model_near_the_ram_size_gives_up_experts_and_a_small_one_does_not() {
+        use thetaspool::budget::{FLOOR, Shape, Widths, limit};
+        const G: u64 = 1 << 30;
+        let widths = Widths {
+            residual: 2816,
+            qkv: 10240,
+            top_k: 8,
+            expert_ff: 704,
+            hidden: 2816,
+            shared_ff: 2112,
+            kept: 0,
+        };
+        assert_eq!(widths.batch_token_bytes(), 400_000);
+        let shape = Shape {
+            fixed: 0,
+            per_position: 450_000,
+            per_batch_token: widths.batch_token_bytes(),
+        };
+        // 1,400 prompt tokens and 500 more of reply: about 1.3 GB.
+        let need = shape.need(1900, 1400);
+        let avail = 14 * G;
+        let base = (available_expert_budget_gb(avail, 0, 0, margin_gb(false, false)) * 1e9) as u64;
+        // The experts that stay in RAM, out of `experts` bytes of them.
+        let held = |experts: u64| limit(base, need, u64::MAX, FLOOR).min(experts);
+        // 1 GB under the free memory: they fit at the start, not with the request.
+        assert!(avail - G <= base && held(avail - G) < avail - G);
+        assert_eq!(held(8 * G), 8 * G);
+        assert_eq!(held(40 * G), base - (need - thetaspool::budget::ALLOWANCE));
+    }
 
     #[test]
     fn decoding_what_is_new_gives_the_text_of_all() {

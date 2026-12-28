@@ -861,7 +861,7 @@ impl State {
                     v,
                     idx_raw,
                     idx_blocks,
-                } => (k.len() + v.len()) * 4 + f(idx_raw) + f(idx_blocks),
+                } => k.bytes() + v.bytes() + f(idx_raw) + f(idx_blocks),
             })
             .sum::<usize>()
             + match &self.mtp {
@@ -1078,6 +1078,44 @@ impl Model {
         self.experts.prefetch_all(|_| {});
     }
 
+    /// The rows that a CPU batch pass makes for each token.
+    fn widths(&self) -> budget::Widths {
+        let c = &self.cfg;
+        // The widest tensor of that name in any layer.
+        let inner = |name: &str| {
+            (0..c.layers)
+                .filter_map(|l| self.g.tensors.get(&format!("blk.{l}.{name}.weight")))
+                .map(|t| t.dims[0])
+                .max()
+                .unwrap_or(0)
+        };
+        let attention = (0..c.layers)
+            .map(|l| {
+                let (nkv, hd, _) = self.attn_shape(l);
+                (c.n_heads * hd + 2 * nkv * hd) as u64
+            })
+            .max()
+            .unwrap_or(0);
+        // A linear layer's queries, keys and values.
+        let linear = (2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv) as u64;
+        // Inkling keeps each block's input, and the looped passes a second set.
+        let blocks = c.inkling.map_or(0, |k| {
+            let looped = (k.loop_end - k.loop_start) / k.block + 1;
+            c.layers.div_ceil(k.block) + 1 + if k.passes > 1 { looped } else { 0 }
+        });
+        // EAGLE-3 keeps 3 streams and `g`.
+        let drafts = 4 * self.eagle.is_some() as usize;
+        budget::Widths {
+            residual: (c.hc * c.hidden) as u64,
+            qkv: attention.max(linear),
+            top_k: c.top_k as u64,
+            expert_ff: inner("ffn_down_exps"),
+            hidden: c.hidden as u64,
+            shared_ff: inner("ffn_down_shexp").max(inner("ffn_down")),
+            kept: ((blocks + drafts) * c.hidden) as u64,
+        }
+    }
+
     /// What a request takes besides the experts, by its length.
     pub fn memory_shape(&self) -> budget::Shape {
         let c = &self.cfg;
@@ -1098,9 +1136,7 @@ impl Model {
             // Keys and values, and the indexer's raw and pooled keys.
             per_position: kv as u64 * if self.full_kv() { 8 } else { 4 }
                 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
-            // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
-            // EAGLE-3 keeps 3 streams and `g` besides.
-            per_batch_token: (80 + 4 * self.eagle.is_some() as u64) * c.hidden as u64,
+            per_batch_token: self.widths().batch_token_bytes(),
         }
     }
 

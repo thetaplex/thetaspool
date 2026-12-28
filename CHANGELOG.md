@@ -13,20 +13,25 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- CPU prompts are faster on ARM64 when one or two query heads share a KV head, as in most Gemma 4 layers: about 9% for a 1,390-token Gemma 4 prompt (M3 Pro). The text does not change.
+- Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which takes a reply token from 55 to 53 ms and a prompt from 66 to 70 tok/s (M3 Pro, 6 pairs). The text does not change.
 - Inkling 2 Mini on the CPU is faster: prompt 21.9 to 43.8 tok/s and reply 8.7 to 11.5 tok/s (M3 Pro, mean of 3 runs, a 1,474-token prompt and a 512-token reply). The reply wording can differ from earlier versions.
 - Q5_K, Q4_1, Q5_1 and IQ4_XS weights use 8-bit activations, as the other quantised types do (ADR 44). Greedy text of models with Q5_K tensors (Inkling 2 Mini, Qwen4 Flash) can differ.
-- CPU prompts are faster on ARM64 when one or two query heads share a KV head, as in most Gemma 4 layers: about 9% for a 1,390-token Gemma 4 prompt (M3 Pro). The text does not change.
-- Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which was about 1 ms of each reply token (M3 Pro). The text does not change.
 - The CPU keeps attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). Metal and CUDA keep f32.
+- On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
+- A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
+- A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
 - CPU replies are faster: each thread takes neighbouring work first (ADR 47). The text does not change.
 - On machines with two kinds of core, CPU prompts use all physical cores and replies still use the performance cores. `--threads` sets both. GPU backends do not change (ADR 49).
 - gpt-oss on macOS uses the thread team for CPU replies, as other models do: 25.5 to 27.0 tok/s (M3 Pro, mean of 6 pairs). The text does not change (ADR 48).
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
+- x86-64 CPUs with AVX-512 use 512-bit kernels for the matrix products and attention. The text does not change. `THETASPOOL_SIMD=avx2` keeps the 256-bit ones (ADR 46).
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.
 - gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
 
 ### Fixed
 
+- A model that almost fills the RAM is no longer killed out of memory on Linux: the budget counts the tokenizer and all batch rows, an evicted expert is unlocked, and the cache gives way when free memory runs short (ADR 43).
 - `serve` with gpt-oss failed with "cannot perform a containment check on this value" when a chat had an assistant message with null `content`, as clients send after a tool call. It also failed on `content` given as a list of text parts.
 
 ## [0.2.0] - 2026-12-26

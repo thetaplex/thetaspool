@@ -241,11 +241,17 @@ fn thread_counts(flag: Option<usize>, reply: usize, cores: usize, cpu: bool) -> 
 fn start_threads(a: &Args, cpu: bool) {
     let flag = a.has("threads").then(|| a.get("threads", 0));
     let (pool, reply) = thread_counts(flag, performance_cores(), physical_cores(), cpu);
-    rayon::ThreadPoolBuilder::new()
+    let built = rayon::ThreadPoolBuilder::new()
         .num_threads(pool)
-        .build_global()
-        .unwrap_or_else(|e| die(e));
+        .build_global();
+    // Replies keep to their count whatever the pool's size is.
     thetaspool::team::set_reply(reply);
+    // Any rayon call starts a pool of the default size, and then this fails.
+    // The program still works: warn a user, stop a debug build.
+    if let Err(e) = built {
+        debug_assert!(false, "rayon was used before start_threads: {e}");
+        eprintln!("warning: keeping the thread pool as it is: {e}");
+    }
 }
 
 #[cfg(target_os = "macos")]

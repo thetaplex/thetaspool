@@ -19,7 +19,8 @@
 //   so that together they read the row's bytes in order, and add their sums at
 //   the end. With LANES 1 a thread reads a row by itself.
 // TILE 4: a thread takes 4 rows (or LANES threads do), and multiplies them with
-//   4 tokens as mat4 x mat4: a load of x serves 16 multiplications, not 4.
+//   4 tokens as mat4 x mat4: a load of x serves 16 multiplications, not 4. With
+//   one token a load of x serves 4 rows.
 //
 // The loops over tokens have a constant bound, so that drivers keep the sums in
 // registers; tokens past the last one repeat the first and are not written.
@@ -128,9 +129,9 @@ Run open_run(uint base, uint u) {
                bytes_from(y, uvec4(y.yzw, c[off]), sh));
 }
 
-vec4 weights(Run r, uint i) {
+vec4 raw(Run r, uint i) {
     uint v = i < 4u ? r.v0[i] : r.v1[i - 4u];
-    return r.d * vec4(ivec4(int(v)) << ivec4(24, 16, 8, 0) >> 24);
+    return vec4(ivec4(int(v)) << ivec4(24, 16, 8, 0) >> 24);
 }
 #elif defined(Q4_0) || defined(IQ4NL) || defined(MXFP4)
 // Byte j holds weight j in its low 4 bits and weight j + 16 above.
@@ -158,12 +159,12 @@ Run open_run(uint base, uint u) {
     return Run(d, bytes_from(x, uvec4(x.yzw, b[off]), (low & 3u) * 8u));
 }
 
-vec4 weights(Run r, uint i) {
+vec4 raw(Run r, uint i) {
     uvec4 n = (uvec4(r.v[i & 3u]) >> (uvec4(0u, 8u, 16u, 24u) + (i >> 2) * 4u)) & 15u;
 #if defined(Q4_0)
-    return r.d * (vec4(n) - 8.0);
+    return vec4(n) - 8.0;
 #else
-    return r.d * values(n);
+    return values(n);
 #endif
 }
 #elif defined(Q4K) || defined(Q5K)
@@ -224,7 +225,7 @@ Run open_run(uint base, uint u) {
     return r;
 }
 
-vec4 weights(Run r, uint i) {
+vec4 raw(Run r, uint i) {
     uint v = i < 4u ? r.v0[i] : r.v1[i - 4u];
     uvec4 n = (uvec4(v) >> (uvec4(0u, 8u, 16u, 24u) + r.sh)) & 15u;
 #if defined(Q5K)
@@ -232,10 +233,30 @@ vec4 weights(Run r, uint i) {
     uint high = i < 4u ? r.h0[i] : r.h1[i - 4u];
     n |= ((uvec4(high) >> (uvec4(0u, 8u, 16u, 24u) + r.j)) & 1u) << 4;
 #endif
-    return r.d * vec4(n) - r.dmin;
+    return vec4(n);
+}
+
+vec4 weights(Run r, uint i) {
+    return r.d * raw(r, i) - r.dmin;
+}
+
+// The run's part of a sum: `s` is raw weights times x, `x` the sum of x.
+float scaled(Run r, float s, vec4 x) {
+    return r.d * s - r.dmin * dot(x, vec4(1.0));
 }
 #else
 #error "define a weight type"
+#endif
+
+// The types with one scale a run and no minimum.
+#if !defined(Q4K) && !defined(Q5K)
+vec4 weights(Run r, uint i) {
+    return r.d * raw(r, i);
+}
+
+float scaled(Run r, float s, vec4 x) {
+    return r.d * s;
+}
 #endif
 
 // x of tokens a, b, c, d at columns 4i to 4i + 3 of run `u`, a token a column.
@@ -273,15 +294,46 @@ void main() {
         out_[i] = 0.0;
     }
 
-    if (TILE == 1u) {
+    // Rows past the last repeat it and are not written.
+    uvec4 bases = p.w_off + min(uvec4(row0) + uvec4(0u, 1u, 2u, 3u), uvec4(p.rows - 1u))
+                                * p.row_bytes;
+
+    // One token: the raw weights times x, and the scale once a run.
+    if (NT == 1u && TILE == 4u) {
+        vec4 sum = vec4(0.0);
+        for (uint u = lane; u < units; u += LANES) {
+            Run r0 = open_run(bases.x, u);
+            Run r1 = open_run(bases.y, u);
+            Run r2 = open_run(bases.z, u);
+            Run r3 = open_run(bases.w, u);
+            vec4 s = vec4(0.0);
+            vec4 xsum = vec4(0.0);
+            for (uint i = 0u; i < 8u; i++) {
+                vec4 x = m4[xs[0] + u * 8u + i];
+                xsum += x;
+                s += vec4(dot(raw(r0, i), x), dot(raw(r1, i), x),
+                          dot(raw(r2, i), x), dot(raw(r3, i), x));
+            }
+            sum += vec4(scaled(r0, s.x, xsum), scaled(r1, s.y, xsum),
+                        scaled(r2, s.z, xsum), scaled(r3, s.w, xsum));
+        }
+        for (uint r = 0u; r < 4u; r++) {
+            out_[r] = sum[r];
+        }
+    } else if (TILE == 1u) {
         uint base = p.w_off + row0 * p.row_bytes;
         if (NT == 1u) {
             float sum = 0.0;
             for (uint u = lane; u < units; u += LANES) {
                 Run run = open_run(base, u);
+                float s = 0.0;
+                vec4 xsum = vec4(0.0);
                 for (uint i = 0u; i < 8u; i++) {
-                    sum += dot(weights(run, i), m4[xs[0] + u * 8u + i]);
+                    vec4 x = m4[xs[0] + u * 8u + i];
+                    xsum += x;
+                    s += dot(raw(run, i), x);
                 }
+                sum += scaled(run, s, xsum);
             }
             out_[0] = sum;
         } else {
@@ -303,9 +355,6 @@ void main() {
             }
         }
     } else {
-        // Rows past the last repeat it and are not written.
-        uvec4 bases = p.w_off + min(uvec4(row0) + uvec4(0u, 1u, 2u, 3u), uvec4(p.rows - 1u))
-                                    * p.row_bytes;
         uvec4 xa = uvec4(xs[0], xs[1], xs[2], xs[3]);
         uvec4 xb = uvec4(xs[4], xs[5], xs[6], xs[7]);
         mat4 a = mat4(0.0); // a[t][r]: tokens 0 to 3

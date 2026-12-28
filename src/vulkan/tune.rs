@@ -117,8 +117,7 @@ impl Vulkan {
         (lanes, tile): (u32, u32),
         one: bool,
     ) -> Result<Kernel, String> {
-        // A tile takes 4 tokens at once, so it keeps all 8.
-        let nt = if one && tile == 1 { 1 } else { super::NT };
+        let nt = if one { 1 } else { super::NT };
         let spv = TYPES[type_].1;
         let pipeline = pipeline(&self.device, self.layout, spv, &[lanes, tile, nt as u32])?;
         Ok(Kernel {

@@ -26,10 +26,10 @@ tell which width is faster.
    weight rows, attention and the coarse pass of the split head. Q6_K, Q4_1,
    Q5_0, Q5_1 and IQ4_XS stay at 256 bits.
 2. At model load, each path that the model can use is timed at both widths, on
-   all threads at once, for a few ms in all. All 256-bit timings come first,
-   as a CPU keeps a lower clock for a while after 512-bit code. A kernel takes
-   512 bits when it is at least 5 % faster, else 256. A kernel that was not
-   timed runs at 256 bits.
+   all threads at once. That took 25 to 56 ms for gpt-oss-20b on four CPUs.
+   All 256-bit timings come first, as a CPU keeps a lower clock for a while
+   after 512-bit code. A kernel takes 512 bits when it is at least 5 % faster,
+   else 256. A kernel that was not timed runs at 256 bits.
    Where prompt and reply differ, each takes its faster width: the integer
    products are timed for one token (replies) and for four (prompts, and
    drafts of 2 to 4 tokens, which run the same kernel), and attention on f16
@@ -54,6 +54,10 @@ tell which width is faster.
   token and several apart: Q5_K was 4 % slower and 22 % faster (one token,
   batch) with all threads, and 18 % and 16 % faster with one.
 - Replies do not depend on the register width.
+- With gpt-oss-20b and a 1,302-token prompt, the timed choice was within about 1 %
+  of the better fixed width on an AMD Zen 5 (140 tok/s; 142 at 512 bits, 127
+  at 256), an Intel Granite Rapids (44.5; 43.9, 43.5) and an AMD Zen 4 (90.8;
+  82.9, 91.0). Means of the second pass of 3 alternating runs, 8 vCPUs.
 - Each 512-bit kernel is a second copy of its loop, and only a machine with
   AVX-512 runs its test.
 - The same machine can choose differently in two runs when the widths are

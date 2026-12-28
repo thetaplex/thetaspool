@@ -57,3 +57,11 @@ host-visible, which is a small window on a GPU without resizable BAR.
   still waits for the GPU several times. One submission a layer is the next
   step.
 - Integrated GPUs still leave one-token passes to the CPU, experts included.
+- On a Tesla T4, gpt-oss-20b with a 1,302-token prompt went from 13.8 to about
+  149 tok/s for the prompt and from 4.5 to 35 tok/s for the reply, once warm.
+- Known problem: on that T4 the first passes are slower (73 and 83 tok/s). The
+  GPU runs three or four layers in a row up to 20 times slower, for about 6 s,
+  once or twice in the first minute. The cause is not known.
+- Qwen4 gains less, as its attention, DeltaNet and hyper-connections run mostly
+  on the CPU and its experts (18 GB) do not fit a T4: 20 and 6.6 tok/s, against
+  10.7 and 3.2 on that machine's CPU.

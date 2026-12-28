@@ -13,7 +13,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
-- Vulkan runs the routed experts on the GPU, and keeps weights in the GPU's own memory: MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K (ADR 50). Trunk products and the attention of gpt-oss, Gemma 4 and Inkling run there too, with kernel shapes timed on first use. A discrete GPU is chosen before an integrated one. The default memory budget of a discrete GPU is now 9/10 of its free memory.
+- Vulkan runs the routed experts on the GPU, and keeps weights in the GPU's own memory: MXFP4, Q4_0, IQ4_NL, Q8_0, Q4_K and Q5_K (ADR 50). Trunk products and the attention of gpt-oss, Gemma 4 and Inkling run there too, with kernel shapes timed on first use. A discrete GPU is chosen before an integrated one. The default memory budget of a discrete GPU is now 9/10 of its free memory. On a Tesla T4, gpt-oss-20b reads a 1,302-token prompt at about 149 tok/s where it read 13.8, and replies at 35 tok/s where it did 4.5, once warm; the first prompts are slower.
 - CPU prompts are faster on ARM64 when one or two query heads share a KV head, as in most Gemma 4 layers: about 9% for a 1,390-token Gemma 4 prompt (M3 Pro). The text does not change.
 - Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which takes a reply token from 55 to 53 ms and a prompt from 66 to 70 tok/s (M3 Pro, 6 pairs). The text does not change.
 - Inkling 2 Mini on the CPU is faster: prompt 21.9 to 43.8 tok/s and reply 8.7 to 11.5 tok/s (M3 Pro, mean of 3 runs, a 1,474-token prompt and a 512-token reply). The reply wording can differ from earlier versions.
@@ -21,15 +21,15 @@ All notable changes are recorded here. The format follows
 - The CPU, Metal and CUDA keep attention keys and values as f16, as llama.cpp does, so attention state is half the size: for a 1,390-token Gemma 4 prompt and a 256-token reply on Metal, 370.6 MB where it was 741.2 MB (M3 Pro). The reply wording can differ from the f32 one (ADR 45).
 - With f16 keys and values, gpt-oss-20b on CUDA (Tesla T4, means of warm runs) reads a 1,302-token prompt at 723 tok/s where it read 719 and replies at 51.5 tok/s where it was 51.2, in 11.7 GB of graphics memory where it took 11.9. After a 6,514-token prompt: prompt 773 to 794 tok/s, reply 40.2 to 44.6 tok/s, attention state 653 to 326 MB.
 - gpt-oss prompts on CUDA run their MXFP4 expert products on larger tiles: 723 to 981 tok/s for the 1,302-token prompt and 794 to 1,100 tok/s for the 6,514-token one (Tesla T4). The text does not change.
-- On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time. Speed is not measured.
-- On x86-64, a prompt converts the f16 keys and values of one layer to f32 once, not once for every query, and the memory budget counts that copy. The text does not change. Speed not measured.
+- On x86-64 with AVX2 and F16C, attention with one or two query heads per KV head scores eight keys at a time, and reads f16 keys four at a time where it read them one at a time.
+- On x86-64, a prompt converts the f16 keys and values of one layer to f32 once, not once for every query, and the memory budget counts that copy. The text does not change. On an AMD Zen 3 without AVX-512, replies of this version are about 9% faster than before (7.3 to 7.9 tok/s, gpt-oss-20b, 888-token prompt) and prompts are equal.
 - A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
 - A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
 - CPU replies are faster: each thread takes neighbouring work first (ADR 47). The text does not change.
 - On machines with two kinds of core, CPU prompts use all physical cores and replies still use the performance cores. `--threads` sets both. GPU backends do not change (ADR 49).
 - gpt-oss on macOS uses the thread team for CPU replies, as other models do: 25.5 to 27.0 tok/s (M3 Pro, mean of 6 pairs). The text does not change (ADR 48).
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
-- x86-64 CPUs with AVX-512 use 512-bit kernels for the matrix products and attention where they are faster, timed when the model loads. The text does not change. `THETASPOOL_SIMD=avx2` or `avx512` sets the width (ADR 46).
+- x86-64 CPUs with AVX-512 use 512-bit kernels for the matrix products and attention where they are faster, timed when the model loads. The text does not change. `THETASPOOL_SIMD=avx2` or `avx512` sets the width (ADR 46). With the other CPU changes, gpt-oss-20b on an AMD Zen 5 reads a prompt at 140 tok/s where it read 123.
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.
 - gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).
 

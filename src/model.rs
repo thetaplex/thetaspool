@@ -10,6 +10,7 @@
 use crate::budget;
 use crate::experts::{ExpertCache, ExpertStore, Pending};
 use crate::gguf::{self, GgmlType, Gguf};
+use crate::kv::{Kv, KvRef};
 use crate::quant::{QMatrix, SplitHead};
 use crate::store::Store;
 use crate::team;
@@ -526,8 +527,8 @@ enum LayerState {
         ssm: Store,
     },
     Attn {
-        k: Store,
-        v: Store,
+        k: Kv,
+        v: Kv,
         idx_raw: Vec<Vec<f32>>,
         idx_blocks: Blocks,
     },
@@ -639,7 +640,15 @@ pub fn bench_attention(
         hd,
         scale: 1.0 / (hd as f32).sqrt(),
     };
-    attend::attend(heads, q, kc, vc, &keys, sinks, None)
+    attend::attend(
+        heads,
+        q,
+        KvRef::Full(kc),
+        KvRef::Full(vc),
+        &keys,
+        sinks,
+        None,
+    )
 }
 
 /// The expert part of one gpt-oss layer for the tokens `xs`, as a reply runs
@@ -805,10 +814,10 @@ struct Undo {
 }
 
 impl LayerState {
-    fn empty_attn() -> Self {
+    fn empty_attn(full: bool) -> Self {
         Self::Attn {
-            k: Store::default(),
-            v: Store::default(),
+            k: Kv::new(full),
+            v: Kv::new(full),
             idx_raw: vec![],
             idx_blocks: Blocks::default(),
         }
@@ -856,7 +865,7 @@ impl State {
             })
             .sum::<usize>()
             + match &self.mtp {
-                LayerState::Attn { k, v, .. } => (k.len() + v.len()) * 4,
+                LayerState::Attn { k, v, .. } => k.bytes() + v.bytes(),
                 LayerState::Linear { .. } => 0,
             };
         l + self.short.iter().map(|x| x.len() * 4).sum::<usize>()
@@ -892,6 +901,8 @@ pub struct Model {
     eagle: Option<eagle::Eagle>,
     /// `output.weight` in two planes, for the greedy pick on the CPU.
     split: Option<SplitHead>,
+    /// Set by [`Model::keep_f32_kv`].
+    f32_kv: bool,
     /// Expert reads ahead of the router (see `early.rs`).
     pub early: early::Early,
 }
@@ -1030,6 +1041,7 @@ impl Model {
             mtp: mtp.is_some(),
             eagle,
             split: None,
+            f32_kv: false,
         };
         // ponytail: the CUDA and Vulkan passes do not copy out the streams
         // EAGLE-3 reads without a wait at each tapped layer.
@@ -1084,7 +1096,8 @@ impl Model {
         budget::Shape {
             fixed: (linear * state as u64 + short as u64) * 4,
             // Keys and values, and the indexer's raw and pooled keys.
-            per_position: kv as u64 * 8 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
+            per_position: kv as u64 * if self.full_kv() { 8 } else { 4 }
+                + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
             // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
             // EAGLE-3 keeps 3 streams and `g` besides.
             per_batch_token: (80 + 4 * self.eagle.is_some() as u64) * c.hidden as u64,
@@ -1326,8 +1339,21 @@ impl Model {
             .collect()
     }
 
+    /// Keep f32 keys and values on the CPU too, so that a test can compare
+    /// with an f32 reference or with a GPU. Call before [`Self::new_state`].
+    #[doc(hidden)]
+    pub fn keep_f32_kv(&mut self) {
+        self.f32_kv = true;
+    }
+
+    /// Whether the caches of new states are f32.
+    fn full_kv(&self) -> bool {
+        self.f32_kv || matches!(self.backend(), "metal" | "cuda")
+    }
+
     pub fn new_state(&self) -> State {
         let c = &self.cfg;
+        let full = self.full_kv();
         let conv_dim = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let layers = (0..c.slots())
             .map(|l| {
@@ -1337,7 +1363,7 @@ impl Model {
                         ssm: Store::zeros(c.lin_nv * c.lin_dv * c.lin_dk),
                     }
                 } else {
-                    LayerState::empty_attn()
+                    LayerState::empty_attn(full)
                 }
             })
             .collect();
@@ -1359,7 +1385,7 @@ impl Model {
                     .flat_map(|_| widths.map(|w| vec![0.0; (k.conv_len - 1) * w]))
                     .collect()
             }),
-            mtp: LayerState::empty_attn(),
+            mtp: LayerState::empty_attn(full),
             tapped: vec![],
             pending: None,
             paired: None,
@@ -2288,8 +2314,8 @@ impl Model {
         layer: usize,
         xs: &[Vec<f32>],
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         idx_raw: &mut Vec<Vec<f32>>,
         idx_blocks: &mut Vec<Vec<f32>>,
     ) -> Vec<Vec<f32>> {
@@ -2379,7 +2405,7 @@ impl Model {
             scale: 1.0 / (hd as f32).sqrt(),
         };
         let q: Vec<&[f32]> = qs.iter().map(Vec::as_slice).collect();
-        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None, None);
+        let mut outs = attend::attend(heads, &q, kc.view(), vc.view(), &keys, None, None);
         for (out, gate) in outs.iter_mut().zip(&gates) {
             out.iter_mut()
                 .zip(gate)

@@ -7,6 +7,7 @@ pub mod cuda;
 pub mod experts;
 pub mod gguf;
 pub mod io;
+pub(crate) mod kv;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod pull;

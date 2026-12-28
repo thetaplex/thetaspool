@@ -6,6 +6,7 @@
 use super::ops::{Act, Attn, CpuOps, Ffn, Ops};
 use super::{Model, Yarn, route};
 use crate::cuda::{Cuda, DevBuf, Glu};
+use crate::kv::Kv;
 use crate::store::Store;
 use std::io;
 use std::sync::Arc;
@@ -150,8 +151,8 @@ impl Ops for CudaOps<'_> {
         q: &D,
         k: &D,
         v: &D,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         pos: usize,
         a: &Attn,
     ) -> D {
@@ -162,7 +163,7 @@ impl Ops for CudaOps<'_> {
         // when the CPU needs them, for example to take a snapshot.
         let [kp, vp] = [(kc, k), (vc, v)].map(|(cache, x)| {
             let (old, add) = (pos * x.n, x.t * x.n);
-            let base = cache.cuda_append(self.g, old, add);
+            let base = cache.full_mut().cuda_append(self.g, old, add);
             self.g.copy_d2d(base + 4 * old as u64, x.buf.ptr(), add * 4);
             base
         });

@@ -8,8 +8,8 @@
 use super::attend::{Heads, Keys, attend};
 use super::{Model, Route, Yarn, rms_norm, route, timed};
 use crate::experts::{Expert, Pending};
+use crate::kv::Kv;
 use crate::quant::QMatrix;
-use crate::store::Store;
 use crate::team;
 use rayon::prelude::*;
 use std::io;
@@ -112,8 +112,8 @@ pub(super) trait Ops {
         q: &Self::A,
         k: &Self::A,
         v: &Self::A,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         pos: usize,
         a: &Attn,
     ) -> Self::A;
@@ -497,8 +497,8 @@ impl Ops for CpuOps<'_> {
         q: &Self::A,
         k: &Self::A,
         v: &Self::A,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         pos: usize,
         a: &Attn,
     ) -> Self::A {
@@ -528,7 +528,15 @@ impl Ops for CpuOps<'_> {
             scale: a.scale,
         };
         let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
-        attend(heads, &q, kc, vc, &keys, sinks.as_deref(), None)
+        attend(
+            heads,
+            &q,
+            kc.view(),
+            vc.view(),
+            &keys,
+            sinks.as_deref(),
+            None,
+        )
     }
 
     fn moe(
@@ -1011,8 +1019,8 @@ mod gpu_ops {
             q: &G,
             k: &G,
             v: &G,
-            kc: &mut Store,
-            vc: &mut Store,
+            kc: &mut Kv,
+            vc: &mut Kv,
             pos: usize,
             a: &Attn,
         ) -> G {
@@ -1021,6 +1029,7 @@ mod gpu_ops {
             let (nkv, hd) = a.kv.unwrap_or((c.n_kv, c.head_dim));
             assert!(hd <= 512 && hd.is_multiple_of(4));
             let (t, kvdim) = (q.t, nkv * hd);
+            let (kc, vc) = (kc.full_mut(), vc.full_mut());
             kc.resize((pos + t) * kvdim);
             vc.resize((pos + t) * kvdim);
             let (kw, vw) = (kc.gpu(self.g), vc.gpu(self.g));

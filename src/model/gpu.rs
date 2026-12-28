@@ -5,6 +5,7 @@
 //! blocks. Sequence state (`Store`) is shared memory, so the GPU updates it in place.
 
 use super::*;
+use crate::kv::Kv;
 use crate::metal::{Batch, Buf, Epilogue, Glu, Gpu, Ref, Wrapped};
 
 /// State rows per simdgroup of `dn_rec` (`DN_R` in kernels.metal).
@@ -1553,11 +1554,12 @@ impl Model {
         x: &Buf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
     ) -> (Wrapped, Wrapped) {
         let kvdim = self.kvdim();
         let ks = self.gmm(g, b, &format!("{p}.attn_k.weight"), x, t);
+        let (kc, vc) = (kc.full_mut(), vc.full_mut());
         kc.resize((pos + t) * kvdim);
         vc.resize((pos + t) * kvdim);
         let (kw, vw) = (kc.gpu(g), vc.gpu(g));
@@ -1626,8 +1628,8 @@ impl Model {
         x: &Buf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         idx_raw: &mut Vec<Vec<f32>>,
         idx_blocks: &mut Vec<Vec<f32>>,
         deferred: &mut Option<Buf>,

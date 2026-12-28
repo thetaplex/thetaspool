@@ -561,7 +561,15 @@ impl Model {
         let zero = vec![0.0; c.n_heads];
         let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
         let mut a = timed("attention", || {
-            attend(heads, &q, kc, vc, &keys, Some(&zero), Some(&bias))
+            attend(
+                heads,
+                &q,
+                kc.view(),
+                vc.view(),
+                &keys,
+                Some(&zero),
+                Some(&bias),
+            )
         });
         for (a, g) in a.iter_mut().zip(&gate) {
             a.iter_mut().zip(g).for_each(|(a, &g)| *a *= sigmoid(g));

@@ -17,6 +17,7 @@ All notable changes are recorded here. The format follows
 - Gemma 4 on the CPU does its norms, GELU, RoPE and output softcap on all threads, which was about 1 ms of each reply token (M3 Pro). The text does not change.
 - Inkling 2 Mini on the CPU is faster: prompt 21.8 to 28.5 tok/s and reply 9.0 to 9.9 tok/s (M3 Pro, mean of 3 pairs of 512 tokens). Its attention and small matrix products cost less. Q5_K tensors, also in other models, are decoded with NEON on ARM64 and once per row in a batch. Text is unchanged.
 - Inkling 2 Mini attention on the CPU uses the shared attention code, so its prompt is faster: 28.4 to 36.0 tok/s (M3 Pro, one pair, a 1,474-token prompt). Scores are summed in another order, so the reply wording can differ.
+- The CPU keeps attention keys and values as f16, as llama.cpp does, so attention state is half the size. The reply wording can differ from the f32 one (ADR 45). Metal and CUDA keep f32.
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - Faster prompt processing on ARM64 CPUs: Qwen4 reads a 1,352-token prompt about 25 % faster on an M3 Pro. Models with 8-bit or 4-bit weights gain from the matrix products; the text does not change.
 - gpt-oss replies on CUDA are faster after longer prompts: 32.6 to 44.1 tok/s after a long prompt and 44.2 to 49.6 after a medium one (Tesla T4, ADR 42).

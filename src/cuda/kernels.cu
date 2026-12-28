@@ -440,6 +440,51 @@ __device__ __forceinline__ void qsub(const u8 *row, u32 s, Sub &o, const signed 
                 o.w[i + 4] = lut4(hi, lut);
             }
         }
+    } else if (TY == T_Q4_1) {
+        const u8 *b = row + 20 * s;
+        o.a = o.a2 = h2f(b);
+        o.b = -h2f(b + 2);
+        for (int i = 0; i < 4; i++) {
+            u32 q = ld2(b + 4 + 4 * i);
+            o.w[i] = q & 0x0F0F0F0F;
+            o.w[i + 4] = (q >> 4) & 0x0F0F0F0F;
+        }
+    } else if (TY == T_Q5_1) {
+        const u8 *b = row + 24 * s;
+        o.a = o.a2 = h2f(b);
+        o.b = -h2f(b + 2);
+        u32 qh = ld2(b + 4);
+        for (int i = 0; i < 4; i++) {
+            u32 q = ld2(b + 8 + 4 * i);
+            o.w[i] = (q & 0x0F0F0F0F) | bit4((qh >> (4 * i)) & 0xF);
+            o.w[i + 4] = ((q >> 4) & 0x0F0F0F0F) | bit4((qh >> (16 + 4 * i)) & 0xF);
+        }
+    } else if (TY == T_IQ4XS) {
+        const u8 *b = row + 136 * (s / 8);
+        u32 ib = s % 8;
+        u32 sh = b[2] | ((u32)b[3] << 8);
+        int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+        o.a = o.a2 = h2f(b) * (float)(ls - 32);
+        for (int i = 0; i < 4; i++) {
+            u32 q = ld2(b + 8 + 16 * ib + 4 * i);
+            o.w[i] = lut4(q & 0x0F0F0F0F, lut);
+            o.w[i + 4] = lut4((q >> 4) & 0x0F0F0F0F, lut);
+        }
+    } else if (TY == T_Q5K) {
+        const u8 *b = row + 176 * (s / 8);
+        u32 i = s % 8;
+        float d = h2f(b), sc, m;
+        scale_min_k4(i, b + 4, sc, m);
+        o.a = o.a2 = d * sc;
+        o.b = h2f(b + 2) * m;
+        // 32 nibbles of one half of a group of 64 weights, and their fifth
+        // bits, one a byte of `qh`.
+        const u8 *qs = b + 48 + 32 * (i / 2), *qh = b + 16;
+        for (int k = 0; k < 8; k++) {
+            u32 l = ld2(qs + 4 * k);
+            u32 nib = (i & 1) ? (l >> 4) & 0x0F0F0F0F : l & 0x0F0F0F0F;
+            o.w[k] = nib | (((ld2(qh + 4 * k) >> i) & 0x01010101) << 4);
+        }
     } else if (TY == T_Q5_0) {
         const u8 *b = row + 22 * s;
         o.a = o.a2 = h2f(b);
@@ -638,9 +683,11 @@ __device__ __forceinline__ void mmq_tile(const u8 *W, const u64 *wtab, const u32
                     mma8(w0, xw[q][8 * v + i][k], c0, c1);
                     mma8(w1, xw[q][8 * v + i][4 + k], c0, c1);
                     u32 u = 8 * v + 2 * k;
-                    // Only Q4_K has an offset (b * sum of x).
+                    // The types with a minimum (b * sum of x). Q4_K has its
+                    // own kernels.
                     float f0 = a * (float)c0, f1 = a * (float)c1;
-                    if (TY == T_Q4K) f0 -= b * xs1[q][u], f1 -= b * xs1[q][u + 1];
+                    if (TY == T_Q4_1 || TY == T_Q5_1 || TY == T_Q5K)
+                        f0 -= b * xs1[q][u], f1 -= b * xs1[q][u + 1];
                     part[g][v][0] = fmaf(xd1[q][u], f0, part[g][v][0]);
                     part[g][v][1] = fmaf(xd1[q][u + 1], f1, part[g][v][1]);
                 }
@@ -1228,6 +1275,10 @@ MMQ_T(mmq_q4_0, T_Q4_0)
 MMQ_T(mmq_q5_0, T_Q5_0)
 MMQ_T(mmq_iq4_nl, T_IQ4NL)
 MMQ_T(mmq_mxfp4, T_MXFP4)
+MMQ_T(mmq_q4_1, T_Q4_1)
+MMQ_T(mmq_q5_1, T_Q5_1)
+MMQ_T(mmq_iq4_xs, T_IQ4XS)
+MMQ_T(mmq_q5_k, T_Q5K)
 #endif
 
 #define MMQ_N(name, TY, N)                                                                      \
@@ -1246,6 +1297,10 @@ MMQ(mmq_q5_0, T_Q5_0)
 MMQ(mmq_iq4_nl, T_IQ4NL)
 MMQ(mmq_mxfp4, T_MXFP4)
 MMQ(mmq_q6_k, T_Q6K)
+MMQ(mmq_q4_1, T_Q4_1)
+MMQ(mmq_q5_1, T_Q5_1)
+MMQ(mmq_iq4_xs, T_IQ4XS)
+MMQ(mmq_q5_k, T_Q5K)
 
 // ---------- Q4_K integer kernels ----------
 // x has one scale per 256 values (quant_q8, coarse), so over a super-block of 8

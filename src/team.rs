@@ -11,6 +11,11 @@
 //! size are benched: parked, not spinning, and given no work until a job of a
 //! larger size calls them back.
 //!
+//! A job's indices go to its threads in contiguous shares, and a thread that
+//! runs out takes the back half of the largest share left. Neighbouring
+//! indices are then usually neighbouring memory, which the hardware prefetcher
+//! can follow, and a slow or late thread still gives its work away.
+//!
 //! One job at a time. `gate` packs an epoch, an OPEN bit and the number of
 //! workers inside. The caller writes the job while the gate is closed and empty,
 //! then opens it under a new epoch. A worker joins only an open gate, so the
@@ -35,18 +40,31 @@ const SPIN: Duration = Duration::from_micros(200);
 
 type Payload = Box<dyn Any + Send>;
 
+/// A thread's unclaimed indices `lo..hi` as [`pack`] holds them, on a cache
+/// line of its own. Only its thread takes from the front; others cut the back.
+#[repr(align(128))]
+struct Share(AtomicU64);
+
+/// `lo..hi`; `u32` halves, so a job has at most `u32::MAX` indices.
+fn pack(lo: u64, hi: u64) -> u64 {
+    hi << 32 | lo
+}
+
+fn unpack(range: u64) -> (u64, u64) {
+    (range & 0xFFFF_FFFF, range >> 32)
+}
+
 #[derive(Clone, Copy)]
 struct Job {
     /// The caller's closure with its lifetime erased; see [`Shared::run`].
     f: *const (dyn Fn(usize) + Sync),
-    n: usize,
 }
 
 struct Shared {
     gate: AtomicU64,
     job: UnsafeCell<Job>,
-    /// The next unclaimed index of the job.
-    next: AtomicUsize,
+    /// The job's unclaimed indices: the caller's share, then each worker's.
+    shares: Box<[Share]>,
     /// Held by the one caller whose job the team is running.
     caller: Mutex<()>,
     /// The first panic of a worker in the job.
@@ -92,10 +110,12 @@ fn team() -> &'static Team {
     static TEAM: OnceLock<Team> = OnceLock::new();
     TEAM.get_or_init(|| {
         let nothing: &'static (dyn Fn(usize) + Sync) = &|_| {};
+        // The caller works too.
+        let want = (rayon::current_num_threads().saturating_sub(1)).min(COUNT as usize);
         let shared: &'static Shared = Box::leak(Box::new(Shared {
             gate: AtomicU64::new(0),
-            job: UnsafeCell::new(Job { f: nothing, n: 0 }),
-            next: AtomicUsize::new(0),
+            job: UnsafeCell::new(Job { f: nothing }),
+            shares: (0..=want).map(|_| Share(AtomicU64::new(0))).collect(),
             caller: Mutex::new(()),
             panic: Mutex::new(None),
             sleepers: AtomicUsize::new(0),
@@ -104,8 +124,6 @@ fn team() -> &'static Team {
             limit: AtomicUsize::new(usize::MAX),
             bench: Condvar::new(),
         }));
-        // The caller works too.
-        let want = (rayon::current_num_threads().saturating_sub(1)).min(COUNT as usize);
         let workers = (0..want)
             .filter(|&i| {
                 std::thread::Builder::new()
@@ -177,7 +195,7 @@ pub fn engaged() -> bool {
 /// Nested calls, and calls while another thread's job runs, run inline.
 pub fn for_each(n: usize, f: &(dyn Fn(usize) + Sync)) {
     // One index runs inline, unmarked, so that work inside it can still spread.
-    if n <= 1 || IN_JOB.get() {
+    if n <= 1 || n > u32::MAX as usize || IN_JOB.get() {
         return (0..n).for_each(f);
     }
     let team = team();
@@ -216,9 +234,15 @@ pub fn for_each(n: usize, f: &(dyn Fn(usize) + Sync)) {
     // SAFETY: we hold `caller`, and the last job left the gate closed with no
     // worker inside (its `close` saw their departure with Acquire), so nothing
     // else touches `job` now.
-    unsafe { *s.job.get() = Job { f, n } };
+    unsafe { *s.job.get() = Job { f } };
     // Relaxed: published to workers by the gate store below.
-    s.next.store(0, Ordering::Relaxed);
+    let (n, threads) = (n as u64, limit as u64 + 1);
+    for (i, share) in s.shares.iter().enumerate() {
+        let i = (i as u64).min(threads);
+        let next = (i + 1).min(threads);
+        let range = pack(n * i / threads, n * next / threads);
+        share.0.store(range, Ordering::Relaxed);
+    }
     // Relaxed: the last writes of `gate` happen before this through `close`
     // and the `caller` lock.
     let epoch = (s.gate.load(Ordering::Relaxed) >> EPOCH_SHIFT) + 1;
@@ -241,7 +265,7 @@ pub fn for_each(n: usize, f: &(dyn Fn(usize) + Sync)) {
     {
         let _in = InJob::set();
         // SAFETY: the job is published and we are its caller.
-        unsafe { s.run() };
+        unsafe { s.run(0) };
     }
     std::mem::forget(close);
     let panic = s.close();
@@ -251,24 +275,70 @@ pub fn for_each(n: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 impl Shared {
-    /// Claim and run indices of the job until none are left.
+    /// As thread `me` (0: the caller), claim and run indices of the job until
+    /// none are left.
     ///
     /// # Safety
     /// The caller of the current job, or a worker inside the gate: then `job`
     /// is not being written and its closure is alive.
-    unsafe fn run(&self) {
+    unsafe fn run(&self, me: usize) {
         // SAFETY: by this function's contract.
-        let Job { f, n } = unsafe { *self.job.get() };
+        let Job { f } = unsafe { *self.job.get() };
         // SAFETY: likewise; the caller keeps the closure alive until it has
         // closed the gate and every worker has left.
         let f = unsafe { &*f };
+        let own = &self.shares[me].0;
         loop {
-            // Relaxed: only uniqueness matters, which any atomic add gives.
-            let i = self.next.fetch_add(1, Ordering::Relaxed);
-            if i >= n {
+            // Relaxed here and in `steal`: only that each index is claimed
+            // once matters, which the read-modify-writes of one atomic give.
+            let mut range = own.load(Ordering::Relaxed);
+            loop {
+                let (lo, hi) = unpack(range);
+                if lo >= hi {
+                    break;
+                }
+                let next = pack(lo + 1, hi);
+                match own.compare_exchange_weak(range, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        f(lo as usize);
+                        range = own.load(Ordering::Relaxed);
+                    }
+                    Err(now) => range = now,
+                }
+            }
+            if !self.steal(own) {
                 break;
             }
-            f(i);
+        }
+    }
+
+    /// Move the back half of the largest share to the empty share `own`:
+    /// false when every share is empty.
+    fn steal(&self, own: &AtomicU64) -> bool {
+        loop {
+            let left = |s: &&Share| {
+                let (lo, hi) = unpack(s.0.load(Ordering::Relaxed));
+                hi.saturating_sub(lo)
+            };
+            let Some(from) = self.shares.iter().max_by_key(left) else {
+                return false;
+            };
+            let range = from.0.load(Ordering::Relaxed);
+            let (lo, hi) = unpack(range);
+            if lo >= hi {
+                return false;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let kept = pack(lo, mid);
+            if from
+                .0
+                .compare_exchange(range, kept, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                // Nobody else writes an empty share.
+                own.store(pack(mid, hi), Ordering::Relaxed);
+                return true;
+            }
         }
     }
 
@@ -311,7 +381,7 @@ impl Shared {
             // the publish that the join above acquired.
             if me < self.limit.load(Ordering::Relaxed) {
                 // SAFETY: we are inside the gate until the decrement below.
-                if let Err(p) = catch_unwind(AssertUnwindSafe(|| unsafe { self.run() })) {
+                if let Err(p) = catch_unwind(AssertUnwindSafe(|| unsafe { self.run(me + 1) })) {
                     lock(&self.panic).get_or_insert(p);
                 }
             }
@@ -421,6 +491,23 @@ mod tests {
             ran[i].fetch_add(1, Ordering::Relaxed);
         });
         assert!(ran.iter().all(|r| r.load(Ordering::Relaxed) == 1), "n={n}");
+    }
+
+    /// One thread is stuck on its first index: the others take the rest of
+    /// its share.
+    #[test]
+    fn a_slow_thread_gives_its_share_away() {
+        let _team = enter();
+        for slow in [0usize, 63] {
+            let ran: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+            for_each(64, &|i| {
+                if i == slow {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                ran[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(ran.iter().all(|r| r.load(Ordering::Relaxed) == 1));
+        }
     }
 
     #[test]

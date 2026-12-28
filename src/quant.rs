@@ -82,7 +82,38 @@ fn e8m0_half(e: u8) -> f32 {
 /// Types with an integer dot path (weights times 8-bit quantised activations).
 pub fn int_path(ty: GgmlType) -> bool {
     use GgmlType::*;
-    matches!(ty, Q8_0 | Q4K | IQ4NL | Q4_0 | Q5_0 | MXFP4 | Q6K)
+    matches!(
+        ty,
+        Q8_0 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4NL | MXFP4 | IQ4XS | Q4K | Q5K | Q6K
+    )
+}
+
+/// The types whose integer weights are not negative and have a minimum to
+/// subtract per unit of activation sum.
+#[inline(always)]
+fn has_min(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4_1 | GgmlType::Q5_1) || k_super(ty).is_some()
+}
+
+/// The K types laid out in super-blocks of 256 weights: a super-block's bytes
+/// and where its low 4 bits start. Q5_K has the fifth bits before them.
+#[inline(always)]
+fn k_super(ty: GgmlType) -> Option<(usize, usize)> {
+    match ty {
+        GgmlType::Q4K => Some((144, 16)),
+        GgmlType::Q5K => Some((176, 48)),
+        _ => None,
+    }
+}
+
+/// Set the fifth bit of the 64 weights of Q5_K group `k` (of 4): bit `2k` of
+/// `qh[l]` for `lo[l]`, bit `2k + 1` for `hi[l]`.
+#[inline(always)]
+fn fifth_bits(qh: &[u8], k: usize, lo: &mut [i8; 32], hi: &mut [i8; 32]) {
+    for ((lo, hi), &q) in lo.iter_mut().zip(hi.iter_mut()).zip(&qh[..32]) {
+        *lo |= (((q >> (2 * k)) & 1) << 4) as i8;
+        *hi |= (((q >> (2 * k + 1)) & 1) << 4) as i8;
+    }
 }
 
 /// The 32 signed weights of a 32-element block of a small block type.
@@ -90,6 +121,11 @@ pub fn int_path(ty: GgmlType) -> bool {
 fn unpack32(ty: GgmlType, blk: &[u8], w: &mut [i8; 32]) {
     // NEON: 16 nibbles at once through a table lookup (codebook types) or a
     // subtract (Q4_0).
+    #[cfg(target_arch = "aarch64")]
+    if ty == GgmlType::Q5_0 {
+        // SAFETY: NEON is baseline.
+        return unsafe { unpack_q5_0_neon(blk, w) };
+    }
     #[cfg(target_arch = "aarch64")]
     if let Some((tab, o)) = match ty {
         GgmlType::IQ4NL => Some((Some(&KVALUES_IQ4NL), 2)),
@@ -150,6 +186,34 @@ fn unpack32(ty: GgmlType, blk: &[u8], w: &mut [i8; 32]) {
             }
         }
         t => unreachable!("{t:?}"),
+    }
+}
+
+/// [`unpack32`] of Q5_0, whose fifth bits are one `u32` ahead of the low four.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn unpack_q5_0_neon(blk: &[u8], w: &mut [i8; 32]) {
+    use std::arch::aarch64::*;
+    // Byte `i` keeps bit `i % 8` of the byte of `qh` that `FROM` names.
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    const FROM: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+    let blk = &blk[..22];
+    let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+    // SAFETY: the 16 bytes from 6 are inside `blk`; `w` is 32 bytes.
+    unsafe {
+        let q = vld1q_u8(blk.as_ptr().add(6));
+        let qh = vreinterpretq_u8_u32(vdupq_n_u32(qh));
+        let (bits, from) = (vld1q_u8(BITS.as_ptr()), vld1q_u8(FROM.as_ptr()));
+        let halves = [
+            (vandq_u8(q, vdupq_n_u8(0xF)), from),
+            (vshrq_n_u8(q, 4), vaddq_u8(from, vdupq_n_u8(2))),
+        ];
+        for (i, (low, from)) in halves.into_iter().enumerate() {
+            let high = vtstq_u8(vqtbl1q_u8(qh, from), bits);
+            let v = vorrq_u8(low, vandq_u8(high, vdupq_n_u8(16)));
+            let v = vsubq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(16));
+            vst1q_s8(w.as_mut_ptr().add(16 * i), v);
+        }
     }
 }
 
@@ -246,10 +310,24 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
-        #[cfg(target_arch = "aarch64")]
-        Q5K => q5k_neon(b, y),
-        #[cfg(not(target_arch = "aarch64"))]
-        Q5K => q5k_scalar(b, y),
+        Q5K => {
+            let (d, dmin) = (f16(b, 0), f16(b, 2));
+            let sc = &b[4..16];
+            let qh = &b[16..48];
+            let qs = &b[48..176];
+            for k in 0..4 {
+                let (s1, m1) = scale_min_k4(2 * k, sc);
+                let (s2, m2) = scale_min_k4(2 * k + 1, sc);
+                let (u1, u2) = (1u8 << (2 * k), 2u8 << (2 * k));
+                let q = &qs[32 * k..32 * (k + 1)];
+                for l in 0..32 {
+                    let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+                    let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+                    y[64 * k + l] = d * s1 * ((q[l] & 0xF) + h1) as f32 - dmin * m1;
+                    y[64 * k + 32 + l] = d * s2 * ((q[l] >> 4) + h2) as f32 - dmin * m2;
+                }
+            }
+        }
         Q6K => {
             let d = f16(b, 208);
             for n in 0..2 {
@@ -271,72 +349,6 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
         t => panic!("dequantisation of {t:?} is not implemented"),
-    }
-}
-
-/// One Q5_K super-block (256 values): the portable decoder.
-#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
-fn q5k_scalar(b: &[u8], y: &mut [f32]) {
-    let (d, dmin) = (f16(b, 0), f16(b, 2));
-    let sc = &b[4..16];
-    let qh = &b[16..48];
-    let qs = &b[48..176];
-    for k in 0..4 {
-        let (s1, m1) = scale_min_k4(2 * k, sc);
-        let (s2, m2) = scale_min_k4(2 * k + 1, sc);
-        let (u1, u2) = (1u8 << (2 * k), 2u8 << (2 * k));
-        let q = &qs[32 * k..32 * (k + 1)];
-        for l in 0..32 {
-            let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
-            let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
-            y[64 * k + l] = d * s1 * ((q[l] & 0xF) + h1) as f32 - dmin * m1;
-            y[64 * k + 32 + l] = d * s2 * ((q[l] >> 4) + h2) as f32 - dmin * m2;
-        }
-    }
-}
-
-/// [`q5k_scalar`] 16 values at a time, with the same rounding.
-#[cfg(target_arch = "aarch64")]
-fn q5k_neon(b: &[u8], y: &mut [f32]) {
-    use std::arch::aarch64::*;
-    let (d, dmin) = (f16(b, 0), f16(b, 2));
-    let (b, y) = (&b[..176], &mut y[..256]);
-    let sc = &b[4..16];
-    // SAFETY: NEON is baseline; loads stay inside `b` (176 bytes) and stores
-    // inside `y` (256 values), both checked above.
-    unsafe {
-        for k in 0..4 {
-            for half in 0..2 {
-                let (s, m) = scale_min_k4(2 * k + half, sc);
-                let (scale, min) = (vdupq_n_f32(d * s), vdupq_n_f32(dmin * m));
-                let bit = vdupq_n_u8(1 << (2 * k + half));
-                for at in [0, 16] {
-                    let q = vld1q_u8(b.as_ptr().add(48 + 32 * k + at));
-                    let low = if half == 0 {
-                        vandq_u8(q, vdupq_n_u8(0xF))
-                    } else {
-                        vshrq_n_u8(q, 4)
-                    };
-                    let high = vtstq_u8(vld1q_u8(b.as_ptr().add(16 + at)), bit);
-                    let v = vorrq_u8(low, vandq_u8(high, vdupq_n_u8(16)));
-                    let (a, c) = (vmovl_u8(vget_low_u8(v)), vmovl_high_u8(v));
-                    let out = y.as_mut_ptr().add(64 * k + 32 * half + at);
-                    for (i, w) in [
-                        vmovl_u16(vget_low_u16(a)),
-                        vmovl_high_u16(a),
-                        vmovl_u16(vget_low_u16(c)),
-                        vmovl_high_u16(c),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        // Not fused, as the portable code.
-                        let w = vsubq_f32(vmulq_f32(scale, vcvtq_f32_u32(w)), min);
-                        vst1q_f32(out.add(4 * i), w);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -717,12 +729,12 @@ impl<'a> QMatrix<'a> {
         }
     }
 
-    /// A quantised type with no integer path (such as Q5_K): dequantise each
-    /// row once for all of `xs` and take 4 rows together, with the sums of
+    /// F16, which has no kernel of its own: dequantise each row once for all
+    /// of `xs` and take 4 rows together, with the sums of
     /// [`Self::row_dot`]. False, and nothing done, for other matrices.
     fn block_rows(&self, r0: usize, xs: &[impl AsRef<[f32]>], out: &mut [f32]) -> bool {
         let cols = self.cols;
-        if matches!(self.ty, GgmlType::F32 | GgmlType::BF16) || !cols.is_multiple_of(8) {
+        if self.ty != GgmlType::F16 || !cols.is_multiple_of(8) {
             return false;
         }
         let n = out.len() / xs.len();
@@ -1022,7 +1034,7 @@ fn fdot_lanes(acc: &mut [f32; 8], a: &[f32], b: &[f32]) -> f32 {
 /// Block `b` (32 weights) of a row of an integer-path type: unpacks the
 /// weights into `w` and returns their scale, the integer scale of each half
 /// (Q6K; otherwise 1) and the minimum to subtract per unit of activation
-/// sum (Q4K; otherwise 0). The block's dot with `x` is
+/// sum (see [`has_min`]; otherwise 0). The block's dot with `x` is
 /// `d * (h0 * w[..16].x[..16] + h1 * w[16..].x[16..]) - min * sum(x)`.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 #[inline(always)]
@@ -1043,12 +1055,18 @@ fn block32_k<K: Kern>(
             w.copy_from_slice(i8s(blk[2..34].try_into().unwrap()));
             (K::f16(blk, 0), [1, 1], 0.0)
         }
-        GgmlType::Q4K => {
-            let blk = &row[144 * (b / 8)..144 * (b / 8 + 1)];
+        GgmlType::Q4K | GgmlType::Q5K => {
+            let (bytes, at) = k_super(ty).expect("a K type");
+            let blk = &row[bytes * (b / 8)..bytes * (b / 8 + 1)];
             let (k, half) = ((b % 8) / 2, b % 2);
-            let q: &[u8; 32] = blk[16 + 32 * k..16 + 32 * (k + 1)].try_into().unwrap();
+            let q: &[u8; 32] = blk[at + 32 * k..at + 32 * (k + 1)].try_into().unwrap();
             for (o, &v) in w.iter_mut().zip(q) {
                 *o = ((v >> (4 * half)) & 0xF) as i8;
+            }
+            if ty == GgmlType::Q5K {
+                for (o, &h) in w.iter_mut().zip(&blk[16..48]) {
+                    *o |= (((h >> (2 * k + half)) & 1) << 4) as i8;
+                }
             }
             let (s, mn) = scale_min_k4(b % 8, &blk[4..16]);
             (K::f16(blk, 0) * s, [1, 1], K::f16(blk, 2) * mn)
@@ -1072,6 +1090,27 @@ fn block32_k<K: Kern>(
                 [sc[2 * k] as i8 as i32, sc[2 * k + 1] as i8 as i32],
                 0.0,
             )
+        }
+        // As Q4_0 and Q5_0 after their minimum, with the codes not centred.
+        GgmlType::Q4_1 | GgmlType::Q5_1 => {
+            let (bytes, plain, centre) = match ty {
+                GgmlType::Q4_1 => (20, GgmlType::Q4_0, 8),
+                _ => (24, GgmlType::Q5_0, 16),
+            };
+            let blk = &row[bytes * b..bytes * (b + 1)];
+            K::unpack32(plain, &blk[2..], w);
+            w.iter_mut().for_each(|v| *v += centre);
+            (K::f16(blk, 0), [1, 1], -K::f16(blk, 2))
+        }
+        // IQ4_NL codes in a super-block of 8 blocks, a 6-bit scale each.
+        GgmlType::IQ4XS => {
+            let blk = &row[136 * (b / 8)..136 * (b / 8 + 1)];
+            let i = b % 8;
+            let high = u16::from_le_bytes([blk[2], blk[3]]) >> (2 * i);
+            let ls = ((blk[4 + i / 2] >> (4 * (i % 2))) & 0xF) as i32 | ((high & 3) as i32) << 4;
+            // `unpack32` skips 2 bytes before the codes.
+            K::unpack32(GgmlType::IQ4NL, &blk[6 + 16 * i..][..18], w);
+            (K::f16(blk, 0) * (ls - 32) as f32, [1, 1], 0.0)
         }
         t => {
             let bb = t.block().unwrap().1;
@@ -1170,7 +1209,7 @@ fn rows4<K: Kern, const N: usize>(
         out
     }
     /// Add block `b` of the 4 rows, unpacked into `w` with scales `dw`, half
-    /// scales `h` (Q6K) and minimums `mw` (Q4K), into `acc` and `mins`.
+    /// scales `h` (Q6K) and minimums `mw` ([`has_min`]), into `acc` and `mins`.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn add<K: Kern, const N: usize>(
@@ -1190,7 +1229,7 @@ fn rows4<K: Kern, const N: usize>(
                     K::dot_halves(&w[2], xq, h[2][0], h[2][1]),
                     K::dot_halves(&w[3], xq, h[3][0], h[3][1]),
                 ]
-            } else if ty == GgmlType::Q4K {
+            } else if has_min(ty) {
                 [
                     K::dot_u8(&w[0], xq),
                     K::dot_u8(&w[1], xq),
@@ -1208,7 +1247,7 @@ fn rows4<K: Kern, const N: usize>(
             // SAFETY: b < nb, checked by the caller.
             *a = K::fma(*a, i, dw, unsafe { *x.d.get_unchecked(b) });
         }
-        if ty == GgmlType::Q4K {
+        if has_min(ty) {
             for (mn, x) in mins.iter_mut().zip(xs) {
                 // SAFETY: as above.
                 let sx = unsafe { *x.d.get_unchecked(b) * *x.s.get_unchecked(b) as f32 };
@@ -1237,16 +1276,12 @@ fn rows4<K: Kern, const N: usize>(
     // Even and odd blocks add into separate sums, so consecutive blocks do
     // not wait on each other's adds.
     let (mut a0, mut a1) = ([K::zero(); N], [K::zero(); N]);
-    if ty == GgmlType::Q4K {
+    if let Some((bytes, at)) = k_super(ty) {
         // Scales decoded once per super-block, as `block32` computes them.
         let h = [[1; 2]; 4];
         for sb in 0..nb / 8 {
-            let blks = [
-                &w_rows[0][144 * sb..144 * (sb + 1)],
-                &w_rows[1][144 * sb..144 * (sb + 1)],
-                &w_rows[2][144 * sb..144 * (sb + 1)],
-                &w_rows[3][144 * sb..144 * (sb + 1)],
-            ];
+            let blks: [&[u8]; 4] =
+                std::array::from_fn(|i| &w_rows[i][bytes * sb..bytes * (sb + 1)]);
             let (mut dw, mut mw) = ([[0.0f32; 4]; 8], [[0.0f32; 4]; 8]);
             for i in 0..4 {
                 let (d, dmin) = (K::f16(blks[i], 0), K::f16(blks[i], 2));
@@ -1259,10 +1294,13 @@ fn rows4<K: Kern, const N: usize>(
                 let (mut lo, mut hi) = ([[0i8; 32]; 4], [[0i8; 32]; 4]);
                 for i in 0..4 {
                     K::unpack_q4k_64(
-                        &blks[i][16 + 32 * k..16 + 32 * (k + 1)],
+                        &blks[i][at + 32 * k..at + 32 * (k + 1)],
                         &mut lo[i],
                         &mut hi[i],
                     );
+                    if ty == GgmlType::Q5K {
+                        fifth_bits(&blks[i][16..48], k, &mut lo[i], &mut hi[i]);
+                    }
                 }
                 let b = sb * 8 + 2 * k;
                 add::<K, N>(
@@ -1347,7 +1385,7 @@ fn rows4<K: Kern, const N: usize>(
     finish_all::<K, N>(&a0, &a1, &mins)
 }
 
-/// Four rows' unpacked block: weights, scales, Q6K half scales, Q4K minimums.
+/// Four rows' unpacked block: weights, scales, Q6K half scales, minimums.
 type Unpacked4<'a> = (
     &'a [[i8; 32]; 4],
     &'a [f32; 4],
@@ -1405,6 +1443,10 @@ fn rows_q8_typed<K: Kern>(m: &QMatrix, r0: usize, xs: &[Q8], out: &mut [f32]) {
         MXFP4 => rows_q8_body::<K>(m, MXFP4, r0, xs, out),
         Q4_0 => rows_q8_body::<K>(m, Q4_0, r0, xs, out),
         Q5_0 => rows_q8_body::<K>(m, Q5_0, r0, xs, out),
+        Q4_1 => rows_q8_body::<K>(m, Q4_1, r0, xs, out),
+        Q5_1 => rows_q8_body::<K>(m, Q5_1, r0, xs, out),
+        IQ4XS => rows_q8_body::<K>(m, IQ4XS, r0, xs, out),
+        Q5K => rows_q8_body::<K>(m, Q5K, r0, xs, out),
         t => unreachable!("{t:?}"),
     }
 }
@@ -1709,15 +1751,16 @@ mod simd {
             }
         }
 
-        /// Four Q4K rows against one token, keeping unpack and dot products in
+        /// Four Q4K or (`FIVE`) Q5_K rows against one token, keeping unpack and dot products in
         /// NEON registers. Matches `rows4::<Dotprod, 1>` bit for bit.
         #[inline(always)]
-        pub fn rows4_n1_q4k(m: &QMatrix, rows: [usize; 4], x: &Q8) -> [f32; 4] {
+        pub fn rows4_n1_k<const FIVE: bool>(m: &QMatrix, rows: [usize; 4], x: &Q8) -> [f32; 4] {
             let nb = m.cols / 32;
             let nsb = m.cols / 256;
             let rb = m.row_bytes();
+            let (bytes, at) = if FIVE { (176, 48) } else { (144, 16) };
             assert_eq!(nb, nsb * 8);
-            assert_eq!(rb, nsb * 144);
+            assert_eq!(rb, nsb * bytes);
             assert!(x.q.len() >= 32 * nb && x.d.len() >= nb && x.s.len() >= nb);
             let w_rows = [0, 1, 2, 3].map(|i| &m.data[rows[i] * rb..(rows[i] + 1) * rb]);
             let xq = x.q.as_ptr();
@@ -1731,22 +1774,36 @@ mod simd {
                 z0: int32x4_t,
                 x0: (int8x16_t, int8x16_t),
                 x1: (int8x16_t, int8x16_t),
+                // Q5_K: the fifth bits of these weights, and which bit is
+                // the low nibbles'.
+                qh: Option<(*const u8, usize)>,
             ) -> (int32x4_t, int32x4_t) {
                 // SAFETY: caller guarantees `q` has 32 readable bytes and `dotprod` is enabled.
                 unsafe {
                     let q0 = vld1q_u8(q);
                     let q1 = vld1q_u8(q.add(16));
-                    let lo0 = vreinterpretq_s8_u8(vandq_u8(q0, mask));
-                    let lo1 = vreinterpretq_s8_u8(vandq_u8(q1, mask));
-                    let hi0 = vreinterpretq_s8_u8(vshrq_n_u8(q0, 4));
-                    let hi1 = vreinterpretq_s8_u8(vshrq_n_u8(q1, 4));
+                    let (mut lo0, mut lo1) = (vandq_u8(q0, mask), vandq_u8(q1, mask));
+                    let (mut hi0, mut hi1) = (vshrq_n_u8(q0, 4), vshrq_n_u8(q1, 4));
+                    if let Some((qh, bit)) = qh {
+                        let (h0, h1) = (vld1q_u8(qh), vld1q_u8(qh.add(16)));
+                        let fifth = |h: uint8x16_t, bit: usize| {
+                            vandq_u8(vtstq_u8(h, vdupq_n_u8(1 << bit)), vdupq_n_u8(16))
+                        };
+                        (lo0, lo1) = (vorrq_u8(lo0, fifth(h0, bit)), vorrq_u8(lo1, fifth(h1, bit)));
+                        (hi0, hi1) = (
+                            vorrq_u8(hi0, fifth(h0, bit + 1)),
+                            vorrq_u8(hi1, fifth(h1, bit + 1)),
+                        );
+                    }
+                    let (lo0, lo1) = (vreinterpretq_s8_u8(lo0), vreinterpretq_s8_u8(lo1));
+                    let (hi0, hi1) = (vreinterpretq_s8_u8(hi0), vreinterpretq_s8_u8(hi1));
                     let d0 = vdotq_s32(vdotq_s32(z0, lo0, x0.0), lo1, x0.1);
                     let d1 = vdotq_s32(vdotq_s32(z0, hi0, x1.0), hi1, x1.1);
                     (d0, d1)
                 }
             }
 
-            // SAFETY: `w_rows` hold `nsb * 144` bytes each, `xq` holds `nb * 32`
+            // SAFETY: `w_rows` hold `nsb * bytes` each, `xq` holds `nb * 32`
             // bytes, `xd` and `xs` hold `nb` entries; inlined only into `rows_dotprod`.
             unsafe {
                 let mask = vdupq_n_u8(0x0f);
@@ -1754,7 +1811,7 @@ mod simd {
                 let (mut a0, mut a1, mut mins) =
                     (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
                 for sb in 0..nsb {
-                    let blk = |i: usize| &w_rows[i][144 * sb..144 * (sb + 1)];
+                    let blk = |i: usize| &w_rows[i][bytes * sb..bytes * (sb + 1)];
                     let (mut dw, mut mw) = ([[0.0f32; 4]; 8], [[0.0f32; 4]; 8]);
                     for i in 0..4 {
                         let row = blk(i);
@@ -1766,10 +1823,10 @@ mod simd {
                         }
                     }
                     let qs = [
-                        blk(0).as_ptr().add(16),
-                        blk(1).as_ptr().add(16),
-                        blk(2).as_ptr().add(16),
-                        blk(3).as_ptr().add(16),
+                        blk(0).as_ptr().add(at),
+                        blk(1).as_ptr().add(at),
+                        blk(2).as_ptr().add(at),
+                        blk(3).as_ptr().add(at),
                     ];
                     for k in 0..4 {
                         let b = 8 * sb + 2 * k;
@@ -1779,10 +1836,11 @@ mod simd {
                             vld1q_s8(xq.add(32 * (b + 1) + 16)),
                         );
                         let q_off = 32 * k;
-                        let (i0, j0) = dot_row(qs[0].add(q_off), mask, z0, x0, x1);
-                        let (i1, j1) = dot_row(qs[1].add(q_off), mask, z0, x0, x1);
-                        let (i2, j2) = dot_row(qs[2].add(q_off), mask, z0, x0, x1);
-                        let (i3, j3) = dot_row(qs[3].add(q_off), mask, z0, x0, x1);
+                        let qh = |i: usize| FIVE.then(|| (blk(i)[16..48].as_ptr(), 2 * k));
+                        let (i0, j0) = dot_row(qs[0].add(q_off), mask, z0, x0, x1, qh(0));
+                        let (i1, j1) = dot_row(qs[1].add(q_off), mask, z0, x0, x1, qh(1));
+                        let (i2, j2) = dot_row(qs[2].add(q_off), mask, z0, x0, x1, qh(2));
+                        let (i3, j3) = dot_row(qs[3].add(q_off), mask, z0, x0, x1, qh(3));
 
                         let s0 = vpaddq_s32(vpaddq_s32(i0, i1), vpaddq_s32(i2, i3));
                         let dx0 = *xd.add(b);
@@ -1811,7 +1869,8 @@ mod simd {
     #[target_feature(enable = "neon,dotprod")]
     pub(super) unsafe fn rows_dotprod(m: &QMatrix, r0: usize, xs: &[Q8], y: &mut [f32]) {
         use super::GgmlType;
-        if xs.len() == 1 && matches!(m.ty, GgmlType::MXFP4 | GgmlType::Q8_0 | GgmlType::Q4K) {
+        use GgmlType::{MXFP4, Q4K, Q5K, Q8_0};
+        if xs.len() == 1 && matches!(m.ty, MXFP4 | Q8_0 | Q4K | Q5K) {
             let n = y.len();
             let x = &xs[0];
             match m.ty {
@@ -1836,7 +1895,16 @@ mod simd {
                 GgmlType::Q4K => {
                     for k in (0..n).step_by(4) {
                         let rows = std::array::from_fn(|i| r0 + (k + i).min(n - 1));
-                        let v = neon::rows4_n1_q4k(m, rows, x);
+                        let v = neon::rows4_n1_k::<false>(m, rows, x);
+                        for (i, v) in v.into_iter().enumerate().take(n - k) {
+                            y[k + i] = v;
+                        }
+                    }
+                }
+                GgmlType::Q5K => {
+                    for k in (0..n).step_by(4) {
+                        let rows = std::array::from_fn(|i| r0 + (k + i).min(n - 1));
+                        let v = neon::rows4_n1_k::<true>(m, rows, x);
                         for (i, v) in v.into_iter().enumerate().take(n - k) {
                             y[k + i] = v;
                         }
@@ -2303,15 +2371,16 @@ mod simd {
             }
         }
 
-        /// Four Q4K rows against one token, keeping unpack and unsigned-weight
+        /// Four Q4K or (`FIVE`) Q5_K rows against one token, keeping unpack and unsigned-weight
         /// dot products in registers. Matches `rows4::<X86<D>, 1>` bit for bit.
         #[inline(always)]
-        fn rows4_n1_q4k<D: Dot>(m: &QMatrix, rows: [usize; 4], x: &Q8) -> [f32; 4] {
+        fn rows4_n1_k<D: Dot, const FIVE: bool>(m: &QMatrix, rows: [usize; 4], x: &Q8) -> [f32; 4] {
             let nb = m.cols / 32;
             let nsb = m.cols / 256;
             let rb = m.row_bytes();
             assert_eq!(nb, nsb * 8);
-            assert_eq!(rb, nsb * 144);
+            let (bytes, at) = if FIVE { (176, 48) } else { (144, 16) };
+            assert_eq!(rb, nsb * bytes);
             assert!(x.q.len() >= 32 * nb && x.d.len() >= nb && x.s.len() >= nb);
             let w_rows = [
                 &m.data[rows[0] * rb..(rows[0] + 1) * rb],
@@ -2329,11 +2398,24 @@ mod simd {
                 mask: __m256i,
                 vx0: __m256i,
                 vx1: __m256i,
+                // Q5_K: the fifth bits of these weights, and which bit is
+                // the low nibbles'.
+                qh: Option<(*const u8, usize)>,
             ) -> (__m256i, __m256i) {
                 unsafe {
                     let vq = _mm256_loadu_si256(q as *const __m256i);
-                    let lo = _mm256_and_si256(vq, mask);
-                    let hi = _mm256_and_si256(_mm256_srli_epi16(vq, 4), mask);
+                    let mut lo = _mm256_and_si256(vq, mask);
+                    let mut hi = _mm256_and_si256(_mm256_srli_epi16(vq, 4), mask);
+                    if let Some((qh, bit)) = qh {
+                        let h = _mm256_loadu_si256(qh as *const __m256i);
+                        let fifth = |bit: usize| {
+                            let one = _mm256_set1_epi8((1u8 << bit) as i8);
+                            let set = _mm256_cmpeq_epi8(_mm256_and_si256(h, one), one);
+                            _mm256_and_si256(set, _mm256_set1_epi8(16))
+                        };
+                        lo = _mm256_or_si256(lo, fifth(bit));
+                        hi = _mm256_or_si256(hi, fifth(bit + 1));
+                    }
                     (D::dot_u8(lo, vx0), D::dot_u8(hi, vx1))
                 }
             }
@@ -2347,13 +2429,13 @@ mod simd {
                 let ahead = 4 * rb;
                 for sb in 0..nsb {
                     let blks = [
-                        &w_rows[0][144 * sb..144 * (sb + 1)],
-                        &w_rows[1][144 * sb..144 * (sb + 1)],
-                        &w_rows[2][144 * sb..144 * (sb + 1)],
-                        &w_rows[3][144 * sb..144 * (sb + 1)],
+                        &w_rows[0][bytes * sb..bytes * (sb + 1)],
+                        &w_rows[1][bytes * sb..bytes * (sb + 1)],
+                        &w_rows[2][bytes * sb..bytes * (sb + 1)],
+                        &w_rows[3][bytes * sb..bytes * (sb + 1)],
                     ];
                     for row in blks {
-                        for line in (0..144).step_by(64) {
+                        for line in (0..bytes).step_by(64) {
                             prefetch(row.as_ptr(), ahead + line);
                         }
                     }
@@ -2366,20 +2448,21 @@ mod simd {
                     let dw = by_block(scales.map(|s| s.0));
                     let mw = by_block(scales.map(|s| s.1));
                     let qs = [
-                        blks[0].as_ptr().add(16),
-                        blks[1].as_ptr().add(16),
-                        blks[2].as_ptr().add(16),
-                        blks[3].as_ptr().add(16),
+                        blks[0].as_ptr().add(at),
+                        blks[1].as_ptr().add(at),
+                        blks[2].as_ptr().add(at),
+                        blks[3].as_ptr().add(at),
                     ];
                     for k in 0..4 {
                         let b = 8 * sb + 2 * k;
                         let vx0 = _mm256_loadu_si256(xq.add(32 * b) as *const __m256i);
                         let vx1 = _mm256_loadu_si256(xq.add(32 * (b + 1)) as *const __m256i);
                         let q_off = 32 * k;
-                        let (i0, j0) = dot_row::<D>(qs[0].add(q_off), mask, vx0, vx1);
-                        let (i1, j1) = dot_row::<D>(qs[1].add(q_off), mask, vx0, vx1);
-                        let (i2, j2) = dot_row::<D>(qs[2].add(q_off), mask, vx0, vx1);
-                        let (i3, j3) = dot_row::<D>(qs[3].add(q_off), mask, vx0, vx1);
+                        let qh = |i: usize| FIVE.then(|| (blks[i][16..48].as_ptr(), 2 * k));
+                        let (i0, j0) = dot_row::<D>(qs[0].add(q_off), mask, vx0, vx1, qh(0));
+                        let (i1, j1) = dot_row::<D>(qs[1].add(q_off), mask, vx0, vx1, qh(1));
+                        let (i2, j2) = dot_row::<D>(qs[2].add(q_off), mask, vx0, vx1, qh(2));
+                        let (i3, j3) = dot_row::<D>(qs[3].add(q_off), mask, vx0, vx1, qh(3));
 
                         let dx0 = *xd.add(b);
                         a0 = fma_dw(a0, [i0, i1, i2, i3], dw[2 * k], dx0);
@@ -2450,7 +2533,7 @@ mod simd {
                 }
                 return;
             }
-            if let ([x], GgmlType::Q4K) = (xs, m.ty) {
+            if let ([x], GgmlType::Q4K | GgmlType::Q5K) = (xs, m.ty) {
                 let n = y.len();
                 for k in (0..n).step_by(4) {
                     let rows = [
@@ -2459,7 +2542,11 @@ mod simd {
                         r0 + (k + 2).min(n - 1),
                         r0 + (k + 3).min(n - 1),
                     ];
-                    let v = rows4_n1_q4k::<D>(m, rows, x);
+                    let v = if m.ty == GgmlType::Q5K {
+                        rows4_n1_k::<D, true>(m, rows, x)
+                    } else {
+                        rows4_n1_k::<D, false>(m, rows, x)
+                    };
                     let take = (n - k).min(4);
                     y[k..k + take].copy_from_slice(&v[..take]);
                 }
@@ -2509,7 +2596,9 @@ mod simd {
     /// (see `Kern`), so batches and single tokens agree exactly.
     #[cfg(target_arch = "aarch64")]
     mod i8mm {
-        use super::super::{GgmlType, Q8, QMatrix, block32, f16, scale_min_k4, xb};
+        use super::super::{
+            GgmlType, Q8, QMatrix, block32, f16, fifth_bits, has_min, k_super, scale_min_k4, xb,
+        };
         use std::arch::aarch64::*;
 
         /// `acc + a * b` over 2x8 by 8x2 int8 (`[r0.t0, r0.t1, r1.t0, r1.t1]`).
@@ -2576,7 +2665,7 @@ mod simd {
         }
 
         /// Add block `b` of two rows (`w`, interleaved; scales `dw`, Q6K half
-        /// scales `h`, Q4K minimums `mw`) against `P` token pairs.
+        /// scales `h`, minimums `mw`) against `P` token pairs.
         #[allow(clippy::too_many_arguments)]
         #[inline(always)]
         fn add<const P: usize>(
@@ -2608,7 +2697,7 @@ mod simd {
                     };
                     *a = vfmaq_f32(*a, vcvtq_f32_s32(i), vmulq_f32(dw, *x.d.get_unchecked(b)));
                 }
-                if ty == GgmlType::Q4K {
+                if has_min(ty) {
                     for (mn, x) in mins.iter_mut().zip(xs) {
                         *mn = vfmaq_f32(*mn, mw, *x.ds.get_unchecked(b));
                     }
@@ -2637,10 +2726,10 @@ mod simd {
             // SAFETY: register-only.
             let z = unsafe { vdupq_n_f32(0.0) };
             let (mut a0, mut a1, mut mins) = ([z; P], [z; P], [z; P]);
-            if ty == GgmlType::Q4K {
+            if let Some((bytes, at)) = k_super(ty) {
                 // Scales decoded once per super-block, as `block32` computes them.
                 for sb in 0..nb / 8 {
-                    let blk = |i: usize| &wr[i][144 * sb..144 * (sb + 1)];
+                    let blk = |i: usize| &wr[i][bytes * sb..bytes * (sb + 1)];
                     let (mut dw, mut mw) = ([[0.0f32; 2]; 8], [[0.0f32; 2]; 8]);
                     for i in 0..2 {
                         let (d, dmin) = (f16(blk(i), 0), f16(blk(i), 2));
@@ -2652,10 +2741,13 @@ mod simd {
                     for k in 0..4 {
                         let (mut lo, mut hi) = ([[0i8; 32]; 2], [[0i8; 32]; 2]);
                         for i in 0..2 {
-                            for (l, &v) in blk(i)[16 + 32 * k..16 + 32 * (k + 1)].iter().enumerate()
+                            for (l, &v) in blk(i)[at + 32 * k..at + 32 * (k + 1)].iter().enumerate()
                             {
                                 lo[i][l] = (v & 0xF) as i8;
                                 hi[i][l] = (v >> 4) as i8;
+                            }
+                            if ty == GgmlType::Q5K {
+                                fifth_bits(&blk(i)[16..48], k, &mut lo[i], &mut hi[i]);
                             }
                         }
                         let b = sb * 8 + 2 * k;
@@ -2795,6 +2887,10 @@ mod simd {
                 MXFP4 => body(m, MXFP4, r0, pairs, out),
                 Q4_0 => body(m, Q4_0, r0, pairs, out),
                 Q5_0 => body(m, Q5_0, r0, pairs, out),
+                Q4_1 => body(m, Q4_1, r0, pairs, out),
+                Q5_1 => body(m, Q5_1, r0, pairs, out),
+                IQ4XS => body(m, IQ4XS, r0, pairs, out),
+                Q5K => body(m, Q5K, r0, pairs, out),
                 t => unreachable!("{t:?}"),
             }
         }
@@ -3118,9 +3214,13 @@ mod tests {
         assert_eq!(m.head_rows(100).rows, 6);
     }
 
-    const TEST_TYPES: [GgmlType; 7] = [
+    const TEST_TYPES: [GgmlType; 11] = [
         GgmlType::Q8_0,
         GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q4_1,
+        GgmlType::Q5_1,
+        GgmlType::IQ4XS,
         GgmlType::IQ4NL,
         GgmlType::Q4_0,
         GgmlType::Q5_0,
@@ -3133,6 +3233,7 @@ mod tests {
         match ty {
             GgmlType::MXFP4 => b[0] = 120 + b[0] % 10,
             GgmlType::Q6K => b[209] &= 0x3b,
+            GgmlType::IQ4XS => b[1] &= 0x3b,
             _ => {
                 b[1] &= 0x3b;
                 b[3] &= 0x3b;
@@ -3141,46 +3242,27 @@ mod tests {
     }
 
     #[test]
-    fn float_path_rows_match_row_by_row_dots() {
-        for ty in [GgmlType::Q5K, GgmlType::Q5_1, GgmlType::Q4_1] {
-            let (cols, rows) = (512, 37);
-            let (be, bb) = ty.block().unwrap();
-            let mut data: Vec<u8> = (0..rows * cols / be * bb)
-                .map(|i| (i * 37 % 251) as u8)
-                .collect();
-            data.chunks_mut(bb).for_each(|b| sane(ty, b));
-            let m = QMatrix::new(ty, rows, cols, &data);
-            let xs: Vec<Vec<f32>> = (1..=5)
-                .map(|k| {
-                    (0..cols)
-                        .map(|i| (i as f32 * 0.13 * k as f32).sin())
-                        .collect()
-                })
-                .collect();
-            for (y, x) in m.matmul(&xs).iter().zip(&xs) {
-                let mut want = vec![0.0; rows];
-                m.matvec_f32(x, &mut want);
-                let mut one = vec![0.0; rows];
-                m.matvec(x, &mut one);
-                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                assert_eq!(bits(y), bits(&want), "{ty:?}");
-                assert_eq!(bits(&one), bits(&want), "{ty:?}");
-            }
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn neon_q5k_matches_scalar() {
-        for seed in 0..50u64 {
-            let mut b: Vec<u8> = (0..176u64)
-                .map(|i| (((i + 1) * (seed + 3) * 2654435761) >> 11) as u8)
-                .collect();
-            sane(GgmlType::Q5K, &mut b);
-            let (mut got, mut want) = ([0.0f32; 256], [0.0f32; 256]);
-            q5k_neon(&b, &mut got);
-            q5k_scalar(&b, &mut want);
-            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "seed {seed}");
+    fn f16_rows_match_row_by_row_dots() {
+        let (cols, rows) = (512, 37);
+        let data: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| [(i * 37 % 251) as u8, 0x3c | (i % 3) as u8])
+            .collect();
+        let m = QMatrix::new(GgmlType::F16, rows, cols, &data);
+        let xs: Vec<Vec<f32>> = (1..=5)
+            .map(|k| {
+                (0..cols)
+                    .map(|i| (i as f32 * 0.13 * k as f32).sin())
+                    .collect()
+            })
+            .collect();
+        for (y, x) in m.matmul(&xs).iter().zip(&xs) {
+            let mut want = vec![0.0; rows];
+            m.matvec_f32(x, &mut want);
+            let mut one = vec![0.0; rows];
+            m.matvec(x, &mut one);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(y), bits(&want));
+            assert_eq!(bits(&one), bits(&want));
         }
     }
 
@@ -3199,6 +3281,24 @@ mod tests {
         b[1] = 0x97;
         dequant_block(GgmlType::MXFP4, &b, &mut y);
         assert_eq!((y[0], y[16]), (12.0, -1.0));
+    }
+
+    #[test]
+    fn q5_0_unpacks_as_it_dequantises() {
+        for seed in 0..200u64 {
+            let mut b: Vec<u8> = (0..22u64)
+                .map(|i| (((i + 1) * (seed + 3) * 2654435761) >> 11) as u8)
+                .collect();
+            b[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+            let want: [i8; 32] = std::array::from_fn(|i| {
+                let low = (b[6 + i % 16] >> (4 * (i / 16))) & 0xF;
+                (low | (((qh >> i) & 1) << 4) as u8) as i8 - 16
+            });
+            let mut got = [0i8; 32];
+            unpack32(GgmlType::Q5_0, &b, &mut got);
+            assert_eq!(got, want, "seed {seed}");
+        }
     }
 
     #[test]
@@ -3274,10 +3374,11 @@ mod tests {
         if !std::arch::is_aarch64_feature_detected!("dotprod") {
             return;
         }
-        let cases: [(GgmlType, &[usize]); 3] = [
+        let cases: [(GgmlType, &[usize]); 4] = [
             (GgmlType::MXFP4, &[32, 64, 96, 512, 544]),
             (GgmlType::Q8_0, &[32, 64, 96, 512, 544]),
             (GgmlType::Q4K, &[256, 512, 768]),
+            (GgmlType::Q5K, &[256, 512, 768]),
         ];
         for (ty, col_counts) in cases {
             let (be, bb) = ty.block().unwrap();
@@ -3325,12 +3426,13 @@ mod tests {
             && std::arch::is_x86_feature_detected!("f16c")
         {
             let vnni = std::arch::is_x86_feature_detected!("avxvnni");
-            let cases: [(GgmlType, &[usize]); 5] = [
+            let cases: [(GgmlType, &[usize]); 6] = [
                 (GgmlType::MXFP4, &[32, 64, 96, 512, 544]),
                 (GgmlType::IQ4NL, &[32, 64, 96, 512, 544]),
                 (GgmlType::Q4_0, &[32, 64, 96, 512, 544]),
                 (GgmlType::Q8_0, &[32, 64, 96, 512, 544]),
                 (GgmlType::Q4K, &[256, 512, 768]),
+                (GgmlType::Q5K, &[256, 512, 768]),
             ];
             for (ty, col_counts) in cases {
                 let (be, bb) = ty.block().unwrap();

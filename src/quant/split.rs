@@ -407,22 +407,51 @@ fn coarse_kernel() -> Coarse {
         && std::arch::is_x86_feature_detected!("fma")
         && std::arch::is_x86_feature_detected!("f16c")
     {
-        if super::wide() && super::simd::has_vnni512() {
+        if super::simd::has_vnni512() && super::width::wide(super::width::Kernel::Coarse) {
             // SAFETY: likewise.
             return |rows, xs| unsafe { x86::coarse_wide(rows, xs) };
         }
-        if std::arch::is_x86_feature_detected!("avxvnni") {
-            // SAFETY: the features were detected above.
-            return |rows, xs| unsafe { x86::coarse_vnni(rows, xs) };
-        }
-        if super::simd::has_vnni512() {
-            // SAFETY: likewise.
-            return |rows, xs| unsafe { x86::coarse_vnni512(rows, xs) };
-        }
-        // SAFETY: likewise.
-        return |rows, xs| unsafe { x86::coarse_avx2(rows, xs) };
+        return coarse_256();
     }
     coarse_scalar
+}
+
+/// [`coarse_kernel`] at 256 bits, on a CPU with AVX2, FMA and F16C.
+#[cfg(target_arch = "x86_64")]
+fn coarse_256() -> Coarse {
+    // SAFETY (all): the caller has AVX2, FMA and F16C, and each closure's
+    // other features are detected here.
+    if std::arch::is_x86_feature_detected!("avxvnni") {
+        return |rows, xs| unsafe { x86::coarse_vnni(rows, xs) };
+    }
+    if super::simd::has_vnni512() {
+        return |rows, xs| unsafe { x86::coarse_vnni512(rows, xs) };
+    }
+    |rows, xs| unsafe { x86::coarse_avx2(rows, xs) }
+}
+
+/// Four rows of 2048 columns a call, one token, for [`super::width::choose`].
+#[cfg(target_arch = "x86_64")]
+pub(super) fn width_trial() -> super::width::Trial {
+    const NB: usize = 64;
+    let plane = vec![0x3cu8; 16 * NB * HI];
+    let x: Vec<f32> = (0..32 * NB).map(|i| (i as f32 * 0.37).sin()).collect();
+    let x = [Q8::new(&x)];
+    let narrow = coarse_256();
+    super::width::Trial {
+        kernel: super::width::Kernel::Coarse,
+        run: Box::new(move |wide| {
+            for four in plane.chunks_exact(4 * NB * HI) {
+                let rows = std::array::from_fn(|i| &four[i * NB * HI..][..NB * HI]);
+                // SAFETY: `choose` detected the features.
+                std::hint::black_box(if wide {
+                    unsafe { x86::coarse_wide(rows, &x) }
+                } else {
+                    narrow(rows, &x)
+                });
+            }
+        }),
+    }
 }
 
 fn coarse_scalar(rows: [&[u8]; 4], xs: &[Q8]) -> [[f32; 4]; TOKENS] {

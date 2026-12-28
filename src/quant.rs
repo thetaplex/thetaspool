@@ -10,6 +10,7 @@ use crate::gguf::GgmlType;
 use crate::model::dot8x4;
 use crate::team;
 mod split;
+pub mod width;
 use rayon::prelude::*;
 pub use split::SplitHead;
 
@@ -675,7 +676,7 @@ impl<'a> QMatrix<'a> {
         {
             // Eight rows at a time at 512 bits, then four.
             let mut k = 0;
-            if wide() {
+            if width::wide(width::Kernel::Float(self.ty)) {
                 // SAFETY: `wide` detected `avx512f`; `x.len()` is a multiple
                 // of 8.
                 k = unsafe {
@@ -1235,36 +1236,6 @@ trait Kern: Copy {
     }
     /// `h0` times the dot of the first 16 elements plus `h1` times the last 16.
     fn dot_halves(w: &[i8; 32], x: &[i8; 32], h0: i32, h1: i32) -> Self::I;
-    /// [`Self::dot`] of four rows with the same activations.
-    #[inline(always)]
-    fn dot4(w: &[[i8; 32]; 4], x: &[i8; 32]) -> [Self::I; 4] {
-        [
-            Self::dot(&w[0], x),
-            Self::dot(&w[1], x),
-            Self::dot(&w[2], x),
-            Self::dot(&w[3], x),
-        ]
-    }
-    /// [`Self::dot_u8`] of four rows.
-    #[inline(always)]
-    fn dot4_u8(w: &[[i8; 32]; 4], x: &[i8; 32]) -> [Self::I; 4] {
-        [
-            Self::dot_u8(&w[0], x),
-            Self::dot_u8(&w[1], x),
-            Self::dot_u8(&w[2], x),
-            Self::dot_u8(&w[3], x),
-        ]
-    }
-    /// [`Self::dot_halves`] of four rows.
-    #[inline(always)]
-    fn dot4_halves(w: &[[i8; 32]; 4], x: &[i8; 32], h: &[[i32; 2]; 4]) -> [Self::I; 4] {
-        [
-            Self::dot_halves(&w[0], x, h[0][0], h[0][1]),
-            Self::dot_halves(&w[1], x, h[1][0], h[1][1]),
-            Self::dot_halves(&w[2], x, h[2][0], h[2][1]),
-            Self::dot_halves(&w[3], x, h[3][0], h[3][1]),
-        ]
-    }
     /// `acc + f32(sum of i[r]) * (dw[r] * dx)` for each row r.
     fn fma(acc: Self::F, i: [Self::I; 4], dw: &[f32; 4], dx: f32) -> Self::F;
     /// `acc + mw[r] * sx` for each row r.
@@ -1342,11 +1313,26 @@ fn rows4<K: Kern, const N: usize>(
         for (a, x) in acc.iter_mut().zip(xs) {
             let xq = xb(x, b);
             let i = if ty == GgmlType::Q6K {
-                K::dot4_halves(w, xq, h)
+                [
+                    K::dot_halves(&w[0], xq, h[0][0], h[0][1]),
+                    K::dot_halves(&w[1], xq, h[1][0], h[1][1]),
+                    K::dot_halves(&w[2], xq, h[2][0], h[2][1]),
+                    K::dot_halves(&w[3], xq, h[3][0], h[3][1]),
+                ]
             } else if has_min(ty) {
-                K::dot4_u8(w, xq)
+                [
+                    K::dot_u8(&w[0], xq),
+                    K::dot_u8(&w[1], xq),
+                    K::dot_u8(&w[2], xq),
+                    K::dot_u8(&w[3], xq),
+                ]
             } else {
-                K::dot4(w, xq)
+                [
+                    K::dot(&w[0], xq),
+                    K::dot(&w[1], xq),
+                    K::dot(&w[2], xq),
+                    K::dot(&w[3], xq),
+                ]
             };
             // SAFETY: b < nb, checked by the caller.
             *a = K::fma(*a, i, dw, unsafe { *x.d.get_unchecked(b) });
@@ -2041,8 +2027,6 @@ mod simd {
         // (`avx2,fma,f16c`), `rows_vnni` (and `avxvnni`) or `rows_vnni512` (and
         // `avx512f,avx512vl,avx512vnni`).
         pub trait Dot: Copy {
-            /// Whether the caller's features allow the kernels of [`wide`].
-            const WIDE: bool = false;
             unsafe fn dot_u8(u: __m256i, s: __m256i) -> __m256i;
             #[inline(always)]
             unsafe fn dot_i8(a: __m256i, b: __m256i) -> __m256i {
@@ -2078,18 +2062,6 @@ mod simd {
         #[derive(Clone, Copy)]
         pub struct Vnni512Dot;
         impl Dot for Vnni512Dot {
-            #[inline(always)]
-            unsafe fn dot_u8(u: __m256i, s: __m256i) -> __m256i {
-                unsafe { _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s) }
-            }
-        }
-
-        /// 512-bit registers (`avx512f,avx512bw,avx512vl,avx512vnni`): the
-        /// kernels of [`wide`]; a lone 256-bit dot is [`Vnni512Dot`]'s.
-        #[derive(Clone, Copy)]
-        pub struct WideDot;
-        impl Dot for WideDot {
-            const WIDE: bool = true;
             #[inline(always)]
             unsafe fn dot_u8(u: __m256i, s: __m256i) -> __m256i {
                 unsafe { _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, s) }
@@ -2201,46 +2173,6 @@ mod simd {
                     let h = _mm256_setr_epi32(h0, h0, h0, h0, h1, h1, h1, h1);
                     _mm256_mullo_epi32(Self::dot(a, b), h)
                 }
-            }
-            #[inline(always)]
-            fn dot4(w: &[[i8; 32]; 4], x: &[i8; 32]) -> [__m256i; 4] {
-                if D::WIDE {
-                    // SAFETY: `WIDE` kernels run with the features.
-                    unsafe { wide::dot4_i8(w, x) }
-                } else {
-                    [
-                        Self::dot(&w[0], x),
-                        Self::dot(&w[1], x),
-                        Self::dot(&w[2], x),
-                        Self::dot(&w[3], x),
-                    ]
-                }
-            }
-            #[inline(always)]
-            fn dot4_u8(w: &[[i8; 32]; 4], x: &[i8; 32]) -> [__m256i; 4] {
-                if D::WIDE {
-                    // SAFETY: `WIDE` kernels run with the features.
-                    unsafe { wide::dot4_u8(w, x) }
-                } else {
-                    [
-                        Self::dot_u8(&w[0], x),
-                        Self::dot_u8(&w[1], x),
-                        Self::dot_u8(&w[2], x),
-                        Self::dot_u8(&w[3], x),
-                    ]
-                }
-            }
-            #[inline(always)]
-            fn dot4_halves(w: &[[i8; 32]; 4], x: &[i8; 32], h: &[[i32; 2]; 4]) -> [__m256i; 4] {
-                let mut i = Self::dot4(w, x);
-                for (i, &[h0, h1]) in i.iter_mut().zip(h) {
-                    // SAFETY: AVX2 kernels only.
-                    unsafe {
-                        let h = _mm256_setr_epi32(h0, h0, h0, h0, h1, h1, h1, h1);
-                        *i = _mm256_mullo_epi32(*i, h);
-                    }
-                }
-                i
             }
             #[inline(always)]
             fn fma(acc: __m128, i: [__m256i; 4], dw: &[f32; 4], dx: f32) -> __m128 {
@@ -2651,7 +2583,7 @@ mod simd {
         /// Rows `r0..` against the `N` tokens `xs` with the register kernels,
         /// four rows at a time; `y` as `rows_q8_body` lays it out.
         #[inline(always)]
-        fn in_registers<D: Dot, const N: usize>(
+        fn in_registers<D: Dot, const W: bool, const N: usize>(
             m: &QMatrix,
             r0: usize,
             xs: &[Q8],
@@ -2668,12 +2600,12 @@ mod simd {
                     r0 + (k + 3).min(n - 1),
                 ];
                 let v = match m.ty {
-                    GgmlType::MXFP4 if D::WIDE => wide::rows4_small::<0, N>(m, rows, xs),
-                    GgmlType::IQ4NL if D::WIDE => wide::rows4_small::<1, N>(m, rows, xs),
-                    GgmlType::Q4_0 if D::WIDE => wide::rows4_small::<2, N>(m, rows, xs),
-                    GgmlType::Q8_0 if D::WIDE => wide::rows4_small::<3, N>(m, rows, xs),
-                    GgmlType::Q4K if D::WIDE => wide::rows4_k::<false, N>(m, rows, xs),
-                    GgmlType::Q5K if D::WIDE => wide::rows4_k::<true, N>(m, rows, xs),
+                    GgmlType::MXFP4 if W => wide::rows4_small::<0, N>(m, rows, xs),
+                    GgmlType::IQ4NL if W => wide::rows4_small::<1, N>(m, rows, xs),
+                    GgmlType::Q4_0 if W => wide::rows4_small::<2, N>(m, rows, xs),
+                    GgmlType::Q8_0 if W => wide::rows4_small::<3, N>(m, rows, xs),
+                    GgmlType::Q4K if W => wide::rows4_k::<false, N>(m, rows, xs),
+                    GgmlType::Q5K if W => wide::rows4_k::<true, N>(m, rows, xs),
                     GgmlType::MXFP4 => rows4_small4::<D, 0, N>(m, rows, xs),
                     GgmlType::IQ4NL => rows4_small4::<D, 1, N>(m, rows, xs),
                     GgmlType::Q4_0 => rows4_small4::<D, 2, N>(m, rows, xs),
@@ -2711,19 +2643,6 @@ mod simd {
                 unsafe { _mm512_broadcast_i64x4(_mm256_loadu_si256(x.cast())) }
             }
 
-            /// The rows of `d01` and `d23` (8 lanes each) as they are.
-            #[inline(always)]
-            unsafe fn split(d01: __m512i, d23: __m512i) -> [__m256i; 4] {
-                unsafe {
-                    [
-                        _mm512_castsi512_si256(d01),
-                        _mm512_extracti64x4_epi64(d01, 1),
-                        _mm512_castsi512_si256(d23),
-                        _mm512_extracti64x4_epi64(d23, 1),
-                    ]
-                }
-            }
-
             /// Each row's sum of its 8 lanes, in one register.
             #[inline(always)]
             unsafe fn sums(d01: __m512i, d23: __m512i) -> __m128i {
@@ -2740,37 +2659,6 @@ mod simd {
                         _mm512_extracti64x4_epi64(a, 1),
                     );
                     _mm_add_epi32(_mm256_castsi256_si128(u), _mm256_extracti128_si256(u, 1))
-                }
-            }
-
-            #[inline(always)]
-            pub unsafe fn dot4_u8(w: &[[i8; 32]; 4], x: &[i8; 32]) -> [__m256i; 4] {
-                unsafe {
-                    let z = _mm512_setzero_si512();
-                    let x = both(x.as_ptr());
-                    let p = w.as_ptr().cast::<u8>();
-                    split(
-                        _mm512_dpbusd_epi32(z, _mm512_loadu_si512(p.cast()), x),
-                        _mm512_dpbusd_epi32(z, _mm512_loadu_si512(p.add(64).cast()), x),
-                    )
-                }
-            }
-
-            /// Signed weights: their sign moves onto the activations, as
-            /// [`Dot::dot_i8`] does (there is no 512-bit `vpsignb`).
-            #[inline(always)]
-            pub unsafe fn dot4_i8(w: &[[i8; 32]; 4], x: &[i8; 32]) -> [__m256i; 4] {
-                unsafe {
-                    let z = _mm512_setzero_si512();
-                    let x = both(x.as_ptr());
-                    let p = w.as_ptr().cast::<u8>();
-                    let mut d = [z; 2];
-                    for (i, d) in d.iter_mut().enumerate() {
-                        let w = _mm512_loadu_si512(p.add(64 * i).cast());
-                        let x = _mm512_mask_sub_epi8(x, _mm512_movepi8_mask(w), z, x);
-                        *d = _mm512_dpbusd_epi32(z, _mm512_abs_epi8(w), x);
-                    }
-                    split(d[0], d[1])
                 }
             }
 
@@ -3013,36 +2901,37 @@ mod simd {
             }
         }
 
+        /// [`in_registers`] of all of `xs`, four tokens at a time.
+        #[inline(always)]
+        fn by_fours<D: Dot, const W: bool>(m: &QMatrix, r0: usize, xs: &[Q8], y: &mut [f32]) {
+            let n = y.len() / xs.len();
+            for first in (0..xs.len()).step_by(4) {
+                match xs.len() - first {
+                    1 => in_registers::<D, W, 1>(m, r0, xs, first, n, y),
+                    2 => in_registers::<D, W, 2>(m, r0, xs, first, n, y),
+                    3 => in_registers::<D, W, 3>(m, r0, xs, first, n, y),
+                    _ => in_registers::<D, W, 4>(m, r0, xs, first, n, y),
+                }
+            }
+        }
+
+        /// The types with a 512-bit kernel ([`super::super::width`]), for any
+        /// number of tokens.
+        #[inline(always)]
+        pub fn rows_512(m: &QMatrix, r0: usize, xs: &[Q8], y: &mut [f32]) {
+            if !xs.is_empty() {
+                by_fours::<Vnni512Dot, true>(m, r0, xs, y)
+            }
+        }
+
         #[inline(always)]
         pub fn rows<D: Dot>(m: &QMatrix, r0: usize, xs: &[Q8], y: &mut [f32]) {
-            // At 512 bits, Q4K and Q5_K take any number of tokens in
-            // registers.
-            if D::WIDE && matches!(m.ty, GgmlType::Q4K | GgmlType::Q5K) && !xs.is_empty() {
-                let n = y.len() / xs.len();
-                for first in (0..xs.len()).step_by(4) {
-                    match xs.len() - first {
-                        1 => in_registers::<D, 1>(m, r0, xs, first, n, y),
-                        2 => in_registers::<D, 2>(m, r0, xs, first, n, y),
-                        3 => in_registers::<D, 3>(m, r0, xs, first, n, y),
-                        _ => in_registers::<D, 4>(m, r0, xs, first, n, y),
-                    }
-                }
-                return;
-            }
             if matches!(
                 m.ty,
                 GgmlType::MXFP4 | GgmlType::IQ4NL | GgmlType::Q4_0 | GgmlType::Q8_0
             ) && !xs.is_empty()
             {
-                let n = y.len() / xs.len();
-                for first in (0..xs.len()).step_by(4) {
-                    match xs.len() - first {
-                        1 => in_registers::<D, 1>(m, r0, xs, first, n, y),
-                        2 => in_registers::<D, 2>(m, r0, xs, first, n, y),
-                        3 => in_registers::<D, 3>(m, r0, xs, first, n, y),
-                        _ => in_registers::<D, 4>(m, r0, xs, first, n, y),
-                    }
-                }
+                by_fours::<D, false>(m, r0, xs, y);
                 return;
             }
             if let ([x], GgmlType::Q4K | GgmlType::Q5K) = (xs, m.ty) {
@@ -3090,7 +2979,7 @@ mod simd {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn rows_wide(m: &QMatrix, r0: usize, xs: &[Q8], y: &mut [f32]) {
-        avx2::rows::<avx2::WideDot>(m, r0, xs, y)
+        avx2::rows_512(m, r0, xs, y)
     }
 
     /// Whether this CPU can run `rows_vnni512` (with AVX2, FMA and F16C).
@@ -3415,6 +3304,20 @@ mod simd {
         }
     }
 
+    /// The 256-bit kernel of an x86-64 CPU with AVX2, FMA and F16C.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn rows_256() -> Rows {
+        // SAFETY (all): the caller has AVX2, FMA and F16C, and each closure's
+        // other features are detected here.
+        if std::arch::is_x86_feature_detected!("avxvnni") {
+            return |m, r0, xs, y| unsafe { rows_vnni(m, r0, xs, y) };
+        }
+        if has_vnni512() {
+            return |m, r0, xs, y| unsafe { rows_vnni512(m, r0, xs, y) };
+        }
+        |m, r0, xs, y| unsafe { rows_avx2(m, r0, xs, y) }
+    }
+
     /// The best row kernel this CPU supports.
     pub fn rows_q8() -> Rows {
         #[cfg(target_arch = "aarch64")]
@@ -3440,16 +3343,24 @@ mod simd {
             && std::arch::is_x86_feature_detected!("fma")
             && std::arch::is_x86_feature_detected!("f16c")
         {
-            if super::wide() && has_vnni512() {
-                return |m, r0, xs, y| unsafe { rows_wide(m, r0, xs, y) };
-            }
-            if std::arch::is_x86_feature_detected!("avxvnni") {
-                return |m, r0, xs, y| unsafe { rows_vnni(m, r0, xs, y) };
-            }
             if has_vnni512() {
-                return |m, r0, xs, y| unsafe { rows_vnni512(m, r0, xs, y) };
+                return |m, r0, xs, y| {
+                    use super::width::{Kernel, wide};
+                    let one = xs.len() == 1;
+                    if wide(if one {
+                        Kernel::One(m.ty)
+                    } else {
+                        Kernel::Batch(m.ty)
+                    }) {
+                        // SAFETY: the features were detected above; `wide`
+                        // also detected AVX-512BW.
+                        unsafe { rows_wide(m, r0, xs, y) }
+                    } else {
+                        rows_256()(m, r0, xs, y)
+                    }
+                };
             }
-            return |m, r0, xs, y| unsafe { rows_avx2(m, r0, xs, y) };
+            return rows_256();
         }
         rows_scalar
     }
@@ -4042,7 +3953,7 @@ mod tests {
         }
     }
 
-    /// Every 512-bit kernel against the AVX2 ones, bit for bit: every type,
+    /// Every 512-bit kernel against the AVX2 ones, bit for bit: each of its types,
     /// odd row counts, 1 to 9 tokens.
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -4057,10 +3968,11 @@ mod tests {
             );
             return;
         }
-        for ty in TEST_TYPES {
+        use GgmlType::{IQ4NL, MXFP4, Q4_0, Q4K, Q5K, Q8_0};
+        for ty in [Q4K, Q5K, Q8_0, MXFP4, Q4_0, IQ4NL] {
             let (be, bb) = ty.block().unwrap();
             let cols_of: &[usize] = match ty {
-                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ4XS => &[256, 768],
+                Q4K | Q5K => &[256, 768],
                 _ => &[32, 96, 512, 544],
             };
             for &cols in cols_of {

@@ -184,7 +184,7 @@ On Windows, Task Scheduler XML cannot set environment variables, so the task pas
 | `THETASPOOL_VULKAN` | `0` turns Vulkan off. `1` forces it on Intel and Qualcomm Adreno integrated GPUs, which use the CPU by default |
 | `THETASPOOL_VULKAN_GB` | Most memory, in GB, for weights on the Vulkan GPU. Default a quarter of the memory heap |
 | `THETASPOOL_VRAM_GB` | Most VRAM, in GB, for CUDA. Default the free VRAM less 0.5 GB |
-| `THETASPOOL_SIMD` | x86-64: `avx2` keeps the CPU kernels to 256-bit registers on a CPU with AVX-512, to compare the two (ADR 46) |
+| `THETASPOOL_SIMD` | x86-64 with AVX-512: `avx2` keeps the CPU kernels to 256-bit registers, `avx512` uses 512-bit ones. Default: each kernel is timed at both widths when the model loads and the faster one is used; `THETASPOOL_PROFILE` shows the choice (ADR 46) |
 | `THETASPOOL_PROFILE` | Set it to print the time and calls of each step on stderr |
 | `HF_ENDPOINT` | Hugging Face host for `pull`. Default `https://huggingface.co` |
 | `HF_TOKEN` | Bearer token for `pull` |

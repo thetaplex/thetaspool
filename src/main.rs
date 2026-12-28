@@ -668,6 +668,10 @@ fn open_model(path: &Path, a: &Args, greedy: bool) -> std::io::Result<(Model, To
         Model::open(path, mtp, 0, io)?
     };
     start_threads(a, m.backend() == "cpu");
+    let simd = m.choose_simd();
+    if let Some(simd) = simd.filter(|_| std::env::var_os("THETASPOOL_PROFILE").is_some()) {
+        eprintln!("{simd}");
+    }
     let mut trunk_note = String::new();
     // The split head is private memory, like the trunk's copy, in place of its
     // part of that copy.

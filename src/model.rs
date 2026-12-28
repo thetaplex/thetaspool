@@ -25,6 +25,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod attend;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use attend::trials as attention_trials;
 #[cfg(feature = "cuda")]
 mod cuda_layers;
 #[cfg(feature = "cuda")]
@@ -1425,6 +1427,15 @@ impl Model {
             high: 0,
             routed: Default::default(),
         }
+    }
+
+    /// Time the 256- and 512-bit CPU kernels that this model can use, and
+    /// take the faster ones (ADR 46). Call after the thread pool is built.
+    pub fn choose_simd(&self) -> Option<String> {
+        let matrices = self.g.tensors.values().filter(|t| t.dims.len() >= 2);
+        let head = self.g.tensors.get("output.weight");
+        let q8_head = head.is_some_and(|t| t.ty == GgmlType::Q8_0);
+        crate::quant::width::choose(matrices.map(|t| t.ty), q8_head)
     }
 
     /// Hold `output.weight` in the two planes of [`SplitHead`], so that

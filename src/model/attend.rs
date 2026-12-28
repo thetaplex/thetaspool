@@ -8,6 +8,8 @@
 
 use crate::kv::{Half, KvRef};
 use crate::quant::f16_to_f32;
+#[cfg(target_arch = "x86_64")]
+use crate::quant::width::{Kernel, Trial, wide};
 use crate::team;
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -570,7 +572,12 @@ fn dots_scaled<E: Elem>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        if crate::quant::wide() {
+        let kernel = if set.n <= 2 {
+            Kernel::Transposed
+        } else {
+            Kernel::Dots
+        };
+        if wide(kernel) {
             // SAFETY: the CPU has AVX-512F too.
             return unsafe { scores_avx512(h, set, kc, keys, from, sc) };
         }
@@ -1043,6 +1050,73 @@ mod avx512 {
     }
 }
 
+/// A few µs of each attention kernel at both widths, for
+/// [`crate::quant::width::choose`]: f16 caches, as the CPU keeps them.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn trials() -> Vec<Trial> {
+    const HD: usize = 128;
+    const N: usize = 256;
+    const HEADS: Heads = Heads {
+        nkv: 1,
+        group: L,
+        hd: HD,
+        scale: 0.1,
+    };
+    // 1.0 as f16.
+    let cache = || vec![F16c(Half(0x3c00)); N * HD];
+    let scores = |kernel, n| {
+        let cache = cache();
+        let set = Set {
+            token: 0,
+            g: 0,
+            first: 0,
+            n,
+            q: vec![[0.1; L]; HD],
+        };
+        let run = move |wide| {
+            let kc = Rows::cached(HEADS, &cache, 0);
+            let mut sc = vec![[0.0; L]; N];
+            // SAFETY: `choose` detected the features.
+            unsafe {
+                if wide {
+                    scores_avx512(HEADS, &set, kc, &Keys::Span(0, N), 0, &mut sc);
+                } else {
+                    scores_avx2(HEADS, &set, kc, &Keys::Span(0, N), 0, &mut sc);
+                }
+            }
+            std::hint::black_box(sc);
+        };
+        Trial {
+            kernel,
+            run: Box::new(run),
+        }
+    };
+    let value_cache = cache();
+    let run = move |wide| {
+        let vc = Rows::cached(HEADS, &value_cache, 0);
+        let w = [[1.0 / N as f32; 2]; N];
+        let mut o = [0.0; 2 * HD];
+        let keys = Keys::Span(0, N);
+        // SAFETY: `choose` detected the features.
+        unsafe {
+            if wide {
+                avx512::values(HEADS, &w, 0, vc, &keys, 2, &mut o);
+            } else {
+                values_avx2(HEADS, &w, 0, vc, &keys, 2, &mut o);
+            }
+        }
+        std::hint::black_box(o);
+    };
+    vec![
+        scores(Kernel::Transposed, 2),
+        scores(Kernel::Dots, L),
+        Trial {
+            kernel: Kernel::Values,
+            run: Box::new(run),
+        },
+    ]
+}
+
 /// Ask for `x`'s cache lines: a head's keys and values lie a stride apart,
 /// which the hardware prefetcher follows badly.
 #[inline(always)]
@@ -1117,7 +1191,7 @@ fn values<E: Elem>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        if crate::quant::wide() {
+        if wide(Kernel::Values) {
             // SAFETY: the CPU has AVX-512F too.
             return unsafe { avx512::values(h, w, from, vc, keys, n, o) };
         }
@@ -1330,52 +1404,78 @@ mod tests {
             .collect();
         let sinks = sinks.then_some(sink.as_slice());
         let term = |t: usize, head: usize, p: usize| ((t + 3 * head + 7 * p) % 11) as f32 - 5.0;
-        for bias in [None, Some(&term as Bias)] {
-            let want = one_by_one(h, &q, &kc, &vc, &keys, sinks, bias);
-            for team in [false, true] {
-                let _team = team.then(crate::team::enter);
-                let got = attend(
-                    h,
-                    &q,
-                    KvRef::Full(&kc),
-                    KvRef::Full(&vc),
-                    &keys,
-                    sinks,
-                    bias,
-                );
-                // f16 caches: the same sums over the values they hold.
-                let half = |x: &[f32]| {
-                    let mut kv = crate::kv::Kv::new(false);
-                    kv.extend_from_slice(x);
-                    kv
-                };
-                let (hk, hv) = (half(&kc), half(&vc));
-                let wide = |kv: &crate::kv::Kv| match kv.view() {
-                    KvRef::Half(x) => x.iter().map(|h| f16_to_f32(h.0)).collect::<Vec<f32>>(),
-                    KvRef::Full(_) => unreachable!(),
-                };
-                let want_half = one_by_one(h, &q, &wide(&hk), &wide(&hv), &keys, sinks, bias);
-                let got_half = attend(h, &q, hk.view(), hv.view(), &keys, sinks, bias);
-                let same = got_half.iter().flatten().zip(want_half.iter().flatten());
-                assert!(
-                    same.into_iter().all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "f16: hd {} tokens {tokens} team {team}",
-                    h.hd
-                );
-                let bits = |v: &[Vec<f32>]| -> Vec<u32> {
-                    v.iter().flatten().map(|x| x.to_bits()).collect()
-                };
-                assert!(
-                    bits(&got) == bits(&want),
-                    "nkv {} group {} hd {} tokens {tokens} pos {pos} window {window} sinks {} list {list} bias {} team {team}",
-                    h.nkv,
-                    h.group,
-                    h.hd,
-                    sinks.is_some(),
-                    bias.is_some(),
-                );
+        at_both_widths(|| {
+            for bias in [None, Some(&term as Bias)] {
+                let want = one_by_one(h, &q, &kc, &vc, &keys, sinks, bias);
+                for team in [false, true] {
+                    let _team = team.then(crate::team::enter);
+                    let got = attend(
+                        h,
+                        &q,
+                        KvRef::Full(&kc),
+                        KvRef::Full(&vc),
+                        &keys,
+                        sinks,
+                        bias,
+                    );
+                    // f16 caches: the same sums over the values they hold.
+                    let half = |x: &[f32]| {
+                        let mut kv = crate::kv::Kv::new(false);
+                        kv.extend_from_slice(x);
+                        kv
+                    };
+                    let (hk, hv) = (half(&kc), half(&vc));
+                    let wide = |kv: &crate::kv::Kv| match kv.view() {
+                        KvRef::Half(x) => x.iter().map(|h| f16_to_f32(h.0)).collect::<Vec<f32>>(),
+                        KvRef::Full(_) => unreachable!(),
+                    };
+                    let want_half = one_by_one(h, &q, &wide(&hk), &wide(&hv), &keys, sinks, bias);
+                    let got_half = attend(h, &q, hk.view(), hv.view(), &keys, sinks, bias);
+                    let same = got_half.iter().flatten().zip(want_half.iter().flatten());
+                    assert!(
+                        same.into_iter().all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "f16: hd {} tokens {tokens} team {team}",
+                        h.hd
+                    );
+                    let bits = |v: &[Vec<f32>]| -> Vec<u32> {
+                        v.iter().flatten().map(|x| x.to_bits()).collect()
+                    };
+                    assert!(
+                        bits(&got) == bits(&want),
+                        "nkv {} group {} hd {} tokens {tokens} pos {pos} window {window} sinks {} list {list} bias {} team {team}",
+                        h.nkv,
+                        h.group,
+                        h.hd,
+                        sinks.is_some(),
+                        bias.is_some(),
+                    );
+                }
+            }
+        });
+    }
+
+    /// Runs `f` with the attention kernels at 256 bits, and on a CPU with
+    /// AVX-512 again at 512, whatever timing would choose.
+    fn at_both_widths(f: impl Fn()) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::quant::width::set;
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let widths: &[bool] = if crate::quant::wide() {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &wide in widths {
+                for k in [Kernel::Transposed, Kernel::Dots, Kernel::Values] {
+                    set(k, wide);
+                }
+                f();
             }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        f()
     }
 
     #[test]

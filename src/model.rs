@@ -1285,13 +1285,13 @@ impl Model {
     }
 
     /// Run one-token work on Vulkan even on an integrated GPU, with at most
-    /// `slots` experts in its memory and buffers of at most `range` bytes, for
-    /// tests.
+    /// `slots` experts in its memory, buffers of at most `range` bytes and, if
+    /// `staged`, weights copied as to a discrete GPU, for tests.
     #[cfg(feature = "vulkan")]
     #[doc(hidden)]
-    pub fn force_vulkan(&mut self, slots: usize, range: usize) {
+    pub fn force_vulkan(&mut self, slots: usize, range: usize, staged: bool) {
         if let Some(v) = &mut self.vulkan {
-            v.force(slots, range);
+            v.force(slots, range, staged);
         }
     }
 

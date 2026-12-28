@@ -2943,7 +2943,7 @@ fn inkling_tokenizer_takes_whole_words_before_merges() {
 
 /// Experts on the Vulkan GPU give the CPU's logits, for gpt-oss (with biases)
 /// and Qwen4 (with a shared expert): all of them in its memory; with room for
-/// only 3, the rest on the CPU; and with a buffer limit that cuts a long batch
+/// only 3, the rest on the CPU, and weights staged as to a discrete GPU; and with a buffer limit that cuts a long batch
 /// into parts. Skipped without a Vulkan device; on a Mac set
 /// `THETASPOOL_VULKAN=1`.
 #[cfg(feature = "vulkan")]
@@ -2967,13 +2967,14 @@ fn vulkan_experts_match_cpu() {
         let mut cpu = Model::open_cpu(path, None, 1 << 30, 2).unwrap();
         cpu.keep_f32_kv();
         let want = run(&cpu);
-        for (slots, range) in [(usize::MAX, usize::MAX), (3, usize::MAX), (99, 1 << 16)] {
+        let all = usize::MAX;
+        for (slots, range, staged) in [(all, all, false), (3, all, true), (99, 1 << 16, true)] {
             let mut m = Model::open(path, None, 1 << 30, 2).unwrap();
             if m.backend() != "vulkan" {
                 eprintln!("no Vulkan device, skipping");
                 return;
             }
-            m.force_vulkan(slots, range);
+            m.force_vulkan(slots, range, staged);
             m.keep_f32_kv();
             let got = run(&m);
             let far = (want.iter().flatten().zip(got.iter().flatten()))

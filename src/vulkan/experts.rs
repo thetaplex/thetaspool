@@ -140,10 +140,12 @@ impl Vulkan {
         }
     }
 
-    /// Run one-token work here too, with at most `slots` expert slots and
-    /// buffers of at most `range` bytes, for tests.
-    pub(crate) fn force(&mut self, slots: usize, range: usize) {
+    /// Run one-token work here too, with at most `slots` expert slots,
+    /// buffers of at most `range` bytes and, if `staged`, every weight copied
+    /// through a staging buffer, for tests.
+    pub(crate) fn force(&mut self, slots: usize, range: usize, staged: bool) {
         self.single = true;
+        self.staged = staged;
         self.max_range = self.max_range.min(range);
         let s = &mut self.st.get_mut().unwrap().slots;
         s.most = s.most.min(slots);
@@ -315,7 +317,7 @@ impl Vulkan {
             // In parts of what one staging buffer holds.
             let per = (CHUNK / s.size).max(1);
             for (new, loaded) in new.chunks(per).zip(loaded.chunks(per)) {
-                let mapped = !slots.chunks[0].ptr.is_null();
+                let mapped = self.mapped(&slots.chunks[0]);
                 let (staging, _, sp) = if mapped {
                     Default::default()
                 } else {

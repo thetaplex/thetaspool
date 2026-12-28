@@ -12,6 +12,7 @@
 //! memory, through a staging buffer when the CPU cannot write it.
 
 use crate::gguf::GgmlType;
+use crate::model::timed;
 use crate::quant::QMatrix;
 use ash::vk;
 use std::collections::HashMap;
@@ -100,6 +101,9 @@ pub struct Vulkan {
     integrated: bool,
     /// Run one-token work even on an integrated GPU, for tests.
     single: bool,
+    /// Copy weights through a staging buffer even where the CPU can write the
+    /// GPU's memory, as on a discrete GPU, for tests.
+    staged: bool,
     name: String,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -504,6 +508,7 @@ impl Vulkan {
             shared_budget: if integrated { budget } else { 0 },
             integrated,
             single: false,
+            staged: false,
             name,
             set_layout,
             layout,
@@ -758,13 +763,18 @@ impl Vulkan {
         st.weights[&key].as_ref().map(|b| b.set)
     }
 
+    /// Whether the CPU writes `b` directly.
+    fn mapped(&self, b: &Buf) -> bool {
+        !b.ptr.is_null() && !self.staged
+    }
+
     /// `data` and the padding after it into the new buffer `to`.
     fn fill(&self, to: &Buf, data: &[u8]) -> Result<(), vk::Result> {
         let write = |p: *mut u8| unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
             std::ptr::write_bytes(p.add(data.len()), 0, to.size - data.len());
         };
-        if !to.ptr.is_null() {
+        if self.mapped(to) {
             write(to.ptr);
             return Ok(());
         }
@@ -816,8 +826,8 @@ impl Vulkan {
             m.rows,
         ]
         .map(|v| v as u32);
-        let ok = self
-            .submit(|_| {
+        let ok = timed(". vk matmul", || {
+            self.submit(|_| {
                 self.copy(up, 0, work, 0, xn * 4);
                 self.barrier();
                 self.bind(0, w);
@@ -826,7 +836,8 @@ impl Vulkan {
                 self.barrier();
                 self.copy(work, xn * 4, down, 0, yn * 4);
             })
-            .and_then(|()| self.wait());
+            .and_then(|()| self.wait())
+        });
         if let Err(e) = ok {
             // A lost device or a driver error: let the CPU do this product.
             eprintln!("vulkan: {e}; running this product on the CPU");

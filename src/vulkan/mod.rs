@@ -90,7 +90,7 @@ struct State {
     /// Copies of the layers' keys and values.
     mirrors: HashMap<usize, attention::Mirror>,
     /// Attention pipelines by head size, made on first use.
-    attention: Vec<(usize, vk::Pipeline)>,
+    attention: Vec<(usize, attention::Tuned)>,
     /// The routed experts held in the GPU's memory.
     slots: experts::Slots,
     /// Inputs, activations and results of one submission, grown as needed.
@@ -124,6 +124,8 @@ pub struct Vulkan {
     tuned: [OnceLock<Option<tune::Tuned>>; TYPES.len()],
     /// Shapes not to time, for one token and for more.
     forced: [Option<(u32, u32)>; 2],
+    /// An attention shape not to time.
+    attention_shape: Option<(u32, u32)>,
     /// Seconds an empty submission takes.
     latency: OnceLock<f64>,
     act: vk::Pipeline,
@@ -550,6 +552,7 @@ impl Vulkan {
             layout,
             tuned: Default::default(),
             forced,
+            attention_shape: None,
             latency: OnceLock::new(),
             act,
             sum,
@@ -1069,7 +1072,8 @@ impl Drop for Vulkan {
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
-            let attention = self.st.get_mut().unwrap().attention.iter().map(|p| p.1);
+            let attention = self.st.get_mut().unwrap().attention.iter();
+            let attention = attention.map(|t| t.1.pipeline);
             let tuned = self.tuned.iter().filter_map(|t| t.get().copied().flatten());
             for p in tuned
                 .flat_map(|t| t.kernels.map(|k| k.pipeline))

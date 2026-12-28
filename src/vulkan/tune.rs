@@ -54,7 +54,7 @@ const ROWS: usize = 1024;
 const COLS: usize = 2048;
 
 /// The seconds of the fastest of 3 runs of `f`, after one more to warm up.
-fn best(mut f: impl FnMut() -> Option<()>) -> Option<f64> {
+pub(super) fn best(mut f: impl FnMut() -> Option<()>) -> Option<f64> {
     f()?;
     (0..3).try_fold(f64::MAX, |best, _| {
         let t = Instant::now();
@@ -99,7 +99,7 @@ impl Vulkan {
     }
 
     /// Seconds an empty submission and its wait take.
-    fn latency(&self) -> f64 {
+    pub(super) fn latency(&self) -> f64 {
         *self.latency.get_or_init(|| {
             let _st = self.st.lock().unwrap();
             let empty = || self.submit(|_| ()).and_then(|()| self.wait()).ok();

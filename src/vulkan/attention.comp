@@ -2,14 +2,23 @@
 // src/model/attend.rs. One workgroup per query head and token, taking the keys
 // 64 at a time: first a thread a key computes its score, then a thread a
 // quarter-row of the values adds them with the softmax weights so far. No
-// thread holds more than a vec4 of the result, which keeps it in registers.
+// thread holds more than two vec4 of the result, which keeps it in registers.
+//
+// What a GPU does fastest differs, so FETCH and BLOCKS are timed on first use
+// (attention.rs).
 #version 450
 
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HD = 64u; // head size
+// 0: keys and values a word at a time, widened by unpackHalf2x16. 1: 16 bytes
+// a load, widened the same way. 2: 16 bytes a load, widened by their bits.
+layout(constant_id = 1) const uint FETCH = 0u;
+// Keys a thread scores between barriers: 1 or 4.
+layout(constant_id = 2) const uint BLOCKS = 1u;
 
 // Keys then values from `v_off`, `nkv * HD` f16 a position.
 layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; };
 layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
 
 layout(push_constant) uniform P {
@@ -27,20 +36,41 @@ layout(push_constant) uniform P {
 #define NONE 0xFFFFFFFFu
 #define LOWEST -3.0e38
 
-// Heads of HD 16, 32, 64, 128 or 256.
-#define QUADS (HD / 4u)
-// Threads that share a quarter-row, taking the keys of a block in turn.
-#define SHARE (64u / QUADS)
+// Heads of HD 16, 32, 64, 128 or 256, taken 8 values at a time.
+#define OCTS (HD / 8u)
+// Threads that share an 8, taking the keys of a block in turn.
+#define SHARE (64u / OCTS)
+#define KEYS (64u * BLOCKS)
 
-shared vec4 q[QUADS];
-shared float w_[64]; // scores of a block of keys, then their weights
-shared float top;    // the highest score so far, or the sink's
-shared float grow;   // what a new `top` scales the earlier sums by
-shared vec4 part[64];
+shared vec4 q[2u * OCTS];
+shared float w_[KEYS]; // scores of a block of keys, then their weights
+shared float top;      // the highest score so far, or the sink's
+shared float grow;     // what a new `top` scales the earlier sums by
+shared vec4 part[128];
 
-// Four f16 from word `at`.
-vec4 four(uint at) {
-    return vec4(unpackHalf2x16(w[at]), unpackHalf2x16(w[at + 1u]));
+// Four f16, in the low bits of each of `h`, by their bits: the exponent moves
+// by a multiplication. Subnormals may become zero; the values here are not
+// infinite.
+vec4 widen(uvec4 h) {
+    vec4 size = uintBitsToFloat((h & 0x7FFFu) << 13) * uintBitsToFloat(0x77800000u);
+    return uintBitsToFloat(floatBitsToUint(size) | ((h & 0x8000u) << 16));
+}
+
+// The eight f16 from word `at`, a multiple of 4.
+void eight(uint at, out vec4 a, out vec4 b) {
+    if (FETCH == 0u) {
+        a = vec4(unpackHalf2x16(w[at]), unpackHalf2x16(w[at + 1u]));
+        b = vec4(unpackHalf2x16(w[at + 2u]), unpackHalf2x16(w[at + 3u]));
+        return;
+    }
+    uvec4 x = w4[at >> 2];
+    if (FETCH == 1u) {
+        a = vec4(unpackHalf2x16(x.x), unpackHalf2x16(x.y));
+        b = vec4(unpackHalf2x16(x.z), unpackHalf2x16(x.w));
+    } else {
+        a = widen((x.xxyy >> uvec4(0u, 16u, 0u, 16u)) & 0xFFFFu);
+        b = widen((x.zzww >> uvec4(0u, 16u, 0u, 16u)) & 0xFFFFu);
+    }
 }
 
 void main() {
@@ -53,7 +83,7 @@ void main() {
     uint lo = p.window > 0u && hi > p.window ? hi - p.window : 0u;
 
     uint qb = p.q_off + (t * p.nh + h) * HD;
-    if (tid < QUADS) {
+    if (tid < 2u * OCTS) {
         uint at = qb + 4u * tid;
         q[tid] = uintBitsToFloat(uvec4(m[at], m[at + 1u], m[at + 2u], m[at + 3u]));
     }
@@ -62,20 +92,24 @@ void main() {
         top = p.sink_off == NONE ? LOWEST : uintBitsToFloat(m[p.sink_off + h]);
     }
     float den = p.sink_off == NONE ? 0.0 : 1.0; // thread 0's sum of weights
-    uint quad = tid % QUADS;
-    uint turn = tid / QUADS;
-    vec4 acc = vec4(0.0);
+    uint oct = tid % OCTS;
+    uint turn = tid / OCTS;
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
     barrier();
 
-    for (uint base = lo; base < hi; base += 64u) {
-        uint keys = min(64u, hi - base);
-        if (tid < keys) {
-            uint at = (base + tid) * row + head;
+    for (uint base = lo; base < hi; base += KEYS) {
+        uint keys = min(KEYS, hi - base);
+        for (uint j = tid; j < keys; j += 64u) {
+            uint at = (base + j) * row + head;
             float s = 0.0;
-            for (uint i = 0u; i < QUADS; i++) {
-                s += dot(four(at + 2u * i), q[i]);
+            for (uint i = 0u; i < OCTS; i++) {
+                vec4 a;
+                vec4 b;
+                eight(at + 4u * i, a, b);
+                s += dot(a, q[2u * i]) + dot(b, q[2u * i + 1u]);
             }
-            w_[tid] = s * p.scale;
+            w_[j] = s * p.scale;
         }
         barrier();
         if (tid == 0u) {
@@ -87,8 +121,8 @@ void main() {
             top = best;
         }
         barrier();
-        if (tid < keys) {
-            w_[tid] = exp(w_[tid] - top);
+        for (uint j = tid; j < keys; j += 64u) {
+            w_[j] = exp(w_[j] - top);
         }
         barrier();
         if (tid == 0u) {
@@ -98,9 +132,14 @@ void main() {
             }
         }
         if (turn < SHARE) {
-            acc *= grow;
+            acc0 *= grow;
+            acc1 *= grow;
             for (uint j = turn; j < keys; j += SHARE) {
-                acc += w_[j] * four(p.v_off + (base + j) * row + head + 2u * quad);
+                vec4 a;
+                vec4 b;
+                eight(p.v_off + (base + j) * row + head + 4u * oct, a, b);
+                acc0 += w_[j] * a;
+                acc1 += w_[j] * b;
             }
         }
         barrier();
@@ -109,12 +148,13 @@ void main() {
     if (tid == 0u) {
         w_[0] = den;
     }
-    part[tid] = turn < SHARE ? acc : vec4(0.0);
+    part[2u * tid] = turn < SHARE ? acc0 : vec4(0.0);
+    part[2u * tid + 1u] = turn < SHARE ? acc1 : vec4(0.0);
     barrier();
-    if (tid < QUADS) {
+    if (tid < 2u * OCTS) {
         vec4 sum = vec4(0.0);
         for (uint s = 0u; s < SHARE; s++) {
-            sum += part[s * QUADS + tid];
+            sum += part[2u * (s * OCTS + tid / 2u) + (tid & 1u)];
         }
         uvec4 bits = floatBitsToUint(sum / w_[0]);
         uint ob = p.o_off + (t * p.nh + h) * HD + 4u * tid;

@@ -32,7 +32,9 @@ host-visible, which is a small window on a GPU without resizable BAR.
 - Trunk products run on the GPU too: several of the same input in one
   submission (q, k and v; the shared expert's gate and up).
 - Attention of gpt-oss, Gemma 4 and Inkling runs on the GPU, over a copy of
-  the CPU's f16 keys and values that takes the new rows with each call.
+  the CPU's f16 keys and values that takes the new rows with each call. Its
+  shape (how keys are loaded and widened, keys between barriers) is timed per
+  head size too, and it runs on the GPU only when that beats the CPU.
 - A matrix kernel has two shapes: threads that share a row, or rows that a
   thread takes. The best differs by GPU, so each weight type is timed on its
   first use, for one token and for more, and the fastest shape is kept. No

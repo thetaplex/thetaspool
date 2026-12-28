@@ -269,6 +269,15 @@ pub fn for_each(n: usize, f: &(dyn Fn(usize) + Sync)) {
     }
     std::mem::forget(close);
     let panic = s.close();
+    // The last worker has left: an index still in a share never ran.
+    debug_assert!(
+        panic.is_some()
+            || s.shares.iter().all(|share| {
+                let (lo, hi) = unpack(share.0.load(Ordering::Relaxed));
+                lo >= hi
+            }),
+        "a job of {n} left indices unrun"
+    );
     if let Some(p) = panic {
         resume_unwind(p);
     }
@@ -509,6 +518,17 @@ mod tests {
                 ran[i].fetch_add(1, Ordering::Relaxed);
             });
             assert!(ran.iter().all(|r| r.load(Ordering::Relaxed) == 1));
+        }
+    }
+
+    /// Short jobs while the workers sleep: every share is taken before
+    /// `for_each` returns. A thread that left early once lost an index here.
+    #[test]
+    fn jobs_with_sleeping_workers_run_every_index() {
+        let _team = enter();
+        for i in 0..3000 {
+            std::thread::sleep(Duration::from_micros(if i % 3 == 0 { 300 } else { 0 }));
+            check(2 + i % 31);
         }
     }
 

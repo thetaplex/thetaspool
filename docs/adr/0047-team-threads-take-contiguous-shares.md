@@ -40,3 +40,7 @@ job.
 - One fixed contiguous part a thread was not chosen: with more threads than
   performance cores it fell to about half, as every job waited for the slowest.
 - Jobs on rayon (prompts) do not change.
+- A thread may leave a job only after it has seen every share empty. Commit
+  b9f3fca gave up when the share it picked had just emptied, so a sleeping
+  worker's indices never ran and results were wrong. Do not take b9f3fca
+  without 3fa5526.

@@ -24,7 +24,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-mod attend;
+pub(crate) mod attend;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use attend::trials as attention_trials;
 #[cfg(feature = "cuda")]
@@ -1068,7 +1068,18 @@ impl Model {
                     .filter(|t| t.0.ends_with("_exps.bias"))
                     .map(|t| t.1.nbytes)
                     .sum();
-                v.plan(&model.experts, model.cfg.layers, trunk + biases as usize);
+                // Room for 4,096 positions of keys and values.
+                let kv: usize = (0..model.cfg.layers)
+                    .map(|l| {
+                        let (nkv, hd, _) = model.attn_shape(l);
+                        4096 * nkv * hd * 4
+                    })
+                    .sum();
+                v.plan(
+                    &model.experts,
+                    model.cfg.layers,
+                    trunk + biases as usize + kv,
+                );
                 // Asked for on a Mac: in place of Metal.
                 #[cfg(target_os = "macos")]
                 {
@@ -1314,6 +1325,40 @@ impl Model {
             .as_ref()
             .filter(|_| self.backend() == "vulkan")?
             .matmul_each(ms, xs)
+    }
+
+    /// [`ops::Ops::attention`] on Vulkan, after `q`'s own keys and values are
+    /// in the cache; None when it does not run there.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_attention(
+        &self,
+        a: &ops::Attn,
+        q: &[Vec<f32>],
+        cache: (KvRef, KvRef),
+        pos: usize,
+        (nkv, hd): (usize, usize),
+        sinks: Option<&[f32]>,
+    ) -> Option<Vec<Vec<f32>>> {
+        let v = self
+            .vulkan
+            .as_ref()
+            .filter(|_| self.backend() == "vulkan")?;
+        let (KvRef::Half(k), KvRef::Half(vals)) = cache else {
+            return None;
+        };
+        let job = crate::vulkan::Attention {
+            layer: a.layer,
+            k,
+            v: vals,
+            pos,
+            nh: self.cfg.n_heads,
+            nkv,
+            hd,
+            window: a.window,
+            sinks,
+            scale: a.scale,
+        };
+        v.attention(&job, q)
     }
 
     /// Experts in the Vulkan GPU's memory.

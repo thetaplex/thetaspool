@@ -18,7 +18,9 @@ use ash::vk;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+mod attention;
 mod experts;
+pub(crate) use attention::Attention;
 pub(crate) use experts::Moe;
 
 /// Tokens per thread (`NT` in matvec.comp).
@@ -43,6 +45,7 @@ macro_rules! spv {
         include_bytes!(concat!($name, ".spv")).as_slice()
     };
 }
+use spv;
 
 /// Weight types with a kernel, and their SPIR-V.
 const TYPES: [(GgmlType, &[u8]); 6] = [
@@ -84,6 +87,10 @@ struct State {
     weight_bytes: usize,
     /// The experts' biases by layer; None when they did not fit.
     biases: HashMap<usize, Option<Buf>>,
+    /// Copies of the layers' keys and values.
+    mirrors: HashMap<usize, attention::Mirror>,
+    /// Attention pipelines by head size, made on first use.
+    attention: Vec<(usize, vk::Pipeline)>,
     /// The routed experts held in the GPU's memory.
     slots: experts::Slots,
     /// Inputs, activations and results of one submission, grown as needed.
@@ -555,6 +562,8 @@ impl Vulkan {
                 weights: HashMap::new(),
                 weight_bytes: 0,
                 biases: HashMap::new(),
+                mirrors: HashMap::new(),
+                attention: Vec::new(),
                 slots: experts::Slots::default(),
                 up: None,
                 work: None,
@@ -978,6 +987,7 @@ impl Drop for Vulkan {
             .drain()
             .filter_map(|(_, b)| b)
             .chain(st.slots.drain())
+            .chain(st.mirrors.drain().map(|m| m.1.buf))
             .chain(st.biases.drain().filter_map(|(_, b)| b))
             .chain(st.up.take())
             .chain(st.work.take())
@@ -994,10 +1004,12 @@ impl Drop for Vulkan {
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
+            let attention = self.st.get_mut().unwrap().attention.iter().map(|p| p.1);
             for p in self
                 .pipelines
                 .iter()
                 .map(|p| p.1)
+                .chain(attention)
                 .chain([self.act, self.sum])
             {
                 d.destroy_pipeline(p, None);

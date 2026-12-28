@@ -1,0 +1,322 @@
+//! Attention on the GPU (ADR 50). The CPU's f16 keys and values stay the
+//! sequence state; the GPU holds a copy of each layer's and takes the new rows
+//! with every submission.
+
+use super::{Buf, Kind, NONE, State, Vulkan, pipeline, spv};
+use crate::kv::Half;
+use crate::model::timed;
+
+/// A layer's keys and values in the GPU's memory.
+pub(super) struct Mirror {
+    pub(super) buf: Buf,
+    /// Positions `buf` holds: keys from 0, values from `cap` rows on.
+    cap: usize,
+    /// What `buf` holds, to tell whether a sequence still starts with it: keys
+    /// and values in turn, row by row.
+    /// ponytail: a second copy in RAM; hashes per block if long contexts matter.
+    held: [Vec<u16>; 2],
+    /// The cache it was copied from.
+    from: usize,
+}
+
+/// One attention call's cache and heads.
+pub(crate) struct Attention<'a> {
+    pub layer: usize,
+    /// Keys and values of every position, the queries' own included.
+    pub k: &'a [Half],
+    pub v: &'a [Half],
+    /// Position of the first query.
+    pub pos: usize,
+    pub nh: usize,
+    pub nkv: usize,
+    pub hd: usize,
+    pub window: usize,
+    pub sinks: Option<&'a [f32]>,
+    pub scale: f32,
+}
+
+fn bits(x: &[Half]) -> &[u16] {
+    // SAFETY: a `Half` is a `u16` by another name.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), x.len()) }
+}
+
+/// How many of the first `pos` rows of `w` values a mirror made from `from`
+/// still shares with `now`.
+fn shared_rows(held: &[Vec<u16>; 2], from: usize, now: [&[u16]; 2], pos: usize, w: usize) -> usize {
+    let have = held[0].len() / w;
+    let row = |i: usize| (0..2).all(|s| held[s][i * w..(i + 1) * w] == now[s][i * w..(i + 1) * w]);
+    // A reply's next token, or a rewind, of the sequence the mirror follows:
+    // two rows tell. Anything else is compared row by row.
+    if now[0].as_ptr() as usize == from && pos <= have && pos > 0 && row(pos - 1) && row(pos / 2) {
+        return pos;
+    }
+    (0..have.min(pos))
+        .find(|&i| !row(i))
+        .unwrap_or(have.min(pos))
+}
+
+impl Vulkan {
+    /// Each row of `q` (`nh` heads of `hd`) attending causally; None when it
+    /// cannot run here.
+    pub(crate) fn attention(&self, a: &Attention, q: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+        let (t, w) = (q.len(), a.nkv * a.hd);
+        if t == 0 || !a.hd.is_multiple_of(16) || !self.takes(t) {
+            return None;
+        }
+        let rows = a.pos + t;
+        let (k, v) = (bits(a.k), bits(a.v));
+        assert_eq!((k.len(), v.len()), (rows * w, rows * w));
+        let width = a.nh * a.hd;
+        let qn = t * width;
+        let sinks = a.sinks.map_or(0, <[f32]>::len);
+        let words = 2 * qn + sinks;
+        if words * 4 > self.max_range {
+            return None;
+        }
+        let mut st = self.st.lock().unwrap();
+        let st = &mut *st;
+        let pipeline = self.attention_pipeline(st, a.hd)?;
+        let mut mirror = self.mirror(st, a.layer, rows, w)?;
+        let from = shared_rows(&mirror.held, mirror.from, [k, v], a.pos, w);
+        let new = (rows - from) * w * 2;
+        let upload = qn * 4 + sinks * 4 + 2 * new;
+        let out = (|| {
+            let (up, _, upp) = self.grow(&mut st.up, upload, Kind::Up)?;
+            let (work, set, _) = self.grow(&mut st.work, words * 4, Kind::Local)?;
+            let (down, _, downp) = self.grow(&mut st.down, qn * 4, Kind::Down)?;
+            let mut at = upp;
+            let mut put = |bytes: *const u8, len: usize| unsafe {
+                std::ptr::copy_nonoverlapping(bytes, at, len);
+                at = at.add(len);
+            };
+            for q in q {
+                assert_eq!(q.len(), width);
+                put(q.as_ptr().cast(), width * 4);
+            }
+            if let Some(s) = a.sinks {
+                put(s.as_ptr().cast(), sinks * 4);
+            }
+            let direct = self.mapped(&mirror.buf);
+            for (side, x) in [k, v].into_iter().enumerate() {
+                let tail = &x[from * w..];
+                if direct {
+                    let to = (side * mirror.cap + from) * w * 2;
+                    let tail_bytes = tail.as_ptr().cast::<u8>();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(tail_bytes, mirror.buf.ptr.add(to), new);
+                    }
+                } else {
+                    put(tail.as_ptr().cast(), new);
+                }
+            }
+            let push = [
+                0,
+                (qn + sinks) as u32,
+                if sinks > 0 { qn as u32 } else { NONE },
+                a.nh as u32,
+                a.nkv as u32,
+                a.pos as u32,
+                a.window as u32,
+                a.scale.to_bits(),
+                (mirror.cap * w / 2) as u32,
+            ];
+            let done = timed(". vk attention", || {
+                self.submit(|_| {
+                    let input = (qn + sinks) * 4;
+                    self.copy(up, 0, work, 0, input);
+                    if !direct {
+                        for side in 0..2 {
+                            let to = (side * mirror.cap + from) * w * 2;
+                            self.copy(up, input + side * new, mirror.buf.buf, to, new);
+                        }
+                    }
+                    self.barrier();
+                    self.bind(0, mirror.buf.set);
+                    self.bind(1, set);
+                    self.dispatch(pipeline, &push, a.nh * 64, t);
+                    self.barrier();
+                    self.copy(work, (qn + sinks) * 4, down, 0, qn * 4);
+                })
+                .and_then(|()| self.wait())
+            });
+            if let Err(e) = done {
+                eprintln!("vulkan: {e}; running this attention on the CPU");
+                return None;
+            }
+            let y = unsafe { std::slice::from_raw_parts(downp.cast::<f32>(), qn) };
+            Some(y.chunks(width).map(<[f32]>::to_vec).collect::<Vec<_>>())
+        })();
+        if out.is_some() {
+            for (held, x) in mirror.held.iter_mut().zip([k, v]) {
+                held.truncate(from * w);
+                held.extend_from_slice(&x[from * w..]);
+            }
+            mirror.from = k.as_ptr() as usize;
+        } else {
+            mirror.held = Default::default();
+        }
+        st.mirrors.insert(a.layer, mirror);
+        out
+    }
+
+    /// Layer `layer`'s mirror, taken out of `st`, with room for `rows`
+    /// positions of `w` values; None when the budget has none.
+    fn mirror(&self, st: &mut State, layer: usize, rows: usize, w: usize) -> Option<Mirror> {
+        let old = st.mirrors.remove(&layer);
+        if let Some(m) = old {
+            if m.cap >= rows && m.buf.size >= 4 * m.cap * w {
+                return Some(m);
+            }
+            st.weight_bytes -= m.buf.size;
+            self.free(m.buf);
+        }
+        let cap = rows.next_power_of_two().max(1024);
+        let size = 4 * cap * w;
+        if size > self.max_range || st.weight_bytes + st.slots.bytes() + size > self.budget {
+            return None;
+        }
+        let buf = self.alloc(size, Kind::Local).ok()?;
+        st.weight_bytes += size;
+        Some(Mirror {
+            buf,
+            cap,
+            held: Default::default(),
+            from: 0,
+        })
+    }
+
+    fn attention_pipeline(&self, st: &mut State, hd: usize) -> Option<ash::vk::Pipeline> {
+        if let Some(p) = st.attention.iter().find(|p| p.0 == hd) {
+            return Some(p.1);
+        }
+        let spv = spv!("attention");
+        let p = pipeline(&self.device, self.layout, spv, Some(hd as u32))
+            .inspect_err(|e| eprintln!("vulkan: {e}"))
+            .ok()?;
+        st.attention.push((hd, p));
+        Some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mirror_keeps_only_the_shared_start() {
+        let w = 2;
+        let k: Vec<u16> = (0..8).collect();
+        let held = [k.clone(), k.clone()];
+        let from = k.as_ptr() as usize;
+        // The next token and a rewind of the same cache.
+        assert_eq!(shared_rows(&held, from, [&k, &k], 4, w), 4);
+        assert_eq!(shared_rows(&held, from, [&k, &k], 2, w), 2);
+        // Another sequence that parts at row 2, and rows the mirror lacks.
+        let mut other = k.clone();
+        other[5] = 99;
+        other.extend([1, 2]);
+        assert_eq!(shared_rows(&held, from, [&other, &other], 5, w), 2);
+        assert_eq!(shared_rows(&held, 0, [&k, &k], 4, w), 4);
+        assert_eq!(shared_rows(&Default::default(), 0, [&k, &k], 4, w), 0);
+    }
+
+    /// The shader against the CPU's attention: windows, sinks, grouped heads,
+    /// a prompt then single tokens, a rewind and another sequence. Skipped
+    /// (passes) without a Vulkan device.
+    #[test]
+    fn attention_matches_cpu() {
+        use crate::kv::Kv;
+        use crate::model::attend::{Heads, Keys, attend};
+        let Some(v) = Vulkan::with_lanes(super::super::LANES) else {
+            eprintln!("no Vulkan device, skipping");
+            return;
+        };
+        let value = |i: usize| ((i * 2654435761) % 1000) as f32 / 250.0 - 2.0;
+        for (layer, (nkv, group, hd, window)) in [
+            (2, 4, 16, 0),
+            (1, 8, 64, 0),
+            (2, 2, 32, 100),
+            (1, 1, 256, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let nh = nkv * group;
+            let sinks: Vec<f32> = (0..nh).map(|h| value(h) + 1.0).collect();
+            for sinks in [None, Some(sinks.as_slice())] {
+                // Two sequences; the first is rewound and resumed.
+                let mut kc = [Kv::new(false), Kv::new(false)];
+                let mut vc = [Kv::new(false), Kv::new(false)];
+                let steps = [
+                    (0, 0, 70),
+                    (0, 70, 1),
+                    (0, 71, 1),
+                    (0, 68, 2),
+                    (1, 0, 300),
+                    (0, 70, 1),
+                ];
+                for (seq, pos, t) in steps {
+                    let (kc, vc) = (&mut kc[seq], &mut vc[seq]);
+                    kc.truncate(pos * nkv * hd);
+                    vc.truncate(pos * nkv * hd);
+                    let row = |p: usize, salt: usize| -> Vec<f32> {
+                        (0..nkv * hd)
+                            .map(|d| value(salt + seq * 7919 + p * 131 + d))
+                            .collect()
+                    };
+                    for p in pos..pos + t {
+                        kc.extend_from_slice(&row(p, 1));
+                        vc.extend_from_slice(&row(p, 2));
+                    }
+                    let q: Vec<Vec<f32>> = (0..t)
+                        .map(|i| (0..nh * hd).map(|d| value(i * 997 + d + pos)).collect())
+                        .collect();
+                    let (crate::kv::KvRef::Half(k), crate::kv::KvRef::Half(val)) =
+                        (kc.view(), vc.view())
+                    else {
+                        unreachable!()
+                    };
+                    let job = Attention {
+                        layer,
+                        k,
+                        v: val,
+                        pos,
+                        nh,
+                        nkv,
+                        hd,
+                        window,
+                        sinks,
+                        scale: 0.25,
+                    };
+                    let got = v.attention(&job, &q).expect("vulkan attention");
+                    let keys: Vec<Keys> = (pos..pos + t)
+                        .map(|p| {
+                            let lo = if window > 0 {
+                                (p + 1).saturating_sub(window)
+                            } else {
+                                0
+                            };
+                            Keys::Span(lo, p + 1)
+                        })
+                        .collect();
+                    let heads = Heads {
+                        nkv,
+                        group,
+                        hd,
+                        scale: 0.25,
+                    };
+                    let qs: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
+                    let want = attend(heads, &qs, kc.view(), vc.view(), &keys, sinks, None);
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        for (d, (g, w)) in g.iter().zip(w).enumerate() {
+                            assert!(
+                                (g - w).abs() < 2e-3,
+                                "{nkv}x{group}x{hd} seq {seq} pos {pos} token {i} at {d}: {g} vs {w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

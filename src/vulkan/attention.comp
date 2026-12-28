@@ -1,0 +1,108 @@
+// Causal attention over f16 keys and values (ADR 50), as `attend` in
+// src/model/attend.rs. One workgroup per query head and token; its 64 threads
+// take the keys in turn, each with its own online softmax, and join them at the
+// end.
+#version 450
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HD = 64u; // head size, a multiple of 16
+
+// Keys then values from `v_off`, `nkv * HD` f16 a position.
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
+
+layout(push_constant) uniform P {
+    uint q_off; // words, as the offsets below
+    uint o_off;
+    uint sink_off; // NONE: no sinks
+    uint nh;
+    uint nkv;
+    uint pos; // of token 0
+    uint window; // 0: every key
+    float scale;
+    uint v_off;
+} p;
+
+#define NONE 0xFFFFFFFFu
+#define LOWEST -3.0e38
+
+shared float top[64];
+shared float total[64];
+shared float part[64][16];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint half_hd = HD / 2u;
+    uint row = p.nkv * half_hd;
+    uint head = (h / (p.nh / p.nkv)) * half_hd;
+    uint hi = p.pos + t + 1u;
+    uint lo = p.window > 0u && hi > p.window ? hi - p.window : 0u;
+
+    float q[HD];
+    float acc[HD];
+    uint qb = p.q_off + (t * p.nh + h) * HD;
+    for (uint d = 0u; d < HD; d++) {
+        q[d] = uintBitsToFloat(m[qb + d]);
+        acc[d] = 0.0;
+    }
+    float top_score = LOWEST;
+    float den = 0.0;
+    for (uint j = lo + tid; j < hi; j += 64u) {
+        uint at = j * row + head;
+        float s = 0.0;
+        for (uint i = 0u; i < half_hd; i++) {
+            vec2 k = unpackHalf2x16(w[at + i]);
+            s += k.x * q[2u * i] + k.y * q[2u * i + 1u];
+        }
+        s *= p.scale;
+        float weight = 1.0;
+        if (s > top_score) {
+            float r = exp(top_score - s);
+            den *= r;
+            for (uint d = 0u; d < HD; d++) {
+                acc[d] *= r;
+            }
+            top_score = s;
+        } else {
+            weight = exp(s - top_score);
+        }
+        den += weight;
+        for (uint i = 0u; i < half_hd; i++) {
+            vec2 v = unpackHalf2x16(w[p.v_off + at + i]);
+            acc[2u * i] += weight * v.x;
+            acc[2u * i + 1u] += weight * v.y;
+        }
+    }
+
+    // A sink is one more key, with a value of zero.
+    float sink = p.sink_off == NONE ? LOWEST : uintBitsToFloat(m[p.sink_off + h]);
+    top[tid] = top_score;
+    total[tid] = den;
+    barrier();
+    float best = sink;
+    for (uint i = 0u; i < 64u; i++) {
+        best = max(best, top[i]);
+    }
+    float sum = p.sink_off == NONE ? 0.0 : exp(sink - best);
+    for (uint i = 0u; i < 64u; i++) {
+        sum += total[i] * exp(top[i] - best);
+    }
+    float mine = exp(top_score - best);
+    uint ob = p.o_off + (t * p.nh + h) * HD;
+    for (uint c = 0u; c < HD; c += 16u) {
+        barrier();
+        for (uint d = 0u; d < 16u; d++) {
+            part[tid][d] = mine * acc[c + d];
+        }
+        barrier();
+        if (tid < 16u) {
+            float s = 0.0;
+            for (uint i = 0u; i < 64u; i++) {
+                s += part[i][tid];
+            }
+            m[ob + c + tid] = floatBitsToUint(s / sum);
+        }
+    }
+}

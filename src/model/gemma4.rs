@@ -179,6 +179,7 @@ impl Model {
                 unreachable!("gemma4 layers are all attention")
             };
             let spec = Attn {
+                layer: l,
                 window: if c.swa_layers[l] { c.swa } else { 0 },
                 sinks: None,
                 scale: 1.0,

@@ -68,6 +68,9 @@ pub(super) struct Ffn<'a> {
 /// One attention call: keys from position `pos - window + 1` (all when 0),
 /// learned per-head sink logits from tensor `sinks` if any.
 pub(super) struct Attn<'a> {
+    /// The layer whose caches these are.
+    #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+    pub layer: usize,
     pub window: usize,
     pub sinks: Option<&'a str>,
     pub scale: f32,
@@ -528,6 +531,17 @@ impl Ops for CpuOps<'_> {
         for (k, v) in k.iter().zip(v) {
             kc.extend_from_slice(k);
             vc.extend_from_slice(v);
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(y) = self.0.vulkan_attention(
+            a,
+            q,
+            (kc.view(), vc.view()),
+            pos,
+            (nkv, hd),
+            sinks.as_deref(),
+        ) {
+            return y;
         }
         // ponytail: sliding-window layers keep their whole cache; trim it if memory matters.
         let keys: Vec<Keys> = (pos..pos + q.len())

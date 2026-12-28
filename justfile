@@ -36,6 +36,7 @@ shaders:
     glslangValidator -V --target-env vulkan1.1 -DQ5K -o src/vulkan/matvec_q5k.spv src/vulkan/matvec.comp
     glslangValidator -V --target-env vulkan1.1 -o src/vulkan/act.spv src/vulkan/act.comp
     glslangValidator -V --target-env vulkan1.1 -o src/vulkan/sum.spv src/vulkan/sum.comp
+    glslangValidator -V --target-env vulkan1.1 -o src/vulkan/attention.spv src/vulkan/attention.comp
 
 # Generate text: just run path/to/model.gguf "Your prompt"
 run model prompt="Write a haiku about SSDs.":

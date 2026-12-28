@@ -24,6 +24,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- A model that almost fills the RAM is no longer killed out of memory on Linux: the budget counts the tokenizer and all batch rows, an evicted expert is unlocked, and the cache gives way when free memory runs short (ADR 43).
 - `serve` with gpt-oss failed with "cannot perform a containment check on this value" when a chat had an assistant message with null `content`, as clients send after a tool call. It also failed on `content` given as a list of text parts.
 
 ## [0.2.0] - 2026-12-26

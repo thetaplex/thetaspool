@@ -726,8 +726,15 @@ pub struct Stats {
 }
 
 impl Engine {
-    pub fn new(model: Model, states: usize, batch: usize, name: String) -> io::Result<Self> {
-        let tok = Tokenizer::from_gguf(&model.g)?;
+    /// `tok` is the model's tokenizer, loaded before the expert budget was set
+    /// so that the budget counts its memory.
+    pub fn new(
+        model: Model,
+        tok: Tokenizer,
+        states: usize,
+        batch: usize,
+        name: String,
+    ) -> io::Result<Self> {
         let template = ChatTemplate::from_model(&model)?;
         let stop = stop_tokens(&model, &tok);
         let turn_end = [

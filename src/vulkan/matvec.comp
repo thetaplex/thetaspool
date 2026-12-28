@@ -31,6 +31,8 @@ layout(constant_id = 1) const uint TILE = 1u;   // 1 or 4
 layout(constant_id = 2) const uint NT = 8u;     // tokens a workgroup takes: 1 or 8
 
 layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+// The same weights 16 bytes a load, which is what makes a GPU read them fast.
+layout(std430, set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; };
 // x, the index lists and y; floats as their bits.
 layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
 // The same buffer for x, 4 values a load: x rows start at a multiple of 4.
@@ -84,27 +86,53 @@ vec4 values(uvec4 n) {
 }
 #endif
 
-// `Run open_run(base, u)`: the header of run `u` (32 weights) of the row at
-// byte `base`. `vec4 weights(run, i)`: its weights 4i to 4i + 3, i below 8.
+// The 4 words from word `off` (below 4) of `a` on, into `b`.
+uvec4 from(uvec4 a, uvec4 b, uint off) {
+    switch (off) {
+    case 0u: return a;
+    case 1u: return uvec4(a.yzw, b.x);
+    case 2u: return uvec4(a.zw, b.xy);
+    default: return uvec4(a.w, b.xyz);
+    }
+}
+
+// Each word of `v` from bit `sh` on, filled from the word after it in `n`.
+uvec4 bytes_from(uvec4 v, uvec4 n, uint sh) {
+    // Two shifts, as a shift by 32 is undefined.
+    return (v >> sh) | ((n << 1) << (31u - sh));
+}
+
+// `Run open_run(base, u)`: run `u` (32 weights) of the row at byte `base`,
+// loaded. `vec4 weights(run, i)`: its weights 4i to 4i + 3, i below 8.
 #if defined(Q8_0)
-struct Run { float d; uint at; uint sh; };
+// The 32 weights.
+struct Run { float d; uvec4 v0; uvec4 v1; };
 
 Run open_run(uint base, uint u) {
     uint o = base + u * 34u;
-    // The weights start at o + 2: word i0, bit sh (0 or 16). Do not write
-    // i0 as (o + 2u) >> 2: Adreno's compiler (driver 31.0.160) drops the
+    // The weights start at o + 2: word `at`, bit sh (0 or 16). Do not write
+    // `at` as (o + 2u) >> 2: Adreno's compiler (driver 31.0.160) drops the
     // carry of that sum and reads one word too early.
-    return Run(half_at(o), (o >> 2) + ((o >> 1) & 1u), 16u - (o & 2u) * 8u);
+    uint at = (o >> 2) + ((o >> 1) & 1u);
+    uint sh = 16u - (o & 2u) * 8u;
+    uint k = at >> 2;
+    uint off = at & 3u;
+    uvec4 a = w4[k];
+    uvec4 b = w4[k + 1u];
+    uvec4 c = w4[k + 2u];
+    uvec4 x = from(a, b, off);
+    uvec4 y = from(b, c, off);
+    return Run(half_at(o), bytes_from(x, uvec4(x.yzw, y.x), sh),
+               bytes_from(y, uvec4(y.yzw, c[off]), sh));
 }
 
 vec4 weights(Run r, uint i) {
-    // Two shifts, as a shift by 32 is undefined.
-    uint v = (w[r.at + i] >> r.sh) | ((w[r.at + i + 1u] << 1) << (31u - r.sh));
+    uint v = i < 4u ? r.v0[i] : r.v1[i - 4u];
     return r.d * vec4(ivec4(int(v)) << ivec4(24, 16, 8, 0) >> 24);
 }
 #elif defined(Q4_0) || defined(IQ4NL) || defined(MXFP4)
 // Byte j holds weight j in its low 4 bits and weight j + 16 above.
-struct Run { float d; uint at; uint sh; };
+struct Run { float d; uvec4 v; };
 
 Run open_run(uint base, uint u) {
 #if defined(MXFP4)
@@ -120,13 +148,16 @@ Run open_run(uint base, uint u) {
 #endif
     // The carry is added by hand, as in Q8_0.
     uint low = (o & 3u) + skip;
-    return Run(d, (o >> 2) + (low >> 2), (low & 3u) * 8u);
+    uint at = (o >> 2) + (low >> 2);
+    uint off = at & 3u;
+    uvec4 a = w4[at >> 2];
+    uvec4 b = w4[(at >> 2) + 1u];
+    uvec4 x = from(a, b, off);
+    return Run(d, bytes_from(x, uvec4(x.yzw, b[off]), (low & 3u) * 8u));
 }
 
 vec4 weights(Run r, uint i) {
-    uint j = r.at + (i & 3u);
-    uint v = (w[j] >> r.sh) | ((w[j + 1u] << 1) << (31u - r.sh));
-    uvec4 n = (uvec4(v) >> (uvec4(0u, 8u, 16u, 24u) + (i >> 2) * 4u)) & 15u;
+    uvec4 n = (uvec4(r.v[i & 3u]) >> (uvec4(0u, 8u, 16u, 24u) + (i >> 2) * 4u)) & 15u;
 #if defined(Q4_0)
     return r.d * (vec4(n) - 8.0);
 #else
@@ -135,7 +166,29 @@ vec4 weights(Run r, uint i) {
 }
 #elif defined(Q4K) || defined(Q5K)
 // Sub-block j of block b: 32 weights, one 6-bit scale and minimum.
-struct Run { float d; float dmin; uint at; uint sh; uint high; uint j; };
+struct Run {
+    float d;
+    float dmin;
+    uint sh;
+    uint j;
+    uvec4 v0;
+    uvec4 v1;
+#if defined(Q5K)
+    uvec4 h0; // the block's high bits
+    uvec4 h1;
+#endif
+};
+
+// The 8 words from word `at`.
+void eight(uint at, out uvec4 x, out uvec4 y) {
+    uint k = at >> 2;
+    uint off = at & 3u;
+    uvec4 a = w4[k];
+    uvec4 b = w4[k + 1u];
+    uvec4 c = w4[k + 2u];
+    x = from(a, b, off);
+    y = from(b, c, off);
+}
 
 Run open_run(uint base, uint u) {
     uint b = u >> 3;
@@ -157,15 +210,25 @@ Run open_run(uint base, uint u) {
         sc = (a & 0xFu) | ((byte_at(o + j) >> 6) << 4);
         mn = (a >> 4) | ((byte_at(o + 4u + j) >> 6) << 4);
     }
-    return Run(half_at(o) * float(sc), half_at(o + 2u) * float(mn),
-               (qs + 32u * (j >> 1)) >> 2, (j & 1u) * 4u, (o + 16u) >> 2, j);
+    Run r;
+    r.d = half_at(o) * float(sc);
+    r.dmin = half_at(o + 2u) * float(mn);
+    r.sh = (j & 1u) * 4u;
+    r.j = j;
+    eight((qs + 32u * (j >> 1)) >> 2, r.v0, r.v1);
+#if defined(Q5K)
+    eight((o + 16u) >> 2, r.h0, r.h1);
+#endif
+    return r;
 }
 
 vec4 weights(Run r, uint i) {
-    uvec4 n = (uvec4(w[r.at + i]) >> (uvec4(0u, 8u, 16u, 24u) + r.sh)) & 15u;
+    uint v = i < 4u ? r.v0[i] : r.v1[i - 4u];
+    uvec4 n = (uvec4(v) >> (uvec4(0u, 8u, 16u, 24u) + r.sh)) & 15u;
 #if defined(Q5K)
     // Bit j of the block's i-th high byte is the fifth bit.
-    n |= ((uvec4(w[r.high + i]) >> (uvec4(0u, 8u, 16u, 24u) + r.j)) & 1u) << 4;
+    uint high = i < 4u ? r.h0[i] : r.h1[i - 4u];
+    n |= ((uvec4(high) >> (uvec4(0u, 8u, 16u, 24u) + r.j)) & 1u) << 4;
 #endif
     return r.d * vec4(n) - r.dmin;
 }

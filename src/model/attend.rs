@@ -6,6 +6,8 @@
 //! keep each head's key order too: the result is bit for bit that of one dot
 //! product and one softmax per head.
 
+use crate::kv::{Half, KvRef};
+use crate::quant::f16_to_f32;
 use crate::team;
 use rayon::prelude::*;
 
@@ -65,19 +67,118 @@ pub(crate) struct Heads {
     pub scale: f32,
 }
 
+/// What the keys and values of a cache are made of.
+trait Elem: Copy + Default + Send + Sync {
+    /// The first `N` values of `s` as f32.
+    fn load<const N: usize>(s: &[Self]) -> [f32; N];
+
+    /// The 4 values at `p`.
+    ///
+    /// # Safety
+    /// `p` points to 4 of them.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn quad(p: *const Self) -> std::arch::aarch64::float32x4_t;
+}
+
+impl Elem for f32 {
+    #[inline(always)]
+    fn load<const N: usize>(s: &[Self]) -> [f32; N] {
+        *s.first_chunk().expect("N values")
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn quad(p: *const Self) -> std::arch::aarch64::float32x4_t {
+        // SAFETY: by this function's contract.
+        unsafe { std::arch::aarch64::vld1q_f32(p) }
+    }
+}
+
+/// `fcvtl`, baseline on ARM64 (`vcvt_f32_f16` is unstable).
+#[cfg(target_arch = "aarch64")]
+impl Elem for Half {
+    #[inline(always)]
+    fn load<const N: usize>(s: &[Self]) -> [f32; N] {
+        let s = &s[..N];
+        let mut out = [0.0f32; N];
+        let whole = N / 4 * 4;
+        for at in (0..whole).step_by(4) {
+            // SAFETY: `at + 4 <= N`, the length of both.
+            unsafe {
+                let v = Self::quad(s.as_ptr().add(at));
+                std::arch::aarch64::vst1q_f32(out.as_mut_ptr().add(at), v);
+            }
+        }
+        for at in whole..N {
+            out[at] = f16_to_f32(s[at].0);
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn quad(p: *const Self) -> std::arch::aarch64::float32x4_t {
+        let out: std::arch::aarch64::float32x4_t;
+        // SAFETY: by this function's contract; the conversion is baseline NEON.
+        unsafe {
+            let h = std::arch::aarch64::vld1_u16(p.cast());
+            std::arch::asm!("fcvtl {0:v}.4s, {1:v}.4h", out(vreg) out, in(vreg) h,
+                options(pure, nomem, nostack, preserves_flags));
+        }
+        out
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl Elem for Half {
+    #[inline(always)]
+    fn load<const N: usize>(s: &[Self]) -> [f32; N] {
+        let s = &s[..N];
+        std::array::from_fn(|i| f16_to_f32(s[i].0))
+    }
+}
+
+/// [`Half`] on a CPU that has F16C.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Default)]
+#[repr(transparent)]
+struct F16c(Half);
+
+#[cfg(target_arch = "x86_64")]
+impl Elem for F16c {
+    #[inline(always)]
+    fn load<const N: usize>(s: &[Self]) -> [f32; N] {
+        use std::arch::x86_64::*;
+        let s = &s[..N];
+        let mut out = [0.0f32; N];
+        let whole = N / 8 * 8;
+        for at in (0..whole).step_by(8) {
+            // SAFETY: `at + 8 <= N`, the length of both; a `F16c` slice is
+            // made only after F16C was detected (`attend`).
+            unsafe {
+                let v = _mm256_cvtph_ps(_mm_loadu_si128(s.as_ptr().add(at).cast()));
+                _mm256_storeu_ps(out.as_mut_ptr().add(at), v);
+            }
+        }
+        for at in whole..N {
+            out[at] = f16_to_f32(s[at].0.0);
+        }
+        out
+    }
+}
+
 /// One KV head's rows of a cache: position `p` starts at `p * step + offset`.
 #[derive(Clone, Copy)]
-struct Rows<'a> {
-    data: &'a [f32],
+struct Rows<'a, E> {
+    data: &'a [E],
     step: usize,
     offset: usize,
     /// The position of the first row in `data`.
     base: usize,
 }
 
-impl<'a> Rows<'a> {
+impl<'a, E: Elem> Rows<'a, E> {
     /// The rows of KV head `g` where they lie in a cache.
-    fn cached(h: Heads, cache: &'a [f32], g: usize) -> Self {
+    fn cached(h: Heads, cache: &'a [E], g: usize) -> Self {
         Self {
             data: cache,
             step: h.nkv * h.hd,
@@ -86,16 +187,16 @@ impl<'a> Rows<'a> {
         }
     }
 
-    fn at(&self, p: usize, hd: usize) -> &'a [f32] {
+    fn at(&self, p: usize, hd: usize) -> &'a [E] {
         &self.data[(p - self.base) * self.step + self.offset..][..hd]
     }
 }
 
 /// Positions `base..base + len` of each KV head of a cache, side by side: a
 /// head read in its own stride crowds into a few sets of the CPU's caches.
-fn pack(h: Heads, cache: &[f32], base: usize, len: usize, small: bool) -> Vec<f32> {
-    let mut packed = vec![0.0; h.nkv * len * h.hd];
-    let mut heads: Vec<(usize, &mut [f32])> = packed.chunks_mut(len * h.hd).enumerate().collect();
+fn pack<E: Elem>(h: Heads, cache: &[E], base: usize, len: usize, small: bool) -> Vec<E> {
+    let mut packed = vec![E::default(); h.nkv * len * h.hd];
+    let mut heads: Vec<(usize, &mut [E])> = packed.chunks_mut(len * h.hd).enumerate().collect();
     each(&mut heads, small, |(g, out)| {
         for (p, out) in out.chunks_mut(h.hd).enumerate() {
             out.copy_from_slice(Rows::cached(h, cache, *g).at(base + p, h.hd));
@@ -136,8 +237,36 @@ pub(crate) type Bias<'a> = &'a (dyn Fn(usize, usize, usize) -> f32 + Sync);
 pub(crate) fn attend(
     h: Heads,
     q: &[&[f32]],
-    kc: &[f32],
-    vc: &[f32],
+    kc: KvRef,
+    vc: KvRef,
+    keys: &[Keys],
+    sinks: Option<&[f32]>,
+    bias: Option<Bias>,
+) -> Vec<Vec<f32>> {
+    match (kc, vc) {
+        (KvRef::Full(k), KvRef::Full(v)) => attend_on(h, q, k, v, keys, sinks, bias),
+        (KvRef::Half(k), KvRef::Half(v)) => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                let wide = |x: &[Half]| {
+                    // SAFETY: `F16c` is a `Half` by another name.
+                    unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<F16c>(), x.len()) }
+                };
+                return attend_on(h, q, wide(k), wide(v), keys, sinks, bias);
+            }
+            attend_on(h, q, k, v, keys, sinks, bias)
+        }
+        _ => unreachable!("a layer's keys and values are of one kind"),
+    }
+}
+
+fn attend_on<E: Elem>(
+    h: Heads,
+    q: &[&[f32]],
+    kc: &[E],
+    vc: &[E],
     keys: &[Keys],
     sinks: Option<&[f32]>,
     bias: Option<Bias>,
@@ -256,11 +385,11 @@ pub(crate) fn attend(
 /// `sets` of neighbouring tokens that share a KV head, `KEYS` keys at a time,
 /// so that a key or value in cache serves all of them. `os[t]` is the output
 /// of the KV head's query heads for the `t`th token.
-fn together(
+fn together<E: Elem>(
     h: Heads,
     sets: &[Set],
-    kc: Rows,
-    vc: Rows,
+    kc: Rows<E>,
+    vc: Rows<E>,
     keys: &[Keys],
     (sinks, bias): (Option<&[f32]>, Option<Bias>),
     os: &mut [&mut [f32]],
@@ -302,10 +431,10 @@ fn together(
 
 /// The scaled dot products of `set`'s heads with the keys from `from` on,
 /// each plus its bias, if any.
-fn scores(
+fn scores<E: Elem>(
     h: Heads,
     set: &Set,
-    kc: Rows,
+    kc: Rows<E>,
     keys: &Keys,
     bias: Option<Bias>,
     from: usize,
@@ -323,29 +452,50 @@ fn scores(
 }
 
 /// [`scores`] without the bias, on the widest vectors there are.
-fn dots_scaled(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+fn dots_scaled<E: Elem>(
+    h: Heads,
+    set: &Set,
+    kc: Rows<E>,
+    keys: &Keys,
+    from: usize,
+    sc: &mut [Lanes],
+) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has AVX2.
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: the CPU has AVX2 and F16C.
         return unsafe { scores_avx2(h, set, kc, keys, from, sc) };
     }
     scores_body(h, set, kc, keys, from, sc)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn scores_avx2(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+#[target_feature(enable = "avx2,f16c")]
+fn scores_avx2<E: Elem>(
+    h: Heads,
+    set: &Set,
+    kc: Rows<E>,
+    keys: &Keys,
+    from: usize,
+    sc: &mut [Lanes],
+) {
     scores_body(h, set, kc, keys, from, sc)
 }
 
 #[inline(always)]
-fn scores_body(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut [Lanes]) {
+fn scores_body<E: Elem>(
+    h: Heads,
+    set: &Set,
+    kc: Rows<E>,
+    keys: &Keys,
+    from: usize,
+    sc: &mut [Lanes],
+) {
     let Heads { hd, scale, .. } = h;
     let key = |i: usize| kc.at(keys.at(from + i), hd);
     #[cfg(target_arch = "aarch64")]
     let done = match set.n {
-        1 if hd % 4 == 0 => neon::scores::<1>(&set.q, key, sc),
-        2 if hd % 4 == 0 => neon::scores::<2>(&set.q, key, sc),
+        1 if hd % 4 == 0 => neon::scores::<E, 1>(&set.q, key, sc),
+        2 if hd % 4 == 0 => neon::scores::<E, 2>(&set.q, key, sc),
         _ => 0,
     };
     #[cfg(not(target_arch = "aarch64"))]
@@ -353,7 +503,7 @@ fn scores_body(h: Heads, set: &Set, kc: Rows, keys: &Keys, from: usize, sc: &mut
     let tiles = done + (sc.len() - done) / TILE * TILE;
     for (t, sc) in sc[done..tiles].chunks_exact_mut(TILE).enumerate() {
         let at = done + t * TILE;
-        let k: [&[f32]; TILE] = std::array::from_fn(|i| key(at + i));
+        let k: [&[E]; TILE] = std::array::from_fn(|i| key(at + i));
         for i in 0..TILE {
             let ahead = at + i + AHEAD;
             if from + ahead < keys.len() {
@@ -385,15 +535,15 @@ mod neon {
     /// `4 * GROUPS`; returns how many keys that was. `q[d][lane]` is a
     /// multiple of 4 long.
     #[inline(always)]
-    pub(super) fn scores<'a, const N: usize>(
+    pub(super) fn scores<'a, E: super::Elem + 'a, const N: usize>(
         q: &[Lanes],
-        key: impl Fn(usize) -> &'a [f32],
+        key: impl Fn(usize) -> &'a [E],
         sc: &mut [Lanes],
     ) -> usize {
         const TILE: usize = 4 * GROUPS;
         let hd = q.len();
         for (t, sc) in sc.chunks_exact_mut(TILE).enumerate() {
-            let k: [&[f32]; TILE] = std::array::from_fn(|i| &key(t * TILE + i)[..hd]);
+            let k: [&[E]; TILE] = std::array::from_fn(|i| &key(t * TILE + i)[..hd]);
             // SAFETY: NEON is baseline; every key holds `hd` floats, read
             // four at a time below `hd`, a multiple of 4.
             unsafe {
@@ -402,7 +552,7 @@ mod neon {
                 for d in (0..hd).step_by(4) {
                     for (g, a) in a.iter_mut().enumerate() {
                         let r: [float32x4_t; 4] =
-                            std::array::from_fn(|i| vld1q_f32(k[4 * g + i].as_ptr().add(d)));
+                            std::array::from_fn(|i| E::quad(k[4 * g + i].as_ptr().add(d)));
                         let lo = (vtrn1q_f32(r[0], r[1]), vtrn1q_f32(r[2], r[3]));
                         let hi = (vtrn2q_f32(r[0], r[1]), vtrn2q_f32(r[2], r[3]));
                         let pair = |a, b, second: bool| {
@@ -444,9 +594,9 @@ mod neon {
 /// Ask for `x`'s cache lines: a head's keys and values lie a stride apart,
 /// which the hardware prefetcher follows badly.
 #[inline(always)]
-fn prefetch(x: &[f32]) {
+fn prefetch<E>(x: &[E]) {
     #[cfg(target_arch = "x86_64")]
-    for line in x.chunks(16) {
+    for line in x.chunks(64 / size_of::<E>()) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         // SAFETY: a hint about memory that `x` borrows.
         unsafe { _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast()) };
@@ -457,17 +607,27 @@ fn prefetch(x: &[f32]) {
 
 /// Each lane of `q` times each of `keys`, summed in order.
 #[inline(always)]
-fn dots<const N: usize>(q: &[Lanes], keys: [&[f32]; N]) -> [Lanes; N] {
+fn dots<E: Elem, const N: usize>(q: &[Lanes], keys: [&[E]; N]) -> [Lanes; N] {
     let keys = keys.map(|k| &k[..q.len()]);
     // -0.0: what `Iterator::sum` starts from.
     let mut a = [[-0.0f32; L]; N];
-    for (d, q) in q.iter().enumerate() {
-        for (a, k) in a.iter_mut().zip(&keys) {
-            let x = k[d];
+    let mut add = |q: &Lanes, x: [f32; N]| {
+        for (a, x) in a.iter_mut().zip(x) {
             for (a, q) in a.iter_mut().zip(q) {
                 *a += q * x;
             }
         }
+    };
+    // Four values of each key at a time, so that f16 ones convert together.
+    let whole = q.len() / 4 * 4;
+    for d in (0..whole).step_by(4) {
+        let x = keys.map(|k| E::load::<4>(&k[d..]));
+        for i in 0..4 {
+            add(&q[d + i], x.map(|x| x[i]));
+        }
+    }
+    for d in whole..q.len() {
+        add(&q[d], keys.map(|k| E::load::<1>(&k[d..])[0]));
     }
     a
 }
@@ -494,22 +654,30 @@ fn softmax(h: Heads, set: &Set, lane: usize, sc: &[Lanes], sinks: Option<&[f32]>
 
 /// Adds to the `n` heads of `o` the values of the keys from `from` on, each
 /// times its weight in `w`.
-fn values(h: Heads, w: &[[f32; 2]], from: usize, vc: Rows, keys: &Keys, n: usize, o: &mut [f32]) {
+fn values<E: Elem>(
+    h: Heads,
+    w: &[[f32; 2]],
+    from: usize,
+    vc: Rows<E>,
+    keys: &Keys,
+    n: usize,
+    o: &mut [f32],
+) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has AVX2.
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: the CPU has AVX2 and F16C.
         return unsafe { values_avx2(h, w, from, vc, keys, n, o) };
     }
     values_body(h, w, from, vc, keys, n, o)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn values_avx2(
+#[target_feature(enable = "avx2,f16c")]
+fn values_avx2<E: Elem>(
     h: Heads,
     w: &[[f32; 2]],
     from: usize,
-    vc: Rows,
+    vc: Rows<E>,
     keys: &Keys,
     n: usize,
     o: &mut [f32],
@@ -520,11 +688,11 @@ fn values_avx2(
 /// `o[head] += w[key][head] * value[key]`, key by key, for the `n` heads of
 /// `o` (one or two).
 #[inline(always)]
-fn values_body(
+fn values_body<E: Elem>(
     h: Heads,
     w: &[[f32; 2]],
     first: usize,
-    vc: Rows,
+    vc: Rows<E>,
     keys: &Keys,
     n: usize,
     o: &mut [f32],
@@ -546,7 +714,7 @@ fn values_body(
                 if i + AHEAD < w.len() {
                     prefetch(&value(i + AHEAD)[at..at + SLICE]);
                 }
-                let v: &[f32; SLICE] = value(i)[at..at + SLICE].try_into().unwrap();
+                let v = E::load::<SLICE>(&value(i)[at..]);
                 for d in 0..SLICE {
                     x[d] += wx * v[d];
                     y[d] += wy * v[d];
@@ -563,10 +731,18 @@ fn values_body(
                 continue;
             }
             let v = &value(i)[from..];
-            o[from..]
-                .iter_mut()
-                .zip(v)
-                .for_each(|(o, v)| *o += w[j] * v);
+            let o = &mut o[from..];
+            let whole = v.len() / 8 * 8;
+            for at in (0..whole).step_by(8) {
+                let x = E::load::<8>(&v[at..]);
+                o[at..at + 8]
+                    .iter_mut()
+                    .zip(x)
+                    .for_each(|(o, x)| *o += w[j] * x);
+            }
+            for at in whole..v.len() {
+                o[at] += w[j] * E::load::<1>(&v[at..])[0];
+            }
         }
     }
 }
@@ -678,7 +854,34 @@ mod tests {
             let want = one_by_one(h, &q, &kc, &vc, &keys, sinks, bias);
             for team in [false, true] {
                 let _team = team.then(crate::team::enter);
-                let got = attend(h, &q, &kc, &vc, &keys, sinks, bias);
+                let got = attend(
+                    h,
+                    &q,
+                    KvRef::Full(&kc),
+                    KvRef::Full(&vc),
+                    &keys,
+                    sinks,
+                    bias,
+                );
+                // f16 caches: the same sums over the values they hold.
+                let half = |x: &[f32]| {
+                    let mut kv = crate::kv::Kv::new(false);
+                    kv.extend_from_slice(x);
+                    kv
+                };
+                let (hk, hv) = (half(&kc), half(&vc));
+                let wide = |kv: &crate::kv::Kv| match kv.view() {
+                    KvRef::Half(x) => x.iter().map(|h| f16_to_f32(h.0)).collect::<Vec<f32>>(),
+                    KvRef::Full(_) => unreachable!(),
+                };
+                let want_half = one_by_one(h, &q, &wide(&hk), &wide(&hv), &keys, sinks, bias);
+                let got_half = attend(h, &q, hk.view(), hv.view(), &keys, sinks, bias);
+                let same = got_half.iter().flatten().zip(want_half.iter().flatten());
+                assert!(
+                    same.into_iter().all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "f16: hd {} tokens {tokens} team {team}",
+                    h.hd
+                );
                 let bits = |v: &[Vec<f32>]| -> Vec<u32> {
                     v.iter().flatten().map(|x| x.to_bits()).collect()
                 };

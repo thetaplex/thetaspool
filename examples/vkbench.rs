@@ -28,17 +28,15 @@ fn main() {
     // Weights of the expert cases, ordinary numbers in every type, enough for
     // 96 matrices of 3072 x 3072 Q8_0.
     let weights: &'static [u8] = vec![0x3c; 96 * 3072 * 3072 / 32 * 34].leak();
-    let shapes = [1, 4, 16, 32, 64].map(|l| (l, 1)).into_iter();
-    for (lanes, tile) in shapes.chain([1, 4, 8, 16, 32, 64].map(|l| (l, 4))) {
-        let v = Vulkan::with_shape(lanes, tile).expect("no Vulkan");
-        if (lanes, tile) == (1, 1) {
-            println!("{}", v.name());
-        }
-        for ty in types {
+    // The weights of the first cases, made once: the GPU keeps a copy of each
+    // matrix it has seen.
+    let matrices: Vec<Vec<&'static [u8]>> = types
+        .iter()
+        .map(|&ty| {
             let (be, bb) = ty.block().unwrap();
             let cols = cols(ty);
             let mut s = 1u32;
-            let datas: Vec<&'static [u8]> = (0..MATRICES)
+            (0..MATRICES)
                 .map(|_| {
                     let mut data: Vec<u8> = (0..N * cols / be * bb)
                         .map(|_| {
@@ -56,7 +54,20 @@ fn main() {
                     }
                     &*data.leak()
                 })
-                .collect();
+                .collect()
+        })
+        .collect();
+    // One GPU for every shape.
+    let mut v = Vulkan::with_shape(1, 1).expect("no Vulkan: THETASPOOL_VULKAN=1 says why");
+    let shapes = [1, 4, 16, 32, 64].map(|l| (l, 1)).into_iter();
+    for (lanes, tile) in shapes.chain([1, 4, 8, 16, 32, 64].map(|l| (l, 4))) {
+        v.set_shape(lanes, tile);
+        if (lanes, tile) == (1, 1) {
+            println!("{}", v.name());
+        }
+        for (k, ty) in types.into_iter().enumerate() {
+            let cols = cols(ty);
+            let datas = &matrices[k];
             let ms: Vec<QMatrix> = datas.iter().map(|d| QMatrix::new(ty, N, cols, d)).collect();
             for n in [1usize, 64] {
                 let xs: Vec<&[f32]> = xs[..n].iter().map(|x| &x[..cols]).collect();
@@ -158,7 +169,6 @@ fn main() {
     }
     // Attention with gpt-oss-like heads: a prompt, and one token after it, with
     // every key and with a window of 128.
-    let v = Vulkan::with_shape(1, 1).expect("no Vulkan");
     for (t, pos) in [(1300usize, 0usize), (1, 1299)] {
         for window in [0usize, 128] {
             let Some(s) = v.bench_attention(t, pos, window) else {

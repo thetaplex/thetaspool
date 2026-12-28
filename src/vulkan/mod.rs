@@ -298,9 +298,16 @@ impl Vulkan {
     #[doc(hidden)]
     pub fn with_shape(lanes: u32, tile: u32) -> Option<Self> {
         let mut v = Self::new()?;
-        v.single = true;
-        v.respecialize((lanes, tile));
+        v.set_shape(lanes, tile);
         Some(v)
+    }
+
+    /// [`Self::with_shape`] on an open GPU: a driver may refuse to open one
+    /// many times in a process.
+    #[doc(hidden)]
+    pub fn set_shape(&mut self, lanes: u32, tile: u32) {
+        self.single = true;
+        self.respecialize((lanes, tile));
     }
 
     unsafe fn init(

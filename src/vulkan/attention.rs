@@ -60,7 +60,7 @@ impl Vulkan {
     /// cannot run here.
     pub(crate) fn attention(&self, a: &Attention, q: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
         let (t, w) = (q.len(), a.nkv * a.hd);
-        if t == 0 || !a.hd.is_multiple_of(16) || !self.takes(t) {
+        if t == 0 || ![16, 32, 64, 128, 256].contains(&a.hd) || !self.takes(t) {
             return None;
         }
         let rows = a.pos + t;

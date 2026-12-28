@@ -1,11 +1,12 @@
 // Causal attention over f16 keys and values (ADR 50), as `attend` in
-// src/model/attend.rs. One workgroup per query head and token; its 64 threads
-// take the keys in turn, each with its own online softmax, and join them at the
-// end.
+// src/model/attend.rs. One workgroup per query head and token, taking the keys
+// 64 at a time: first a thread a key computes its score, then a thread a
+// quarter-row of the values adds them with the softmax weights so far. No
+// thread holds more than a vec4 of the result, which keeps it in registers.
 #version 450
 
 layout(local_size_x = 64) in;
-layout(constant_id = 0) const uint HD = 64u; // head size, a multiple of 16
+layout(constant_id = 0) const uint HD = 64u; // head size
 
 // Keys then values from `v_off`, `nkv * HD` f16 a position.
 layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
@@ -26,83 +27,99 @@ layout(push_constant) uniform P {
 #define NONE 0xFFFFFFFFu
 #define LOWEST -3.0e38
 
-shared float top[64];
-shared float total[64];
-shared float part[64][16];
+// Heads of HD 16, 32, 64, 128 or 256.
+#define QUADS (HD / 4u)
+// Threads that share a quarter-row, taking the keys of a block in turn.
+#define SHARE (64u / QUADS)
+
+shared vec4 q[QUADS];
+shared float w_[64]; // scores of a block of keys, then their weights
+shared float top;    // the highest score so far, or the sink's
+shared float grow;   // what a new `top` scales the earlier sums by
+shared vec4 part[64];
+
+// Four f16 from word `at`.
+vec4 four(uint at) {
+    return vec4(unpackHalf2x16(w[at]), unpackHalf2x16(w[at + 1u]));
+}
 
 void main() {
     uint h = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint half_hd = HD / 2u;
-    uint row = p.nkv * half_hd;
-    uint head = (h / (p.nh / p.nkv)) * half_hd;
+    uint row = p.nkv * HD / 2u; // words of a position's keys
+    uint head = (h / (p.nh / p.nkv)) * HD / 2u;
     uint hi = p.pos + t + 1u;
     uint lo = p.window > 0u && hi > p.window ? hi - p.window : 0u;
 
-    float q[HD];
-    float acc[HD];
     uint qb = p.q_off + (t * p.nh + h) * HD;
-    for (uint d = 0u; d < HD; d++) {
-        q[d] = uintBitsToFloat(m[qb + d]);
-        acc[d] = 0.0;
+    if (tid < QUADS) {
+        uint at = qb + 4u * tid;
+        q[tid] = uintBitsToFloat(uvec4(m[at], m[at + 1u], m[at + 2u], m[at + 3u]));
     }
-    float top_score = LOWEST;
-    float den = 0.0;
-    for (uint j = lo + tid; j < hi; j += 64u) {
-        uint at = j * row + head;
-        float s = 0.0;
-        for (uint i = 0u; i < half_hd; i++) {
-            vec2 k = unpackHalf2x16(w[at + i]);
-            s += k.x * q[2u * i] + k.y * q[2u * i + 1u];
-        }
-        s *= p.scale;
-        float weight = 1.0;
-        if (s > top_score) {
-            float r = exp(top_score - s);
-            den *= r;
-            for (uint d = 0u; d < HD; d++) {
-                acc[d] *= r;
+    // A sink is one more key, with a value of zero.
+    if (tid == 0u) {
+        top = p.sink_off == NONE ? LOWEST : uintBitsToFloat(m[p.sink_off + h]);
+    }
+    float den = p.sink_off == NONE ? 0.0 : 1.0; // thread 0's sum of weights
+    uint quad = tid % QUADS;
+    uint turn = tid / QUADS;
+    vec4 acc = vec4(0.0);
+    barrier();
+
+    for (uint base = lo; base < hi; base += 64u) {
+        uint keys = min(64u, hi - base);
+        if (tid < keys) {
+            uint at = (base + tid) * row + head;
+            float s = 0.0;
+            for (uint i = 0u; i < QUADS; i++) {
+                s += dot(four(at + 2u * i), q[i]);
             }
-            top_score = s;
-        } else {
-            weight = exp(s - top_score);
+            w_[tid] = s * p.scale;
         }
-        den += weight;
-        for (uint i = 0u; i < half_hd; i++) {
-            vec2 v = unpackHalf2x16(w[p.v_off + at + i]);
-            acc[2u * i] += weight * v.x;
-            acc[2u * i + 1u] += weight * v.y;
+        barrier();
+        if (tid == 0u) {
+            float best = top;
+            for (uint j = 0u; j < keys; j++) {
+                best = max(best, w_[j]);
+            }
+            grow = exp(top - best);
+            top = best;
         }
+        barrier();
+        if (tid < keys) {
+            w_[tid] = exp(w_[tid] - top);
+        }
+        barrier();
+        if (tid == 0u) {
+            den *= grow;
+            for (uint j = 0u; j < keys; j++) {
+                den += w_[j];
+            }
+        }
+        if (turn < SHARE) {
+            acc *= grow;
+            for (uint j = turn; j < keys; j += SHARE) {
+                acc += w_[j] * four(p.v_off + (base + j) * row + head + 2u * quad);
+            }
+        }
+        barrier();
     }
 
-    // A sink is one more key, with a value of zero.
-    float sink = p.sink_off == NONE ? LOWEST : uintBitsToFloat(m[p.sink_off + h]);
-    top[tid] = top_score;
-    total[tid] = den;
+    if (tid == 0u) {
+        w_[0] = den;
+    }
+    part[tid] = turn < SHARE ? acc : vec4(0.0);
     barrier();
-    float best = sink;
-    for (uint i = 0u; i < 64u; i++) {
-        best = max(best, top[i]);
-    }
-    float sum = p.sink_off == NONE ? 0.0 : exp(sink - best);
-    for (uint i = 0u; i < 64u; i++) {
-        sum += total[i] * exp(top[i] - best);
-    }
-    float mine = exp(top_score - best);
-    uint ob = p.o_off + (t * p.nh + h) * HD;
-    for (uint c = 0u; c < HD; c += 16u) {
-        barrier();
-        for (uint d = 0u; d < 16u; d++) {
-            part[tid][d] = mine * acc[c + d];
+    if (tid < QUADS) {
+        vec4 sum = vec4(0.0);
+        for (uint s = 0u; s < SHARE; s++) {
+            sum += part[s * QUADS + tid];
         }
-        barrier();
-        if (tid < 16u) {
-            float s = 0.0;
-            for (uint i = 0u; i < 64u; i++) {
-                s += part[i][tid];
-            }
-            m[ob + c + tid] = floatBitsToUint(s / sum);
+        uvec4 bits = floatBitsToUint(sum / w_[0]);
+        uint ob = p.o_off + (t * p.nh + h) * HD + 4u * tid;
+        for (uint i = 0u; i < 4u; i++) {
+            m[ob + i] = bits[i];
         }
     }
 }

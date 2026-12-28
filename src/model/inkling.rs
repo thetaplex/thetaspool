@@ -9,6 +9,7 @@
 //! Weights are per layer; keys, values and convolution state are per slot, one
 //! for every time a layer runs.
 
+use super::attend::{Heads, Keys, attend};
 use super::ops::{Act, CpuOps, Ffn, Ops};
 use super::{
     Arch, Config, Inkling, LayerState, Model, Probe, Route, State, Undo, bad, dot8, each_token,
@@ -246,7 +247,7 @@ fn mix(states: &[Arc<Rows>], queries: &[f32]) -> Vec<Rows> {
         .map(|q| {
             each_token(states[0].len(), |t| {
                 let mut s: Vec<f32> = states.iter().map(|x| dot8(q, &x[t]) * scale).collect();
-                softmax(&mut s, f32::NEG_INFINITY);
+                softmax(&mut s);
                 let mut out = vec![0.0; d];
                 for (x, p) in states.iter().zip(s) {
                     out.iter_mut().zip(&x[t]).for_each(|(o, v)| *o += p * v);
@@ -257,12 +258,11 @@ fn mix(states: &[Arc<Rows>], queries: &[f32]) -> Vec<Rows> {
         .collect()
 }
 
-/// Softmax in place, with one more logit `sink` that is not kept (none when
-/// it is minus infinity).
-fn softmax(s: &mut [f32], sink: f32) {
-    let max = s.iter().fold(sink, |a, &b| a.max(b));
+/// Softmax in place.
+fn softmax(s: &mut [f32]) {
+    let max = s.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
     s.iter_mut().for_each(|x| *x = (*x - max).exp());
-    let sum = s.iter().sum::<f32>() + (sink - max).exp();
+    let sum = s.iter().sum::<f32>();
     s.iter_mut().for_each(|x| *x /= sum);
 }
 
@@ -316,53 +316,6 @@ fn convolve(
     hist.extend_from_slice(&all[x.len() * width..]);
     if let Some(u) = undo {
         *u = all;
-    }
-}
-
-/// One layer's attention over the cache.
-struct RelAttention<'a> {
-    heads: usize,
-    kv: usize,
-    head_dim: usize,
-    /// Keys of the last `window` positions; all when 0.
-    window: usize,
-    /// `[distance][bucket]`: the bias table, then 0 past its end.
-    table: &'a [f32],
-    buckets: usize,
-}
-
-impl RelAttention<'_> {
-    /// Row `t` of `q` is at position `pos + t`; `rel` holds its `buckets`
-    /// per head and `sinks` its sink logit per head.
-    fn run(&self, q: &Rows, rel: &Rows, sinks: &Rows, k: &[f32], v: &[f32], pos: usize) -> Rows {
-        let (nh, hd, rb) = (self.heads, self.head_dim, self.buckets);
-        let (group, step) = (nh / self.kv, self.kv * hd);
-        let scale = 1.0 / (hd as f32).sqrt();
-        let heads = each_token(q.len() * nh, |i| {
-            let (t, h) = (i / nh, i % nh);
-            let p = pos + t;
-            let lo = match self.window {
-                0 => 0,
-                w => (p + 1).saturating_sub(w),
-            };
-            let (qh, rh) = (&q[t][h * hd..][..hd], &rel[t][h * rb..][..rb]);
-            let at = h / group * hd;
-            let mut s: Vec<f32> = (lo..=p)
-                .map(|j| {
-                    let row = self.table.get((p - j) * rb..(p - j + 1) * rb);
-                    let bias = row.map_or(0.0, |r| dot8(r, rh));
-                    dot8(qh, &k[j * step + at..][..hd]) * scale + (bias - sinks[t][h])
-                })
-                .collect();
-            softmax(&mut s, 0.0);
-            let mut out = vec![0.0; hd];
-            for (j, a) in (lo..=p).zip(s) {
-                let vj = &v[j * step + at..][..hd];
-                out.iter_mut().zip(vj).for_each(|(o, v)| *o += a * v);
-            }
-            out
-        });
-        heads.chunks(nh).map(<[Vec<f32>]>::concat).collect()
     }
 }
 
@@ -529,14 +482,15 @@ impl Model {
             (q, k, v)
         };
 
-        let (mut q, mut key, mut val, mut rel, sinks) = timed("attn qkv", || {
-            (
-                o.linear(&w("attn_q"), None, &xq),
-                o.linear(&w("attn_k"), None, &xk),
-                o.linear(&w("attn_v"), None, &xv),
-                o.linear(&w("attn_rel"), None, &xq),
-                o.linear(&w("attn_sink_proj"), None, &xq),
-            )
+        let [mut q, mut key, mut val, mut rel, sinks, gate] = timed("attn qkv", || {
+            o.linear_each([
+                (&w("attn_q"), &xq),
+                (&w("attn_k"), &xk),
+                (&w("attn_v"), &xv),
+                (&w("attn_rel"), &xq),
+                (&w("attn_sink_proj"), &xq),
+                (&w("attn_gate"), &xq),
+            ])
         });
         let n = k.conv_len;
         let short = &mut st.short[4 * slot..4 * slot + 4];
@@ -582,16 +536,41 @@ impl Model {
             kc.extend_from_slice(key);
             vc.extend_from_slice(val);
         }
-        let attention = RelAttention {
-            heads: c.n_heads,
-            kv: c.n_kv,
-            head_dim: hd,
-            window: if global { 0 } else { c.swa },
-            table: &self.vec(&w("attn_rel_bias")),
-            buckets: k.rel_buckets,
+        // Each score takes the bias of its distance, less the query's sink;
+        // the sink's own logit is then 0.
+        let table = self.vec(&w("attn_rel_bias"));
+        let rb = k.rel_buckets;
+        let bias = |t: usize, h: usize, j: usize| {
+            let at = (pos + t - j) * rb;
+            let near = table.get(at..at + rb);
+            near.map_or(0.0, |r| dot8(r, &rel[t][h * rb..][..rb])) - sinks[t][h]
         };
-        let mut a = timed("attention", || attention.run(&q, &rel, &sinks, kc, vc, pos));
-        let gate = o.linear(&w("attn_gate"), None, &xq);
+        let window = if global { 0 } else { c.swa };
+        let keys: Vec<Keys> = (pos..pos + q.len())
+            .map(|p| match window {
+                0 => Keys::Span(0, p + 1),
+                w => Keys::Span((p + 1).saturating_sub(w), p + 1),
+            })
+            .collect();
+        let heads = Heads {
+            nkv: c.n_kv,
+            group: c.n_heads / c.n_kv,
+            hd,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        let zero = vec![0.0; c.n_heads];
+        let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
+        let mut a = timed("attention", || {
+            attend(
+                heads,
+                &q,
+                kc.view(),
+                vc.view(),
+                &keys,
+                Some(&zero),
+                Some(&bias),
+            )
+        });
         for (a, g) in a.iter_mut().zip(&gate) {
             a.iter_mut().zip(g).for_each(|(a, &g)| *a *= sigmoid(g));
         }

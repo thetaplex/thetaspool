@@ -19,7 +19,7 @@ ThetaSpool looks up a short name in `~/.thetaspool/models/<name>` (or `$THETASPO
 | `-n N` | 1024 | Maximum answer tokens; reasoning is not counted, and reasoning alone stops at 4096 tokens or `-n` if higher |
 | `--budget-gb GB` | memory free at start less the trunk (the part that is not locked) and 0.5 GB (1.5 GB on Windows on the CPU), at least 1 (within a cgroup limit). On Linux with swap, 1.2 GB instead of 0.5 GB if the trunk was copied. On the CPU the default also makes room for long requests and, on Windows, follows free memory. On Metal, when not every expert fits, the default is at most 0.83 of the GPU's recommended working set less the trunk, at least 1 | Expert cache size. When it holds every expert, all are read at start and pinned in RAM |
 | `--cpu` | off | Run on the CPU even where a GPU is found |
-| `--threads N` | performance cores on Apple silicon and on hybrid Linux CPUs (all their threads if fewer than 4 performance cores), else physical cores | Compute threads (all commands). While a CPU reply of a Qwen model streams many experts from the SSD, its one-token passes use two thirds of them, leaving the rest to the reads |
+| `--threads N` | On the CPU: prompts use all physical cores; replies use the performance cores on Apple silicon and on hybrid Linux CPUs (all their threads if fewer than 4 performance cores), else all physical cores. With a GPU: the reply number for both | Compute threads (all commands), for prompts and replies. While a CPU reply of a Qwen model streams many experts from the SSD, its one-token passes use two thirds of them, leaving the rest to the reads |
 | `--batch N` | 2048 on Metal, else 4096 | Prompt tokens processed together |
 | `--io-threads N` | 16 | Threads that read experts |
 | `--direct-io` | off | Read experts with uncached reads (skip the OS page cache); always on Windows |
@@ -181,9 +181,12 @@ On Windows, Task Scheduler XML cannot set environment variables, so the task pas
 | Variable | Meaning |
 |---|---|
 | `THETASPOOL_MODELS` | Folder for pulled models. Default `~/.thetaspool/models` |
-| `THETASPOOL_VULKAN` | `0` turns Vulkan off. `1` forces it on Intel and Qualcomm Adreno integrated GPUs, which use the CPU by default |
-| `THETASPOOL_VULKAN_GB` | Most memory, in GB, for weights on the Vulkan GPU. Default a quarter of the memory heap |
+| `THETASPOOL_VULKAN` | `0` turns Vulkan off. `1` forces it on Intel and Qualcomm Adreno integrated GPUs, which use the CPU by default. A Mac uses Vulkan (a build with the `vulkan` feature and MoltenVK) only when this is set |
+| `THETASPOOL_VULKAN_LANES` | GPU threads that share a matrix row for one token: 1, 2, 4 to 64. Default: the fastest of a few, timed on first use |
+| `THETASPOOL_VULKAN_TILE` | Matrix rows a GPU thread takes for more than one token: 1 or 4. Default: timed on first use |
+| `THETASPOOL_VULKAN_GB` | Most memory, in GB, for weights on the Vulkan GPU. Default: a quarter of the memory heap on an integrated GPU, else 9/10 of its free memory |
 | `THETASPOOL_VRAM_GB` | Most VRAM, in GB, for CUDA. Default the free VRAM less 0.5 GB |
+| `THETASPOOL_SIMD` | x86-64 with AVX-512: `avx2` keeps the CPU kernels to 256-bit registers, `avx512` uses 512-bit ones. Default: each kernel is timed at both widths when the model loads and the faster one is used; `THETASPOOL_PROFILE` shows the choice (ADR 46) |
 | `THETASPOOL_PROFILE` | Set it to print the time and calls of each step on stderr |
 | `HF_ENDPOINT` | Hugging Face host for `pull`. Default `https://huggingface.co` |
 | `HF_TOKEN` | Bearer token for `pull` |

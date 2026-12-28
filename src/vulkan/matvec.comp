@@ -1,34 +1,60 @@
-// Quantised matrix times f32 vectors for the Vulkan backend (ADR 17).
+// Quantised matrix times f32 vectors for the Vulkan backend (ADR 17, ADR 50).
 // Compile once per weight type, see `just shaders`:
-//   -DQ8_0  ggml Q8_0 (34-byte blocks of 32 weights)
-//   -DQ4K   ggml Q4_K (144-byte blocks of 256 weights)
+//   -DQ8_0   ggml Q8_0 (34-byte blocks of 32 weights)
+//   -DQ4_0   ggml Q4_0 (18-byte blocks of 32)
+//   -DIQ4NL  ggml IQ4_NL (18-byte blocks of 32)
+//   -DMXFP4  ggml MXFP4 (17-byte blocks of 32)
+//   -DQ4K    ggml Q4_K (144-byte blocks of 256)
+//   -DQ5K    ggml Q5_K (176-byte blocks of 256)
 //
-// y[t * rows + r] = sum_c W[r, c] * x[t * cols + c]
+// y[t * y_stride + r] = sum_c W[r, c] * x[row(t) * cols + c]
+// row(t) is t, or the t-th entry of the index list at `idx_off`.
 //
-// One workgroup of 64 threads per row and per NT tokens; each thread takes
-// every 64th run of 32 weights, unpacks it once and dots it with NT tokens.
-// Weights are read as 32-bit words so the shader needs no 8- or 16-bit
-// storage extension; the buffer is padded so a word read past the end of an
-// unaligned Q8_0 row stays inside it.
+// Weights are read as 32-bit words so the shader needs no 8- or 16-bit storage
+// extension; each matrix is padded so a word read past its last row stays
+// inside the buffer.
+//
+// Two shapes, chosen per pipeline:
+// TILE 1: LANES threads share a row. They take its runs of 32 weights in turn,
+//   so that together they read the row's bytes in order, and add their sums at
+//   the end. With LANES 1 a thread reads a row by itself.
+// TILE 4: a thread takes 4 rows (or LANES threads do), and multiplies them with
+//   4 tokens as mat4 x mat4: a load of x serves 16 multiplications, not 4. With
+//   one token a load of x serves 4 rows.
+//
+// The loops over tokens have a constant bound, so that drivers keep the sums in
+// registers; tokens past the last one repeat the first and are not written.
 #version 450
 
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint LANES = 16u; // 1, 2, 4, ... 64
+layout(constant_id = 1) const uint TILE = 1u;   // 1 or 4
+layout(constant_id = 2) const uint NT = 8u;     // tokens a workgroup takes: 1 or 8
 
 layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
-layout(std430, set = 0, binding = 1) readonly buffer X { float x[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer Y { float y[]; };
+// The same weights 16 bytes a load, which is what makes a GPU read them fast.
+layout(std430, set = 0, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+// x, the index lists and y; floats as their bits.
+layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
+// The same buffer for x, 4 values a load: x rows start at a multiple of 4.
+layout(std430, set = 1, binding = 0) readonly buffer M4 { vec4 m4[]; };
 
 layout(push_constant) uniform P {
+    uint w_off; // bytes
     uint rows;
     uint cols;
     uint row_bytes;
     uint ntok;
+    uint x_off; // words, as the offsets below
+    uint idx_off; // NONE: token t reads row t of x
+    uint y_off;
+    uint y_stride;
 } p;
 
-#define NT 8
-#define WG 64
+#define MOST 8 // the largest NT
+#define NONE 0xFFFFFFFFu
 
-shared float red[WG][NT];
+shared float red[64][MOST * 4];
 
 // The f16 at even byte offset `o`, widened.
 float half_at(uint o) {
@@ -40,95 +66,346 @@ uint byte_at(uint o) {
     return (w[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu;
 }
 
+// The 4-bit codes of 4 weights as values. By arithmetic: a constant table read
+// at a run-time index goes to memory on many drivers.
+#if defined(MXFP4)
+// E2M1 times 2; the block scale is halved to match. A code is a tiny float,
+// so its bits go into an f32 (codes 0 and 1 are E2M1's subnormals), bit 3 is
+// the sign.
+vec4 values(uvec4 n) {
+    vec4 f = uintBitsToFloat(((n & 7u) << 22) + 0x3F800000u);
+    vec4 v = mix(f, f + f - 2.0, lessThan(n & 7u, uvec4(2u)));
+    return uintBitsToFloat(floatBitsToUint(v) ^ ((n & 8u) << 28));
+}
+#elif defined(IQ4NL)
+// -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 as
+// bytes of 4 words.
+vec4 values(uvec4 n) {
+    bvec4 odd = notEqual(n & 4u, uvec4(0u));
+    uvec4 low = mix(uvec4(0xBFAD9881u), uvec4(0xF6EADDCFu), odd);
+    uvec4 high = mix(uvec4(0x26190D01u), uvec4(0x71594535u), odd);
+    uvec4 word = mix(low, high, notEqual(n & 8u, uvec4(0u)));
+    return vec4(ivec4(word << (24u - 8u * (n & 3u))) >> 24);
+}
+#endif
+
+// The 4 words from word `off` (below 4) of `a` on, into `b`.
+uvec4 from(uvec4 a, uvec4 b, uint off) {
+    switch (off) {
+    case 0u: return a;
+    case 1u: return uvec4(a.yzw, b.x);
+    case 2u: return uvec4(a.zw, b.xy);
+    default: return uvec4(a.w, b.xyz);
+    }
+}
+
+// Each word of `v` from bit `sh` on, filled from the word after it in `n`.
+uvec4 bytes_from(uvec4 v, uvec4 n, uint sh) {
+    // Two shifts, as a shift by 32 is undefined.
+    return (v >> sh) | ((n << 1) << (31u - sh));
+}
+
+// `Run open_run(base, u)`: run `u` (32 weights) of the row at byte `base`,
+// loaded. `vec4 weights(run, i)`: its weights 4i to 4i + 3, i below 8.
+#if defined(Q8_0)
+// The 32 weights.
+struct Run { float d; uvec4 v0; uvec4 v1; };
+
+Run open_run(uint base, uint u) {
+    uint o = base + u * 34u;
+    // The weights start at o + 2: word `at`, bit sh (0 or 16). Do not write
+    // `at` as (o + 2u) >> 2: Adreno's compiler (driver 31.0.160) drops the
+    // carry of that sum and reads one word too early.
+    uint at = (o >> 2) + ((o >> 1) & 1u);
+    uint sh = 16u - (o & 2u) * 8u;
+    uint k = at >> 2;
+    uint off = at & 3u;
+    uvec4 a = w4[k];
+    uvec4 b = w4[k + 1u];
+    uvec4 c = w4[k + 2u];
+    uvec4 x = from(a, b, off);
+    uvec4 y = from(b, c, off);
+    return Run(half_at(o), bytes_from(x, uvec4(x.yzw, y.x), sh),
+               bytes_from(y, uvec4(y.yzw, c[off]), sh));
+}
+
+vec4 raw(Run r, uint i) {
+    uint v = i < 4u ? r.v0[i] : r.v1[i - 4u];
+    return vec4(ivec4(int(v)) << ivec4(24, 16, 8, 0) >> 24);
+}
+#elif defined(Q4_0) || defined(IQ4NL) || defined(MXFP4)
+// Byte j holds weight j in its low 4 bits and weight j + 16 above.
+struct Run { float d; uvec4 v; };
+
+Run open_run(uint base, uint u) {
+#if defined(MXFP4)
+    uint o = base + u * 17u;
+    // E8M0 exponent to f32, halved.
+    uint e = byte_at(o);
+    float d = uintBitsToFloat(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
+    const uint skip = 1u;
+#else
+    uint o = base + u * 18u;
+    float d = half_at(o);
+    const uint skip = 2u;
+#endif
+    // The carry is added by hand, as in Q8_0.
+    uint low = (o & 3u) + skip;
+    uint at = (o >> 2) + (low >> 2);
+    uint off = at & 3u;
+    uvec4 a = w4[at >> 2];
+    uvec4 b = w4[(at >> 2) + 1u];
+    uvec4 x = from(a, b, off);
+    return Run(d, bytes_from(x, uvec4(x.yzw, b[off]), (low & 3u) * 8u));
+}
+
+vec4 raw(Run r, uint i) {
+    uvec4 n = (uvec4(r.v[i & 3u]) >> (uvec4(0u, 8u, 16u, 24u) + (i >> 2) * 4u)) & 15u;
+#if defined(Q4_0)
+    return vec4(n) - 8.0;
+#else
+    return values(n);
+#endif
+}
+#elif defined(Q4K) || defined(Q5K)
+// Sub-block j of block b: 32 weights, one 6-bit scale and minimum.
+struct Run {
+    float d;
+    float dmin;
+    uint sh;
+    uint j;
+    uvec4 v0;
+    uvec4 v1;
+#if defined(Q5K)
+    uvec4 h0; // the block's high bits
+    uvec4 h1;
+#endif
+};
+
+// The 8 words from word `at`.
+void eight(uint at, out uvec4 x, out uvec4 y) {
+    uint k = at >> 2;
+    uint off = at & 3u;
+    uvec4 a = w4[k];
+    uvec4 b = w4[k + 1u];
+    uvec4 c = w4[k + 2u];
+    x = from(a, b, off);
+    y = from(b, c, off);
+}
+
+Run open_run(uint base, uint u) {
+    uint b = u >> 3;
+    uint j = u & 7u;
+#if defined(Q4K)
+    uint o = base + b * 144u;
+    uint qs = o + 16u;
+#else
+    uint o = base + b * 176u;
+    uint qs = o + 48u;
+#endif
+    uint sc;
+    uint mn;
+    if (j < 4u) {
+        sc = byte_at(o + 4u + j) & 63u;
+        mn = byte_at(o + 8u + j) & 63u;
+    } else {
+        uint a = byte_at(o + 8u + j);
+        sc = (a & 0xFu) | ((byte_at(o + j) >> 6) << 4);
+        mn = (a >> 4) | ((byte_at(o + 4u + j) >> 6) << 4);
+    }
+    Run r;
+    r.d = half_at(o) * float(sc);
+    r.dmin = half_at(o + 2u) * float(mn);
+    r.sh = (j & 1u) * 4u;
+    r.j = j;
+    eight((qs + 32u * (j >> 1)) >> 2, r.v0, r.v1);
+#if defined(Q5K)
+    eight((o + 16u) >> 2, r.h0, r.h1);
+#endif
+    return r;
+}
+
+vec4 raw(Run r, uint i) {
+    uint v = i < 4u ? r.v0[i] : r.v1[i - 4u];
+    uvec4 n = (uvec4(v) >> (uvec4(0u, 8u, 16u, 24u) + r.sh)) & 15u;
+#if defined(Q5K)
+    // Bit j of the block's i-th high byte is the fifth bit.
+    uint high = i < 4u ? r.h0[i] : r.h1[i - 4u];
+    n |= ((uvec4(high) >> (uvec4(0u, 8u, 16u, 24u) + r.j)) & 1u) << 4;
+#endif
+    return vec4(n);
+}
+
+vec4 weights(Run r, uint i) {
+    return r.d * raw(r, i) - r.dmin;
+}
+
+// The run's part of a sum: `s` is raw weights times x, `x` the sum of x.
+float scaled(Run r, float s, vec4 x) {
+    return r.d * s - r.dmin * dot(x, vec4(1.0));
+}
+#else
+#error "define a weight type"
+#endif
+
+// The types with one scale a run and no minimum.
+#if !defined(Q4K) && !defined(Q5K)
+vec4 weights(Run r, uint i) {
+    return r.d * raw(r, i);
+}
+
+float scaled(Run r, float s, vec4 x) {
+    return r.d * s;
+}
+#endif
+
+// x of tokens a, b, c, d at columns 4i to 4i + 3 of run `u`, a token a column.
+mat4 x4(uvec4 t, uint i) {
+    return mat4(m4[t.x + i], m4[t.y + i], m4[t.z + i], m4[t.w + i]);
+}
+
 void main() {
-    uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
-    if (row >= p.rows) {
+    uint first = gl_WorkGroupID.x * (64u / LANES) * TILE;
+    if (first >= p.rows) {
         return; // the whole workgroup, before any barrier
     }
-    uint t0 = gl_WorkGroupID.y * NT;
-    uint nt = min(uint(NT), p.ntok - t0);
     uint tid = gl_LocalInvocationID.x;
-    uint units = p.cols / 32u;
-    uint base = row * p.row_bytes;
+    uint lane = tid % LANES;
+    uint row0 = first + tid / LANES * TILE;
+    bool here = row0 < p.rows;
+    uint t0 = gl_WorkGroupID.y * NT;
+    uint nt = min(NT, p.ntok - t0);
+    uint units = here ? p.cols / 32u : 0u;
 
-    float acc[NT];
-    for (uint t = 0u; t < NT; t++) {
-        acc[t] = 0.0;
+    // Where each token's x starts, in vec4.
+    uint xs[MOST];
+    for (uint t = 0u; t < MOST; t++) {
+        if (t >= NT && TILE == 1u) {
+            break;
+        }
+        uint of = t0 + (t < nt ? t : 0u);
+        uint r = p.idx_off == NONE ? of : m[p.idx_off + of];
+        xs[t] = (p.x_off + r * p.cols) / 4u;
     }
 
-    for (uint u = tid; u < units; u += WG) {
-        float q[32];
-#if defined(Q8_0)
-        uint o = base + u * 34u;
-        float d = half_at(o);
-        // The weights start at o + 2: word i0, bit sh (0 or 16). Do not write
-        // i0 as (o + 2u) >> 2: Adreno's compiler (driver 31.0.160) drops the
-        // carry of that sum and reads one word too early. Two shifts, as a
-        // shift by 32 is undefined.
-        uint i0 = (o >> 2) + ((o >> 1) & 1u);
-        uint sh = 16u - (o & 2u) * 8u;
-        for (uint i = 0u; i < 8u; i++) {
-            uint v = (w[i0 + i] >> sh) | ((w[i0 + i + 1u] << 1) << (31u - sh));
-            for (uint k = 0u; k < 4u; k++) {
-                q[4u * i + k] = d * float(int(v << (24u - 8u * k)) >> 24);
+    // out_[t * TILE + r]: this thread's sum for row r and token t.
+    float out_[MOST * 4];
+    for (uint i = 0u; i < NT * TILE; i++) {
+        out_[i] = 0.0;
+    }
+
+    // Rows past the last repeat it and are not written.
+    uvec4 bases = p.w_off + min(uvec4(row0) + uvec4(0u, 1u, 2u, 3u), uvec4(p.rows - 1u))
+                                * p.row_bytes;
+
+    // One token: the raw weights times x, and the scale once a run.
+    if (NT == 1u && TILE == 4u) {
+        vec4 sum = vec4(0.0);
+        for (uint u = lane; u < units; u += LANES) {
+            Run r0 = open_run(bases.x, u);
+            Run r1 = open_run(bases.y, u);
+            Run r2 = open_run(bases.z, u);
+            Run r3 = open_run(bases.w, u);
+            vec4 s = vec4(0.0);
+            vec4 xsum = vec4(0.0);
+            for (uint i = 0u; i < 8u; i++) {
+                vec4 x = m4[xs[0] + u * 8u + i];
+                xsum += x;
+                s += vec4(dot(raw(r0, i), x), dot(raw(r1, i), x),
+                          dot(raw(r2, i), x), dot(raw(r3, i), x));
             }
+            sum += vec4(scaled(r0, s.x, xsum), scaled(r1, s.y, xsum),
+                        scaled(r2, s.z, xsum), scaled(r3, s.w, xsum));
         }
-#elif defined(Q4K)
-        // Sub-block j of block b: 32 weights, one 6-bit scale and minimum.
-        uint b = u >> 3;
-        uint j = u & 7u;
-        uint o = base + b * 144u;
-        float d = half_at(o);
-        float dmin = half_at(o + 2u);
-        uint sc;
-        uint mn;
-        if (j < 4u) {
-            sc = byte_at(o + 4u + j) & 63u;
-            mn = byte_at(o + 8u + j) & 63u;
-        } else {
-            uint a = byte_at(o + 8u + j);
-            sc = (a & 0xFu) | ((byte_at(o + j) >> 6) << 4);
-            mn = (a >> 4) | ((byte_at(o + 4u + j) >> 6) << 4);
+        for (uint r = 0u; r < 4u; r++) {
+            out_[r] = sum[r];
         }
-        float ds = d * float(sc);
-        float dm = dmin * float(mn);
-        uint qo = o + 16u + 32u * (j >> 1);
-        uint sh = (j & 1u) * 4u;
-        for (uint i = 0u; i < 8u; i++) {
-            uint v = w[(qo >> 2) + i];
-            for (uint k = 0u; k < 4u; k++) {
-                q[4u * i + k] = ds * float((v >> (8u * k + sh)) & 0xFu) - dm;
-            }
-        }
-#else
-#error "define Q8_0 or Q4K"
-#endif
-        uint xo = u * 32u;
-        for (uint t = 0u; t < NT; t++) {
-            if (t < nt) {
-                uint xb = (t0 + t) * p.cols + xo;
+    } else if (TILE == 1u) {
+        uint base = p.w_off + row0 * p.row_bytes;
+        if (NT == 1u) {
+            float sum = 0.0;
+            for (uint u = lane; u < units; u += LANES) {
+                Run run = open_run(base, u);
                 float s = 0.0;
-                for (uint i = 0u; i < 32u; i++) {
-                    s += q[i] * x[xb + i];
+                vec4 xsum = vec4(0.0);
+                for (uint i = 0u; i < 8u; i++) {
+                    vec4 x = m4[xs[0] + u * 8u + i];
+                    xsum += x;
+                    s += dot(raw(run, i), x);
                 }
-                acc[t] += s;
+                sum += scaled(run, s, xsum);
+            }
+            out_[0] = sum;
+        } else {
+            float acc[MOST];
+            for (uint t = 0u; t < NT; t++) {
+                acc[t] = 0.0;
+            }
+            for (uint u = lane; u < units; u += LANES) {
+                Run run = open_run(base, u);
+                for (uint i = 0u; i < 8u; i++) {
+                    vec4 q = weights(run, i);
+                    for (uint t = 0u; t < NT; t++) {
+                        acc[t] += dot(q, m4[xs[t] + u * 8u + i]);
+                    }
+                }
+            }
+            for (uint t = 0u; t < NT; t++) {
+                out_[t] = acc[t];
+            }
+        }
+    } else {
+        uvec4 xa = uvec4(xs[0], xs[1], xs[2], xs[3]);
+        uvec4 xb = uvec4(xs[4], xs[5], xs[6], xs[7]);
+        mat4 a = mat4(0.0); // a[t][r]: tokens 0 to 3
+        mat4 b = mat4(0.0); // tokens 4 to 7
+        for (uint u = lane; u < units; u += LANES) {
+            Run r0 = open_run(bases.x, u);
+            Run r1 = open_run(bases.y, u);
+            Run r2 = open_run(bases.z, u);
+            Run r3 = open_run(bases.w, u);
+            for (uint i = 0u; i < 8u; i++) {
+                // qt[k][r]: weight 4i + k of row r.
+                mat4 qt = transpose(mat4(weights(r0, i), weights(r1, i),
+                                         weights(r2, i), weights(r3, i)));
+                uint at = u * 8u + i;
+                a += qt * x4(xa, at);
+                if (nt > 4u) {
+                    b += qt * x4(xb, at);
+                }
+            }
+        }
+        for (uint t = 0u; t < 4u; t++) {
+            for (uint r = 0u; r < 4u; r++) {
+                out_[t * 4u + r] = a[t][r];
+                out_[16u + t * 4u + r] = b[t][r];
             }
         }
     }
 
-    for (uint t = 0u; t < NT; t++) {
-        red[tid][t] = acc[t];
-    }
-    barrier();
-    for (uint s = WG / 2u; s > 0u; s >>= 1) {
-        if (tid < s) {
-            for (uint t = 0u; t < NT; t++) {
-                red[tid][t] += red[tid + s][t];
-            }
+    if (LANES > 1u) {
+        for (uint i = 0u; i < NT * TILE; i++) {
+            red[tid][i] = out_[i];
         }
         barrier();
+        for (uint s = LANES / 2u; s > 0u; s >>= 1) {
+            if (lane < s) {
+                for (uint i = 0u; i < NT * TILE; i++) {
+                    red[tid][i] += red[tid + s][i];
+                }
+            }
+            barrier();
+        }
+        for (uint i = 0u; i < NT * TILE; i++) {
+            out_[i] = red[tid][i];
+        }
     }
-    if (tid < nt) {
-        y[(t0 + tid) * p.rows + row] = red[0][tid];
+    if (lane == 0u && here) {
+        for (uint t = 0u; t < nt; t++) {
+            for (uint r = 0u; r < TILE && row0 + r < p.rows; r++) {
+                m[p.y_off + (t0 + t) * p.y_stride + row0 + r] =
+                    floatBitsToUint(out_[t * TILE + r]);
+            }
+        }
     }
 }

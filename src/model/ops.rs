@@ -8,15 +8,15 @@
 use super::attend::{Heads, Keys, attend};
 use super::{Model, Route, Yarn, rms_norm, route, timed};
 use crate::experts::{Expert, Pending};
+use crate::kv::Kv;
 use crate::quant::QMatrix;
-use crate::store::Store;
 use crate::team;
 use rayon::prelude::*;
 use std::io;
 
 /// An expert's activation between its gate and up products.
 #[derive(Clone, Copy)]
-pub(super) enum Act {
+pub(crate) enum Act {
     /// `silu(gate) * up`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SwiGlu,
@@ -36,7 +36,7 @@ fn gelu(x: f32) -> f32 {
 }
 
 impl Act {
-    fn apply(self, g: &mut [f32], u: &[f32]) {
+    pub(crate) fn apply(self, g: &mut [f32], u: &[f32]) {
         match self {
             Act::SwiGlu => g
                 .iter_mut()
@@ -68,6 +68,9 @@ pub(super) struct Ffn<'a> {
 /// One attention call: keys from position `pos - window + 1` (all when 0),
 /// learned per-head sink logits from tensor `sinks` if any.
 pub(super) struct Attn<'a> {
+    /// The layer whose caches these are.
+    #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+    pub layer: usize,
     pub window: usize,
     pub sinks: Option<&'a str>,
     pub scale: f32,
@@ -80,6 +83,10 @@ pub(super) trait Ops {
     type A;
     /// Rows from the CPU.
     fn load(&mut self, rows: &[Vec<f32>]) -> Self::A;
+    /// [`Ops::load`] of rows the caller is done with.
+    fn take(&mut self, rows: Vec<Vec<f32>>) -> Self::A {
+        self.load(&rows)
+    }
     /// Rows to the CPU (on the GPU, waits for the work so far).
     fn read(&mut self, x: &Self::A) -> Vec<Vec<f32>>;
     /// `x` as it is here, whatever later ops write to it.
@@ -108,8 +115,8 @@ pub(super) trait Ops {
         q: &Self::A,
         k: &Self::A,
         v: &Self::A,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         pos: usize,
         a: &Attn,
     ) -> Self::A;
@@ -119,13 +126,16 @@ pub(super) trait Ops {
     /// long) if any.
     fn group_norm(&mut self, x: &Self::A, group: usize, w: Option<&[f32]>, eps: f32) -> Self::A {
         let mut rows = self.read(x);
-        for c in rows.iter_mut().flat_map(|r| r.chunks_mut(group)) {
-            super::rms(c, eps);
-            if let Some(w) = w {
-                c.iter_mut().zip(w).for_each(|(v, w)| *v *= w);
+        // Whole groups, at least `PIECE` values a part.
+        each_part(&mut rows, group * PIECE.div_ceil(group), |_, _, part| {
+            for c in part.chunks_mut(group) {
+                super::rms(c, eps);
+                if let Some(w) = w {
+                    c.iter_mut().zip(w).for_each(|(v, w)| *v *= w);
+                }
             }
-        }
-        self.load(&rows)
+        });
+        self.take(rows)
     }
     /// RoPE (NEOX order) over the whole of each `hd`-wide head, with base
     /// `theta`; pair `i`'s angle is divided by `factors[i]`. Row `t` is at
@@ -139,30 +149,61 @@ pub(super) trait Ops {
         factors: Option<&[f32]>,
     ) {
         let mut rows = self.read(x);
-        for (t, row) in rows.iter_mut().enumerate() {
-            let p = (pos + t) as f32;
-            let angles = rope_angles(hd, theta, p, factors);
+        each_part(&mut rows, usize::MAX, |t, _, row| {
+            let angles = rope_angles(hd, theta, (pos + t) as f32, factors);
             row.chunks_mut(hd).for_each(|h| rotate(h, &angles));
-        }
-        *x = self.load(&rows);
+        });
+        *x = self.take(rows);
     }
     /// `gelu(g) * u`.
     fn gated_gelu(&mut self, g: &Self::A, u: &Self::A) -> Self::A {
         let (mut g, u) = (self.read(g), self.read(u));
-        g.iter_mut()
-            .zip(&u)
-            .for_each(|(g, u)| Act::Gelu.apply(g, u));
-        self.load(&g)
+        each_part(&mut g, PIECE, |t, at, g| {
+            Act::Gelu.apply(g, &u[t][at..at + g.len()]);
+        });
+        self.take(g)
     }
     /// `x *= s`.
     fn scale(&mut self, x: &mut Self::A, s: f32) {
         let mut rows = self.read(x);
-        rows.iter_mut().flatten().for_each(|v| *v *= s);
-        *x = self.load(&rows);
+        each_part(&mut rows, usize::MAX, |_, _, r| {
+            r.iter_mut().for_each(|v| *v *= s)
+        });
+        *x = self.take(rows);
     }
     /// The top-k experts of each row by router `logits`, their outputs
     /// summed by routing weights (softmax over the chosen logits).
     fn moe(&mut self, layer: usize, x: &Self::A, logits: &Self::A, f: &Ffn) -> io::Result<Self::A>;
+}
+
+/// The fewest values worth a thread of their own in [`each_part`].
+const PIECE: usize = 512;
+
+/// `f(row, offset, part)` on parts of `piece` values of every row, on all
+/// threads when there are several. The parts do not depend on each other.
+pub(super) fn each_part(
+    rows: &mut [Vec<f32>],
+    piece: usize,
+    f: impl Fn(usize, usize, &mut [f32]) + Sync,
+) {
+    let mut parts: Vec<(usize, usize, &mut [f32])> = rows
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(t, r)| {
+            let piece = piece.min(r.len()).max(1);
+            r.chunks_mut(piece)
+                .enumerate()
+                .map(move |(i, p)| (t, i * piece, p))
+        })
+        .collect();
+    let one = |(t, at, p): &mut (usize, usize, &mut [f32])| f(*t, *at, p);
+    if parts.len() < 2 {
+        parts.iter_mut().for_each(one);
+    } else if team::engaged() {
+        team::for_each_chunk_mut(&mut parts, 1, |_, p| one(&mut p[0]));
+    } else {
+        parts.par_iter_mut().for_each(one);
+    }
 }
 
 /// Router: `logits` -> top-k routes, picked on the CPU.
@@ -172,7 +213,7 @@ fn routes<O: Ops>(o: &mut O, logits: &O::A, k: usize) -> Vec<Route> {
 
 /// Routed expert `ex` on its tokens `xe`; `bias` holds the layer's gate, up
 /// and down biases and the expert's id.
-fn expert_on(
+pub(crate) fn expert_on(
     ex: &Expert,
     xe: &[&[f32]],
     act: Act,
@@ -394,6 +435,10 @@ impl Ops for CpuOps<'_> {
         x.clone()
     }
 
+    fn take(&mut self, rows: Vec<Vec<f32>>) -> Self::A {
+        rows
+    }
+
     fn norm(&mut self, x: &Self::A, w: &str) -> Self::A {
         let (w, eps) = (self.0.vec(w), self.0.cfg.eps);
         x.iter().map(|h| rms_norm(h, &w, h.len(), eps)).collect()
@@ -401,7 +446,15 @@ impl Ops for CpuOps<'_> {
 
     fn linear(&mut self, w: &str, bias: Option<&str>, x: &Self::A) -> Self::A {
         let split = (w == "output.weight").then(|| self.0.split_output(x));
-        let mut ys = split.flatten().unwrap_or_else(|| self.0.m(w).matmul(x));
+        let mut ys = split.flatten().unwrap_or_else(|| {
+            let m = self.0.m(w);
+            // The head too: the split head is only built for the CPU backend.
+            #[cfg(feature = "vulkan")]
+            if let Some(y) = self.0.vulkan_each(&[m], x) {
+                return y.into_iter().flatten().collect();
+            }
+            m.matmul(x)
+        });
         if let Some(b) = bias {
             add_bias(&mut ys, &self.0.vec(b));
         }
@@ -409,6 +462,17 @@ impl Ops for CpuOps<'_> {
     }
 
     fn linears(&mut self, ws: &[(&str, &str)], x: &Self::A) -> Vec<Self::A> {
+        // One submission for all of them.
+        #[cfg(feature = "vulkan")]
+        if let Some(mut ys) = self
+            .0
+            .vulkan_each(&ws.iter().map(|w| self.0.m(w.0)).collect::<Vec<_>>(), x)
+        {
+            for (ys, (_, b)) in ys.iter_mut().zip(ws) {
+                add_bias(ys, &self.0.vec(b));
+            }
+            return ys;
+        }
         if x.len() > 1 && !team::engaged() {
             return ws.iter().map(|(w, b)| self.linear(w, Some(b), x)).collect();
         }
@@ -455,8 +519,8 @@ impl Ops for CpuOps<'_> {
         q: &Self::A,
         k: &Self::A,
         v: &Self::A,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         pos: usize,
         a: &Attn,
     ) -> Self::A {
@@ -467,6 +531,17 @@ impl Ops for CpuOps<'_> {
         for (k, v) in k.iter().zip(v) {
             kc.extend_from_slice(k);
             vc.extend_from_slice(v);
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(y) = self.0.vulkan_attention(
+            a,
+            q,
+            (kc.view(), vc.view()),
+            pos,
+            (nkv, hd),
+            sinks.as_deref(),
+        ) {
+            return y;
         }
         // ponytail: sliding-window layers keep their whole cache; trim it if memory matters.
         let keys: Vec<Keys> = (pos..pos + q.len())
@@ -486,7 +561,15 @@ impl Ops for CpuOps<'_> {
             scale: a.scale,
         };
         let q: Vec<&[f32]> = q.iter().map(Vec::as_slice).collect();
-        attend(heads, &q, kc, vc, &keys, sinks.as_deref())
+        attend(
+            heads,
+            &q,
+            kc.view(),
+            vc.view(),
+            &keys,
+            sinks.as_deref(),
+            None,
+        )
     }
 
     fn moe(
@@ -506,6 +589,26 @@ impl Ops for CpuOps<'_> {
 }
 
 impl CpuOps<'_> {
+    /// [`Ops::linear`], without bias, for each `(w, x)`. One token's products
+    /// share one fork-join, so small matrices do not each leave threads idle.
+    /// Not for `output.weight`.
+    pub(super) fn linear_each<const N: usize>(
+        &mut self,
+        jobs: [(&str, &Vec<Vec<f32>>); N],
+    ) -> [Vec<Vec<f32>>; N] {
+        // Vulkan takes each product by itself.
+        #[cfg(feature = "vulkan")]
+        let on_gpu = self.0.backend() == "vulkan";
+        #[cfg(not(feature = "vulkan"))]
+        let on_gpu = false;
+        if on_gpu || jobs.iter().any(|(_, x)| x.len() != 1) {
+            return jobs.map(|(w, x)| self.linear(w, None, x));
+        }
+        let jobs = jobs.map(|(w, x)| (self.0.m(w), x[0].as_slice()));
+        let mut ys = QMatrix::matvecs(&jobs).into_iter();
+        std::array::from_fn(|_| vec![ys.next().expect("one output per job")])
+    }
+
     /// [`Ops::moe`] with the routes picked: each row's experts and weights,
     /// and what their weighted sum is divided by.
     pub(super) fn moe_routed(
@@ -517,6 +620,15 @@ impl CpuOps<'_> {
     ) -> io::Result<Vec<Vec<f32>>> {
         let m = self.0;
         let (d, top_k) = (m.cfg.hidden, m.cfg.top_k);
+        #[cfg(feature = "vulkan")]
+        if let Some(v) = m.vulkan_for(layer, xs.len()) {
+            let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));
+            let biases = f.bias.then(|| (bias("gate"), bias("up"), bias("down")));
+            let slices = biases
+                .as_ref()
+                .map(|(g, u, d)| [g, u, d].map(|b| b.as_ref()));
+            return m.vulkan_experts(v, layer, routes, xs, f.act, slices);
+        }
         let (experts, users) = m.route_experts_pending(layer, routes);
         let ids = expert_ids(routes);
         let bias = |n: &str| m.vec(&format!("{}.ffn_{n}_exps.bias", f.p));
@@ -954,8 +1066,8 @@ mod gpu_ops {
             q: &G,
             k: &G,
             v: &G,
-            kc: &mut Store,
-            vc: &mut Store,
+            kc: &mut Kv,
+            vc: &mut Kv,
             pos: usize,
             a: &Attn,
         ) -> G {
@@ -964,11 +1076,15 @@ mod gpu_ops {
             let (nkv, hd) = a.kv.unwrap_or((c.n_kv, c.head_dim));
             assert!(hd <= 512 && hd.is_multiple_of(4));
             let (t, kvdim) = (q.t, nkv * hd);
+            let (kc, vc) = (kc.device_mut(), vc.device_mut());
             kc.resize((pos + t) * kvdim);
             vc.resize((pos + t) * kvdim);
             let (kw, vw) = (kc.gpu(self.g), vc.gpu(self.g));
-            self.add_rows(kw.at(pos * kvdim), k.buf.at(0), None, kvdim, kvdim, t);
-            self.add_rows(vw.at(pos * kvdim), v.buf.at(0), None, kvdim, kvdim, t);
+            for (x, y) in [(k, &kw), (v, &vw)] {
+                let y = y.half(pos * kvdim);
+                self.dep(&[x.buf.at(0)], &[y]);
+                super::super::gpu::narrow(&mut self.b, x.buf.at(0), y, t * kvdim);
+            }
             let out = self.new_act(t, nh * hd);
             let sinks = a.sinks.map(|s| self.m.gv(self.g, s));
             self.dep(&[q.buf.at(0), kw.at(0), vw.at(0)], &[out.buf.at(0)]);
@@ -1258,5 +1374,34 @@ mod tests {
                 h.join().unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod each_part_tests {
+    use super::*;
+
+    #[test]
+    fn covers_every_value_once_at_its_offset() {
+        let mut rows: Vec<Vec<f32>> = [0, 1, 700, 2048, 3]
+            .map(|n| (0..n).map(|i| i as f32).collect())
+            .to_vec();
+        let want: Vec<Vec<f32>> = rows
+            .iter()
+            .enumerate()
+            .map(|(t, r)| r.iter().map(|v| v + (t * 10_000) as f32 + v).collect())
+            .collect();
+        for team in [false, true] {
+            let _team = team.then(crate::team::enter);
+            let mut got = rows.clone();
+            each_part(&mut got, PIECE, |t, at, part| {
+                for (i, v) in part.iter_mut().enumerate() {
+                    *v += (t * 10_000 + at + i) as f32;
+                }
+            });
+            assert_eq!(got, want);
+        }
+        rows.clear();
+        each_part(&mut rows, PIECE, |_, _, _| unreachable!("no rows"));
     }
 }

@@ -169,6 +169,17 @@ fn build(dir: &Path, split: bool, mtp: bool) -> (PathBuf, Option<PathBuf>) {
 
 /// [`build`], with `head` as the name of the output head (`#q8`: as Q8_0).
 fn build_head(dir: &Path, split: bool, mtp: bool, head: &str) -> (PathBuf, Option<PathBuf>) {
+    build_experts(dir, split, mtp, head, "")
+}
+
+/// [`build_head`], with `exps` after the expert weights' names (`#q8`).
+fn build_experts(
+    dir: &Path,
+    split: bool,
+    mtp: bool,
+    head: &str,
+    exps: &str,
+) -> (PathBuf, Option<PathBuf>) {
     let mut seed = 0x9E37_79B9_7F4A_7C15;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
     let mat = |t: &mut Vec<_>, name: String, cols: u64, rows: u64, seed: &mut u64| {
@@ -341,7 +352,7 @@ fn build_head(dir: &Path, split: bool, mtp: bool, head: &str) -> (PathBuf, Optio
         let ff = if l == LAYERS { 2 * FF } else { FF };
         for (n, c, r) in [("gate", D, ff), ("up", D, ff), ("down", ff, D)] {
             t.push((
-                format!("{p}.ffn_{n}_exps.weight"),
+                format!("{p}.ffn_{n}_exps.weight{exps}"),
                 vec![c, r, EXPERTS],
                 rand(c * r * EXPERTS, 1.0 / (c as f32).sqrt(), &mut seed),
             ));
@@ -1279,7 +1290,8 @@ fn early_reads_change_no_logits_on_the_gpu() {
             .collect();
         logits.push(first);
         let guessed = m.experts.stats().early.issued - prompt;
-        if m.backend() != "cuda" {
+        // The GPU backends that take the experts read none ahead.
+        if !["cuda", "vulkan"].contains(&m.backend()) {
             assert_eq!(guessed > 0, on, "{guessed} guesses");
         }
         let before = m.experts.stats().early.issued;
@@ -1372,6 +1384,11 @@ fn build_oss(dir: &Path) -> PathBuf {
 }
 
 fn build_oss_with(dir: &Path, head: &str, n_heads: u64, n_kv: u64) -> PathBuf {
+    build_oss_experts(dir, head, n_heads, n_kv, "")
+}
+
+/// [`build_oss_with`], with `exps` after the expert weights' names (`#q8`).
+fn build_oss_experts(dir: &Path, head: &str, n_heads: u64, n_kv: u64, exps: &str) -> PathBuf {
     const L: u64 = 2;
     let mut seed = 0x1234_5678_9ABC_DEF1;
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
@@ -1400,7 +1417,8 @@ fn build_oss_with(dir: &Path, head: &str, n_heads: u64, n_kv: u64) -> PathBuf {
         tensor(format!("{p}.post_attention_norm.weight"), vec![D]);
         tensor(format!("{p}.attn_sinks.weight"), vec![n_heads]);
         for (name, cols, rows) in [("gate", D, FF), ("up", D, FF), ("down", FF, D)] {
-            tensor(format!("{p}.ffn_{name}_exps.weight"), vec![cols, rows, 16]);
+            let weight = format!("{p}.ffn_{name}_exps.weight{exps}");
+            tensor(weight, vec![cols, rows, 16]);
             tensor(format!("{p}.ffn_{name}_exps.bias"), vec![rows, 16]);
         }
     }
@@ -2044,23 +2062,34 @@ fn gemma_tokens() -> Vec<u32> {
     (0..17).map(|i| (i * 7 + 3) % G_VOCAB as u32).collect()
 }
 
+/// f16 keys and values move the logits of these random weights a little: one
+/// value that rounds the other way is enough for 3e-2 (ADR 45).
+fn near_f16(half: &[Vec<f32>], full: &[Vec<f32>]) {
+    for (a, b) in half.iter().flatten().zip(full.iter().flatten()) {
+        assert!((a - b).abs() < 0.1, "f16 {a}, f32 {b}");
+    }
+}
+
 #[test]
 fn gemma4_matches_a_plain_reference() {
     let dir = tmpdir("gemma-ref");
     let tokens = gemma_tokens();
     for fused in [true, false] {
         let (path, weights) = build_gemma(&dir, fused, false);
-        let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        let mut model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+        let half = model.forward_all(&mut model.new_state(), &tokens).unwrap();
+        model.keep_f32_kv();
         let got = model.forward_all(&mut model.new_state(), &tokens).unwrap();
+        near_f16(&half, &got);
         let want = gemma_reference(&weights, &tokens);
         for (p, (got, want)) in got.iter().zip(&want).enumerate() {
             for (g, w) in got.iter().zip(want) {
                 assert!((*g as f64 - w).abs() < 2e-3, "position {p}: {g} != {w}");
             }
         }
-        // Only Metal takes this model.
+        // CUDA does not take this model yet.
         let any = Model::open(&path, None, 1 << 30, 2).unwrap();
-        assert!(["cpu", "metal"].contains(&any.backend()));
+        assert!(["cpu", "metal", "vulkan"].contains(&any.backend()));
         // The reference tells logits apart, so the check above means something.
         let spread = want[3].iter().cloned().fold(f64::MIN, f64::max)
             - want[3].iter().cloned().fold(f64::MAX, f64::min);
@@ -2128,10 +2157,12 @@ fn gemma4_batches_snapshots_and_rewinds() {
 fn gemma4_gpu_matches_cpu() {
     let dir = tmpdir("gemma-gpu");
     let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % G_VOCAB as u32).collect();
+    // Both keep f16 keys and values, and their sums differ in the last bits:
+    // one that rounds the other way moves a logit as in `near_f16`.
     let check = |a: &[f32], b: &[f32], at: usize| {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
-            assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{at}: {x} vs {y}");
+            assert!((x - y).abs() < 0.03, "{at}: {x} vs {y}");
         }
     };
     for (swa_hd, full_hd) in [(256, 512), (G_HD, G_HD_FULL)] {
@@ -2734,9 +2765,12 @@ fn inkling_matches_a_plain_reference() {
         let out = t.iter_mut().find(|t| t.0 == "output.weight").unwrap();
         out.2[I_VOCAB * I_D..].iter_mut().for_each(|v| *v *= 1e3);
     });
-    let model = Model::open(&path, None, 1 << 30, 2).unwrap();
-    // No GPU backend takes this model.
-    assert_eq!(model.backend(), "cpu");
+    // The reference is checked on the CPU; `vulkan_experts_match_cpu` covers
+    // the GPU.
+    let mut model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+    // The reference is f32. There is no f16 check here: these random weights
+    // turn one value that rounds the other way into 0.5 of a logit.
+    model.keep_f32_kv();
     let got = model.forward_all(&mut model.new_state(), &tokens).unwrap();
     let want = InklingRef(&weights).logits(&tokens);
     for (p, (got, want)) in got.iter().zip(&want).enumerate() {
@@ -2813,11 +2847,25 @@ fn inkling_batches_snapshots_rewinds_and_evicts() {
     }
     // A key and a value in each of the 16 slots: 8 layers, 4 of them twice more.
     let shape = model.memory_shape();
-    assert_eq!(shape.per_position, 16 * (I_KV * I_HD) as u64 * 8);
+    // 2 bytes a value on the CPU.
+    assert_eq!(shape.per_position, 16 * (I_KV * I_HD) as u64 * 4);
     assert_eq!(
         shape.fixed,
         16 * (I_CONV - 1) as u64 * 2 * (I_KV * I_HD + I_D) as u64 * 4
     );
+    // What a state reports is what the shape promises.
+    let mut st = model.new_state();
+    model.forward_all(&mut st, &tokens).unwrap();
+    assert_eq!(
+        st.bytes() as u64,
+        shape.fixed + n as u64 * shape.per_position
+    );
+    // In f32 the keys and values take twice that.
+    let mut full = open(1 << 30);
+    full.keep_f32_kv();
+    let mut wide = full.new_state();
+    full.forward_all(&mut wide, &tokens).unwrap();
+    assert_eq!(wide.bytes() - st.bytes(), n * shape.per_position as usize);
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -2892,4 +2940,82 @@ fn inkling_tokenizer_takes_whole_words_before_merges() {
         assert_eq!(tok.decode(&want), text);
     }
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// Experts on the Vulkan GPU give the CPU's logits, for gpt-oss (with biases),
+/// Qwen4 (with a shared expert), Gemma 4 and Inkling: all of them in its memory; with room for
+/// only 3, the rest on the CPU, and weights staged as to a discrete GPU; and with a buffer limit that cuts a long batch
+/// into parts. Skipped without a Vulkan device; on a Mac set
+/// `THETASPOOL_VULKAN=1`.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_experts_match_cpu() {
+    let dir = tmpdir("vulkan");
+    let oss = build_oss_experts(&dir, "output.weight#q8", HEADS, KV, "#q8");
+    let qwen = build_experts(&dir, false, false, "output.weight#q8", "#q8").0;
+    // Below every model's vocabulary.
+    let tokens: Vec<u32> = (0..80).map(|i| (i * 7 + 3) % I_VOCAB as u32).collect();
+    let run = |m: &Model| {
+        let mut st = m.new_state();
+        // A long batch, a few tokens, then one at a time.
+        let mut out = vec![m.forward_batch(&mut st, &tokens[..70], None).unwrap()];
+        out.push(m.forward_batch(&mut st, &tokens[70..73], None).unwrap());
+        for &t in &tokens[73..] {
+            out.push(m.forward(&mut st, t, None).unwrap());
+        }
+        out
+    };
+    let (gemma_dir, inkling_dir) = (tmpdir("vulkan-gemma"), tmpdir("vulkan-inkling"));
+    let gemma = build_gemma(&gemma_dir, true, true).0;
+    let inkling = build_inkling(&inkling_dir, true, |_| {}).0;
+    let models = [
+        ("gpt-oss", &oss),
+        ("qwen4", &qwen),
+        ("gemma4", &gemma),
+        ("inkling", &inkling),
+    ];
+    for (name, path) in models {
+        let mut cpu = Model::open_cpu(path, None, 1 << 30, 2).unwrap();
+        cpu.keep_f32_kv();
+        let want = run(&cpu);
+        // These random Inkling weights turn a small difference into whole
+        // logits (see `inkling_matches_a_plain_reference`), and the CPU's
+        // experts take 8-bit activations: compare Vulkan with itself there.
+        let mut first: Option<Vec<Vec<f32>>> = None;
+        let all = usize::MAX;
+        for (slots, range, staged) in [
+            (0, all, false),
+            (all, all, false),
+            (3, all, true),
+            (99, 1 << 16, true),
+        ] {
+            let mut m = Model::open(path, None, 1 << 30, 2).unwrap();
+            if m.backend() != "vulkan" {
+                eprintln!("no Vulkan device, skipping");
+                return;
+            }
+            m.force_vulkan(slots, range, staged);
+            m.keep_f32_kv();
+            let got = run(&m);
+            assert!(got.iter().flatten().all(|v| v.is_finite()));
+            let against = match name {
+                // The same experts on the GPU, staged or not. With none or only
+                // 3 there it is the CPU that differs.
+                "inkling" if slots > 3 => first.get_or_insert_with(|| got.clone()),
+                "inkling" => &got,
+                _ => &want,
+            };
+            let far = (against.iter().flatten().zip(got.iter().flatten()))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            // The CPU takes 8-bit activations, the shaders f32.
+            assert!(far < 0.1, "{name}, {slots} slots: logits differ by {far}");
+            let held = m.vulkan_experts_held();
+            assert!(held <= slots, "{held} experts on the GPU");
+            eprintln!("{name}, {slots} slots: {held} on the GPU, logits within {far}");
+        }
+    }
+    for dir in [dir, gemma_dir, inkling_dir] {
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

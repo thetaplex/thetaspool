@@ -52,6 +52,38 @@ __device__ __forceinline__ float h2f(const u8 *p) {
     return __uint_as_float(bits);
 }
 
+// Attention keys and values are f16 (ADR 45), converted as `Half` in kv.rs
+// does: nearest, ties to even, out of range stops at the largest value of its
+// sign, and NaN stays NaN.
+__device__ __forceinline__ u16 f32_half(float x) {
+    if (x != x) return ((__float_as_uint(x) >> 16) & 0x8000) | 0x7e00;
+    x = x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x;
+    u32 u;
+    asm("{ .reg .b16 h; cvt.rn.f16.f32 h, %1; cvt.u32.u16 %0, h; }" : "=r"(u) : "f"(x));
+    return u;
+}
+
+__device__ __forceinline__ float half_f32(u32 h) {
+    float x;
+    asm("{ .reg .b16 h; cvt.u16.u32 h, %1; cvt.f32.f16 %0, h; }" : "=f"(x) : "r"(h));
+    return x;
+}
+
+// Four of them, 8 bytes in one load.
+__device__ __forceinline__ float4 half_f32x4(uint2 h) {
+    return make_float4(half_f32(h.x & 0xffff), half_f32(h.x >> 16), half_f32(h.y & 0xffff),
+                       half_f32(h.y >> 16));
+}
+
+// New keys and values into their caches: `n` values each. Grid (n / 256); 256
+// threads.
+extern "C" __global__ void kv_half(const float *k, u16 *kc, const float *v, u16 *vc, u32 n) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    kc[i] = f32_half(k[i]);
+    vc[i] = f32_half(v[i]);
+}
+
 __device__ __forceinline__ float e8m0_half(u8 e) {
     return __uint_as_float(e < 2 ? (0x00200000u << e) : (((u32)e - 1) << 23));
 }
@@ -440,6 +472,51 @@ __device__ __forceinline__ void qsub(const u8 *row, u32 s, Sub &o, const signed 
                 o.w[i + 4] = lut4(hi, lut);
             }
         }
+    } else if (TY == T_Q4_1) {
+        const u8 *b = row + 20 * s;
+        o.a = o.a2 = h2f(b);
+        o.b = -h2f(b + 2);
+        for (int i = 0; i < 4; i++) {
+            u32 q = ld2(b + 4 + 4 * i);
+            o.w[i] = q & 0x0F0F0F0F;
+            o.w[i + 4] = (q >> 4) & 0x0F0F0F0F;
+        }
+    } else if (TY == T_Q5_1) {
+        const u8 *b = row + 24 * s;
+        o.a = o.a2 = h2f(b);
+        o.b = -h2f(b + 2);
+        u32 qh = ld2(b + 4);
+        for (int i = 0; i < 4; i++) {
+            u32 q = ld2(b + 8 + 4 * i);
+            o.w[i] = (q & 0x0F0F0F0F) | bit4((qh >> (4 * i)) & 0xF);
+            o.w[i + 4] = ((q >> 4) & 0x0F0F0F0F) | bit4((qh >> (16 + 4 * i)) & 0xF);
+        }
+    } else if (TY == T_IQ4XS) {
+        const u8 *b = row + 136 * (s / 8);
+        u32 ib = s % 8;
+        u32 sh = b[2] | ((u32)b[3] << 8);
+        int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+        o.a = o.a2 = h2f(b) * (float)(ls - 32);
+        for (int i = 0; i < 4; i++) {
+            u32 q = ld2(b + 8 + 16 * ib + 4 * i);
+            o.w[i] = lut4(q & 0x0F0F0F0F, lut);
+            o.w[i + 4] = lut4((q >> 4) & 0x0F0F0F0F, lut);
+        }
+    } else if (TY == T_Q5K) {
+        const u8 *b = row + 176 * (s / 8);
+        u32 i = s % 8;
+        float d = h2f(b), sc, m;
+        scale_min_k4(i, b + 4, sc, m);
+        o.a = o.a2 = d * sc;
+        o.b = h2f(b + 2) * m;
+        // 32 nibbles of one half of a group of 64 weights, and their fifth
+        // bits, one a byte of `qh`.
+        const u8 *qs = b + 48 + 32 * (i / 2), *qh = b + 16;
+        for (int k = 0; k < 8; k++) {
+            u32 l = ld2(qs + 4 * k);
+            u32 nib = (i & 1) ? (l >> 4) & 0x0F0F0F0F : l & 0x0F0F0F0F;
+            o.w[k] = nib | (((ld2(qh + 4 * k) >> i) & 0x01010101) << 4);
+        }
     } else if (TY == T_Q5_0) {
         const u8 *b = row + 22 * s;
         o.a = o.a2 = h2f(b);
@@ -551,6 +628,11 @@ __device__ __forceinline__ void mmq_body(const u8 *W, const u64 *wtab, const u32
         }
 }
 
+#define Q4K_ARGS                                                                                \
+    const u8 *W, const u64 *wtab, const u32 *off, const signed char *xq, const float *xd,       \
+        const int *xs, const u32 *idx, float *y, const float *bias, const u32 *bid, u32 rows,   \
+        u32 cols, u32 row_bytes, u32 ntok
+
 #if __CUDA_ARCH__ >= 750 // m8n8k16 on int8
 // Many users (a prompt): int8 x int8 on the tensor cores. A block is 64 rows
 // x 64 users, four subs at a time through shared memory; a warp takes 8 rows,
@@ -638,9 +720,11 @@ __device__ __forceinline__ void mmq_tile(const u8 *W, const u64 *wtab, const u32
                     mma8(w0, xw[q][8 * v + i][k], c0, c1);
                     mma8(w1, xw[q][8 * v + i][4 + k], c0, c1);
                     u32 u = 8 * v + 2 * k;
-                    // Only Q4_K has an offset (b * sum of x).
+                    // The types with a minimum (b * sum of x). Q4_K has its
+                    // own kernels.
                     float f0 = a * (float)c0, f1 = a * (float)c1;
-                    if (TY == T_Q4K) f0 -= b * xs1[q][u], f1 -= b * xs1[q][u + 1];
+                    if (TY == T_Q4_1 || TY == T_Q5_1 || TY == T_Q5K)
+                        f0 -= b * xs1[q][u], f1 -= b * xs1[q][u + 1];
                     part[g][v][0] = fmaf(xd1[q][u], f0, part[g][v][0]);
                     part[g][v][1] = fmaf(xd1[q][u + 1], f1, part[g][v][1]);
                 }
@@ -993,8 +1077,9 @@ sel_mask(const u32 *sel, const u32 *off, u32 *mask, u32 words) {
 
 // `attention` for a prompt: a block is one KV head, its 8 query heads (a warp
 // each) and 16 tokens, so K and V are read once for 128 queries. Keys go 32 at
-// a time through shared memory, K by key and V by dimension, each chunk (and
-// each query row) scaled by a power of two into half's range. q.k and p.V run
+// a time through shared memory, K by key and V by dimension. K and V are
+// stored in f16, so they go to the tensor cores as they are; each f32 query row
+// is scaled by a power of two into half's range. q.k and p.V run
 // on tensor cores with float sums; the softmax is online. A tile's scores
 // come out of q.k in the lanes that p.V wants them in, and the output rows of
 // a lane are its score rows, so neither moves. `mask` (sel_mask) is null for
@@ -1007,10 +1092,9 @@ sel_mask(const u32 *sel, const u32 *off, u32 *mask, u32 words) {
 __device__ __forceinline__ u32 bank_swz(u32 row) { return (row >> 1 & 3) << 2; }
 
 template <u32 STEPS, bool OSS = false>
-__device__ __forceinline__ void attention_body(const float *q, const float *K, const float *V, const float *gate, float *out,
+__device__ __forceinline__ void attention_body(const float *q, const u16 *K, const u16 *V, const float *gate, float *out,
             const u32 *mask, u32 words, u32 hd, u32 nh, u32 nkv, u32 pos0, u32 ntok,
             float scale, u32 (*ks)[128], u32 (*vs)[16],
-                                              float *mk, float *mv,
             const float *sinks = nullptr, u32 window = 0) {
     u32 kvh = blockIdx.x, tb = blockIdx.y * 16, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     u32 g = lane >> 2, c4 = lane & 3, head = kvh * 8 + w;
@@ -1033,7 +1117,7 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
         for (u32 s = 0; s < steps; s++) q16[h][s] = pack2(qr[8 * s] * sc, qr[8 * s + 1] * sc);
     }
     float acc[32][4] = {};
-    float top[2] = {NEG_INF, NEG_INF}, sum[2] = {0.0f, 0.0f}, unit = 1.0f;
+    float top[2] = {NEG_INF, NEG_INF}, sum[2] = {0.0f, 0.0f};
     u32 n = pos0 + min(tb + 16, ntok);
     // The chunk of the first key that the tile's first token sees.
     u32 from = 0;
@@ -1063,19 +1147,17 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
         for (int o = 16; o > 0; o >>= 1) any |= __shfl_xor_sync(0xffffffffu, any, o);
         if (!any) continue;
         __syncthreads();
-        float4 kf[8], va[4], vb[4];
-        float km = 0.0f, vm = 0.0f;
         {
-            // K: 8 threads a key, 32 values each.
+            // K: 8 threads a key, 32 values (16 words) each.
             u32 key = min(k0 + (tid >> 3), n - 1);
-            const float4 *kr =
-                (const float4 *)(K + ((u64)key * nkv + kvh) * hd + (tid & 7) * 32);
+            const uint4 *kr =
+                (const uint4 *)(K + ((u64)key * nkv + kvh) * hd + (tid & 7) * 32);
 #pragma unroll
-            for (u32 i = 0; i < 8; i++)
-                if ((tid & 7) * 32 + 4 * i < hd) {
-                    kf[i] = kr[i];
-                    km = fmaxf(km, fmaxf(fmaxf(fabsf(kf[i].x), fabsf(kf[i].y)),
-                                         fmaxf(fabsf(kf[i].z), fabsf(kf[i].w))));
+            for (u32 i = 0; i < 4; i++)
+                if ((tid & 7) * 32 + 8 * i < hd) {
+                    uint4 x = kr[i];
+                    u32 *to = ks[tid >> 3] + (((tid & 7) * 16 + 4 * i) ^ bank_swz(tid >> 3));
+                    to[0] = x.x, to[1] = x.y, to[2] = x.z, to[3] = x.w;
                 }
             // V: a thread takes 4 values of two keys, which make 4 words of
             // the transposed tile. Unit u: key pair u % 16, values 4 (u / 16).
@@ -1084,37 +1166,13 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
                 u32 u = tid + 256 * i, pair = u & 15, at = 4 * (u >> 4);
                 if (at >= hd) continue;
                 u32 a = min(k0 + 2 * pair, n - 1), b = min(k0 + 2 * pair + 1, n - 1);
-                va[i] = *(const float4 *)(V + ((u64)a * nkv + kvh) * hd + at);
-                vb[i] = *(const float4 *)(V + ((u64)b * nkv + kvh) * hd + at);
-                vm = fmaxf(vm, fmaxf(fmaxf(fabsf(va[i].x), fabsf(va[i].y)),
-                                     fmaxf(fabsf(va[i].z), fabsf(va[i].w))));
-                vm = fmaxf(vm, fmaxf(fmaxf(fabsf(vb[i].x), fabsf(vb[i].y)),
-                                     fmaxf(fabsf(vb[i].z), fabsf(vb[i].w))));
+                uint2 x = *(const uint2 *)(V + ((u64)a * nkv + kvh) * hd + at);
+                uint2 y = *(const uint2 *)(V + ((u64)b * nkv + kvh) * hd + at);
+                vs[at][pair ^ bank_swz(at)] = (x.x & 0xffff) | (y.x << 16);
+                vs[at + 1][pair ^ bank_swz(at + 1)] = (x.x >> 16) | (y.x & 0xffff0000u);
+                vs[at + 2][pair ^ bank_swz(at + 2)] = (x.y & 0xffff) | (y.y << 16);
+                vs[at + 3][pair ^ bank_swz(at + 3)] = (x.y >> 16) | (y.y & 0xffff0000u);
             }
-        }
-        for (int o = 16; o > 0; o >>= 1) {
-            km = fmaxf(km, __shfl_xor_sync(0xffffffffu, km, o));
-            vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, o));
-        }
-        if (lane == 0) mk[w] = km, mv[w] = vm;
-        __syncthreads();
-        for (u32 i = 0; i < 8; i++) km = fmaxf(km, mk[i]), vm = fmaxf(vm, mv[i]);
-        float ik, iv, kc = half_scale(km, ik), vc = half_scale(vm, iv);
-#pragma unroll
-        for (u32 i = 0; i < 8; i++)
-            if ((tid & 7) * 32 + 4 * i < hd) {
-                u32 *to = ks[tid >> 3] + (((tid & 7) * 16 + 2 * i) ^ bank_swz(tid >> 3));
-                to[0] = pack2(kf[i].x * kc, kf[i].y * kc);
-                to[1] = pack2(kf[i].z * kc, kf[i].w * kc);
-            }
-#pragma unroll
-        for (u32 i = 0; i < 4; i++) {
-            u32 u = tid + 256 * i, pair = u & 15, at = 4 * (u >> 4);
-            if (at >= hd) continue;
-            vs[at][pair ^ bank_swz(at)] = pack2(va[i].x * vc, vb[i].x * vc);
-            vs[at + 1][pair ^ bank_swz(at + 1)] = pack2(va[i].y * vc, vb[i].y * vc);
-            vs[at + 2][pair ^ bank_swz(at + 2)] = pack2(va[i].z * vc, vb[i].z * vc);
-            vs[at + 3][pair ^ bank_swz(at + 3)] = pack2(va[i].w * vc, vb[i].w * vc);
         }
         __syncthreads();
         float c[4][4] = {};
@@ -1128,7 +1186,7 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
         float grow[2];
 #pragma unroll
         for (u32 h = 0; h < 2; h++) {
-            float to = scale * iq[h] * ik, m = NEG_INF;
+            float to = scale * iq[h], m = NEG_INF;
 #pragma unroll
             for (u32 v = 0; v < 4; v++)
 #pragma unroll
@@ -1155,10 +1213,8 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
             ps += __shfl_xor_sync(0xffffffffu, ps, 2);
             sum[h] = sum[h] * r + ps;
             top[h] = mn;
-            // `acc` is in units of the last chunk's V scale: powers of two.
-            grow[h] = r * (unit / iv);
+            grow[h] = r;
         }
-        unit = iv;
         u32 p0[4], p1[4];
 #pragma unroll
         for (u32 v = 0; v < 4; v++)
@@ -1177,7 +1233,7 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
         if (t >= ntok) continue;
         const float *gr = OSS ? nullptr : gate + (u64)t * nh * 2 * hd + head * 2 * hd + hd + 2 * c4;
         float *to = out + ((u64)t * nh + head) * hd + 2 * c4;
-        float k = unit / sum[h];
+        float k = 1.0f / sum[h];
 #pragma unroll
         for (u32 d = 0; d < steps; d++)
 #pragma unroll
@@ -1193,12 +1249,11 @@ __device__ __forceinline__ void attention_body(const float *q, const float *K, c
 // loop in one kernel, the compiler made it over twice as slow.
 #define ATTENTION_H(name, STEPS)                                                                   \
     extern "C" __global__ void __launch_bounds__(256, 1)                                           \
-    name(const float *q, const float *K, const float *V, const float *gate, float *out,            \
+    name(const float *q, const u16 *K, const u16 *V, const float *gate, float *out,                \
          const u32 *mask, u32 words, u32 hd, u32 nh, u32 nkv, u32 pos0, u32 ntok, float scale) {  \
         __shared__ u32 ks[32][128], vs[256][16];                                                   \
-        __shared__ float mk[8], mv[8];                                                             \
         attention_body<STEPS>(q, K, V, gate, out, mask, words, hd, nh, nkv, pos0, ntok, scale, ks, \
-                              vs, mk, mv);                                                         \
+                              vs);                                                                 \
     }
 ATTENTION_H(attention_h, 0)
 ATTENTION_H(attention_h32, 32)
@@ -1206,12 +1261,11 @@ ATTENTION_H(attention_h32, 32)
 // gpt-oss prompts; its head dimension of 64 has its own entry, as above.
 #define ATTENTION_OSS(name, STEPS)                                                                 \
     extern "C" __global__ void __launch_bounds__(256, 1)                                           \
-    name(const float *q, const float *K, const float *V, float *out, const float *sinks, u32 hd,   \
+    name(const float *q, const u16 *K, const u16 *V, float *out, const float *sinks, u32 hd,       \
          u32 nh, u32 nkv, u32 pos0, u32 ntok, u32 window, float scale) {                           \
         __shared__ u32 ks[32][128], vs[256][16];                                                   \
-        __shared__ float mk[8], mv[8];                                                             \
         attention_body<STEPS, true>(q, K, V, nullptr, out, nullptr, 0, hd, nh, nkv, pos0, ntok,    \
-                                    scale, ks, vs, mk, mv, sinks, window);                         \
+                                    scale, ks, vs, sinks, window);                                 \
     }
 ATTENTION_OSS(attention_oss, 0)
 ATTENTION_OSS(attention_oss8, 8)
@@ -1228,6 +1282,96 @@ MMQ_T(mmq_q4_0, T_Q4_0)
 MMQ_T(mmq_q5_0, T_Q5_0)
 MMQ_T(mmq_iq4_nl, T_IQ4NL)
 MMQ_T(mmq_mxfp4, T_MXFP4)
+MMQ_T(mmq_q4_1, T_Q4_1)
+MMQ_T(mmq_q5_1, T_Q5_1)
+MMQ_T(mmq_iq4_xs, T_IQ4XS)
+MMQ_T(mmq_q5_k, T_Q5K)
+
+// Four MXFP4 nibbles, one a byte, as KV_MXFP4's values: a magnitude of 0-7 is
+// 0, 1, 2, 3, 4, 6, 8, 12. No table: a warp's lookups cost more than the sums.
+__device__ __forceinline__ u32 mxfp4_bytes(u32 w) {
+    const u32 one = 0x01010101;
+    u32 b1 = w >> 1, b2 = w >> 2;
+    u32 p = w & b2 & one, r = b1 & b2 & one;
+    u32 v = (w & 0x07070707) + p + 2 * r + 2 * (p & r);
+    // Negate the bytes with a sign, but not a zero: it would carry.
+    u32 neg = (w >> 3) & (w | b1 | b2) & one;
+    return (v ^ (neg * 255)) + neg;
+}
+
+// mmq_tile<T_MXFP4> for 128 users a block, with the same float operations. The
+// rows' 17-byte subs go to shared memory as they are, in words, and each thread
+// unpacks its own 8 weights of a sub for all the users.
+extern "C" __global__ void __launch_bounds__(256, 2) mmq_mxfp4_t128(Q4K_ARGS) {
+    constexpr u32 U = 128;
+    __shared__ u32 raw[64][18], xw[4][U][8];
+    __shared__ float xd1[4][U];
+    u32 z = blockIdx.z;
+    if (wtab) W = (const u8 *)wtab[z];
+    u32 u0 = off ? off[z] : 0, u1 = off ? off[z + 1] : ntok;
+    u32 t0 = u0 + blockIdx.y * U, r0 = blockIdx.x * 64;
+    if (t0 >= u1) return;
+    u32 nt = min(U, u1 - t0), nr = min(64u, rows - r0), nsub = cols / 32, nv = (nt + 7) / 8;
+    u32 t = threadIdx.x, lane = t & 31, i = lane >> 2, k = lane & 3, r = (t >> 5) * 8 + i;
+    // A thread loads for user t / 4 of each 64, and the scales of user t % 64.
+    u64 x_at[2], s_at[2];
+    for (u32 n = 0; n < 2; n++) {
+        u32 ux = t0 + min(64 * n + (t >> 2), nt - 1), us = t0 + min(64 * n + (t & 63), nt - 1);
+        x_at[n] = (u64)(idx ? idx[ux] : ux) * cols, s_at[n] = (u64)(idx ? idx[us] : us) * nsub;
+    }
+    // Four subs are 68 bytes: a row starts as far into a word in every round.
+    u32 skew = (u32)((u64)W + (u64)(r0 + min(r, nr - 1)) * row_bytes) & 3;
+    float acc[U / 8][2] = {};
+    for (u32 s0 = 0; s0 < nsub; s0 += 4) {
+        __syncthreads();
+        u32 subs = min(4u, nsub - s0);
+        for (u32 n = t; n < 64 * 18; n += 256) {
+            u32 row = n / 18, w = n % 18;
+            u64 b = (u64)W + (u64)(r0 + min(row, nr - 1)) * row_bytes + 17 * s0;
+            // Not past the round's last byte.
+            if (4 * w < (u32)(b & 3) + 17 * subs) raw[row][w] = ((const u32 *)(b & ~3ull))[w];
+        }
+#pragma unroll
+        for (u32 q = 0; q < 4; q++) {
+            if (q >= subs) continue;
+#pragma unroll
+            for (u32 n = 0; n < 2; n++) {
+                const u32 *px = (const u32 *)(xq + x_at[n] + 32 * (s0 + q)) + 2 * (t & 3);
+                u32 to = 64 * n + (t >> 2);
+                xw[q][to][2 * (t & 3)] = px[0], xw[q][to][2 * (t & 3) + 1] = px[1];
+                if (t < 64) xd1[q][64 * n + t] = xd[s_at[n] + s0 + q];
+            }
+        }
+        __syncthreads();
+        float part[U / 8][2] = {};
+        for (u32 q = 0; q < subs; q++) {
+            const u32 *p = raw[r];
+            u32 at = skew + 17 * q, to = at + 1 + 4 * k;
+            float a = e8m0_half((p[at >> 2] >> (8 * (at & 3))) & 255);
+            u32 w = __funnelshift_r(p[to >> 2], p[(to >> 2) + 1], 8 * (to & 3));
+            u32 w0 = mxfp4_bytes(w & 0x0F0F0F0F), w1 = mxfp4_bytes((w >> 4) & 0x0F0F0F0F);
+#pragma unroll
+            for (u32 v = 0; v < U / 8; v++) {
+                if (v >= nv) continue;
+                u32 u = 8 * v + 2 * k;
+                int c0 = 0, c1 = 0;
+                mma8(w0, xw[q][8 * v + i][k], c0, c1);
+                mma8(w1, xw[q][8 * v + i][4 + k], c0, c1);
+                part[v][0] = fmaf(xd1[q][u], a * (float)c0, part[v][0]);
+                part[v][1] = fmaf(xd1[q][u + 1], a * (float)c1, part[v][1]);
+            }
+        }
+#pragma unroll
+        for (u32 v = 0; v < U / 8; v++) acc[v][0] += part[v][0], acc[v][1] += part[v][1];
+    }
+    if (r >= nr) return;
+    float bv = bias ? bias[(u64)(bid ? bid[z] : 0) * rows + r0 + r] : 0.0f;
+    for (u32 v = 0; v < nv; v++)
+        for (u32 e = 0; e < 2; e++) {
+            u32 u = 8 * v + 2 * k + e;
+            if (u < nt) y[(u64)(t0 + u) * rows + r0 + r] = acc[v][e] + bv;
+        }
+}
 #endif
 
 #define MMQ_N(name, TY, N)                                                                      \
@@ -1246,6 +1390,10 @@ MMQ(mmq_q5_0, T_Q5_0)
 MMQ(mmq_iq4_nl, T_IQ4NL)
 MMQ(mmq_mxfp4, T_MXFP4)
 MMQ(mmq_q6_k, T_Q6K)
+MMQ(mmq_q4_1, T_Q4_1)
+MMQ(mmq_q5_1, T_Q5_1)
+MMQ(mmq_iq4_xs, T_IQ4XS)
+MMQ(mmq_q5_k, T_Q5K)
 
 // ---------- Q4_K integer kernels ----------
 // x has one scale per 256 values (quant_q8, coarse), so over a super-block of 8
@@ -1366,10 +1514,6 @@ __device__ __forceinline__ void q4k_body(const u8 *W, const u64 *wtab, const u32
         }
 }
 
-#define Q4K_ARGS                                                                                \
-    const u8 *W, const u64 *wtab, const u32 *off, const signed char *xq, const float *xd,       \
-        const int *xs, const u32 *idx, float *y, const float *bias, const u32 *bid, u32 rows,   \
-        u32 cols, u32 row_bytes, u32 ntok
 #define Q4K_N(name, N)                                                                          \
     extern "C" __global__ void __launch_bounds__(256) name(Q4K_ARGS) {                          \
         q4k_body<N>(W, wtab, off, xq, xd, xs, idx, y, bias, bid, rows, cols, row_bytes, ntok);  \
@@ -1656,7 +1800,7 @@ extern "C" __global__ void index_select(const u32 *plan, const float *score, u32
 // lo = pos0 + t + 1 - window when window > 0; online softmax in blocks. With
 // use_sink, sinks[h] is one more logit with no value. q, out: [t][nh*hd];
 // K, V: [pos][nkv*hd]. Grid (nh, T); max(hd, 32) threads rounded to 32, hd <= 256.
-extern "C" __global__ void attn(const float *q, const float *K, const float *V, float *out,
+extern "C" __global__ void attn(const float *q, const u16 *K, const u16 *V, float *out,
                                 const float *sinks, u32 hd, u32 nh, u32 nkv, u32 pos0,
                                 u32 window, u32 use_sink, float scale) {
     __shared__ float qs[256];
@@ -1674,9 +1818,9 @@ extern "C" __global__ void attn(const float *q, const float *K, const float *V, 
         u32 j = b + tid;
         float s = NEG_INF;
         if (j < end) {
-            const float *kr = K + ((u64)j * nkv + g) * hd;
+            const u16 *kr = K + ((u64)j * nkv + g) * hd;
             float a = 0.0f;
-            for (u32 i = 0; i < hd; i++) a += qs[i] * kr[i];
+            for (u32 i = 0; i < hd; i++) a += qs[i] * half_f32(kr[i]);
             s = a * scale;
         }
         float bm = s;
@@ -1695,7 +1839,7 @@ extern "C" __global__ void attn(const float *q, const float *K, const float *V, 
         m = mn;
         u32 nb = min(ntg, end - b);
         if (tid < hd)
-            for (u32 jj = 0; jj < nb; jj++) acc += sc[jj] * V[((u64)(b + jj) * nkv + g) * hd + tid];
+            for (u32 jj = 0; jj < nb; jj++) acc += sc[jj] * half_f32(V[((u64)(b + jj) * nkv + g) * hd + tid]);
     }
     if (tid < hd) out[((u64)t * nh + h) * hd + tid] = acc / sum;
 }
@@ -2110,7 +2254,7 @@ extern "C" __global__ void norm_rope(const float *x, float *y, const float *w, u
 // With OSS (gpt-oss), hd is at most 128, there is no gate, and when window > 0 a
 // token sees only its last `window` keys: the chunks count from the first of them.
 template <u32 G, u32 S, bool PART, bool OSS = false>
-__device__ void attend(const float *q, const float *K, const float *V, const float *gate,
+__device__ void attend(const float *q, const u16 *K, const u16 *V, const float *gate,
                        float *out, const u32 *sel, const u32 *off, u32 hd, u32 nh, u32 nkv,
                        u32 pos0, u32 use_sel, float scale, u32 chunk, u32 window = 0) {
     __shared__ float qs[G][OSS ? 128 : 256];
@@ -2141,20 +2285,20 @@ __device__ void attend(const float *q, const float *K, const float *V, const flo
         for (u32 c = 0; c < G; c++) a[c] = 0.0f;
         if (j < hi) {
             u32 key = use_sel ? ks[j] : j;
-            const float *kr = K + ((u64)key * nkv + g) * hd;
-            // 16 bytes a load: the threads read different keys, so single
-            // floats do not coalesce. hd is a multiple of 4. Four loads in
+            const u16 *kr = K + ((u64)key * nkv + g) * hd;
+            // Four values a load: the threads read different keys, so single
+            // ones do not coalesce. hd is a multiple of 4. Four loads in
             // flight: one at a time waits out each.
             for (u32 i0 = 0; i0 < hd; i0 += 16) {
-                float4 w[4];
+                uint2 w[4];
 #pragma unroll
                 for (u32 u = 0; u < 4; u++)
-                    if (i0 + 4 * u < hd) w[u] = *(const float4 *)(kr + i0 + 4 * u);
+                    if (i0 + 4 * u < hd) w[u] = *(const uint2 *)(kr + i0 + 4 * u);
 #pragma unroll
                 for (u32 u = 0; u < 4; u++) {
                     u32 i = i0 + 4 * u;
                     if (i >= hd) break;
-                    float4 v = w[u];
+                    float4 v = half_f32x4(w[u]);
                     // In this order, one by one: the rounding of float loads.
 #pragma unroll
                     for (u32 c = 0; c < G; c++) {
@@ -2193,7 +2337,7 @@ __device__ void attend(const float *q, const float *K, const float *V, const flo
                 for (u32 u = 0; u < 8; u++)
                     if (j0 + S * u < nb) {
                         u32 key = use_sel ? ks[b + j0 + S * u] : b + j0 + S * u;
-                        w[u] = V[((u64)key * nkv + g) * hd + o];
+                        w[u] = half_f32(V[((u64)key * nkv + g) * hd + o]);
                     }
 #pragma unroll
                 for (u32 u = 0; u < 8; u++) {
@@ -2225,7 +2369,7 @@ __device__ void attend(const float *q, const float *K, const float *V, const flo
 }
 
 #define ATTENTION(NAME, G)                                                                        \
-    extern "C" __global__ void NAME(const float *q, const float *K, const float *V,               \
+    extern "C" __global__ void NAME(const float *q, const u16 *K, const u16 *V,                   \
                                     const float *gate, float *out, const u32 *sel,                \
                                     const u32 *off, u32 hd, u32 nh, u32 nkv, u32 pos0,            \
                                     u32 use_sel, float scale) {                                   \
@@ -2237,7 +2381,7 @@ ATTENTION(attention4, 4)
 // Two heads of a KV head over one chunk of the keys (see attend). Grid (nh / 2,
 // T, chunks): for a few tokens, where one block for all the keys would wait out
 // its loads one batch after another on an otherwise idle GPU.
-extern "C" __global__ void attention_part(const float *q, const float *K, const float *V,
+extern "C" __global__ void attention_part(const float *q, const u16 *K, const u16 *V,
                                           const float *gate, float *out, const u32 *sel,
                                           const u32 *off, u32 hd, u32 nh, u32 nkv, u32 pos0,
                                           u32 use_sel, float scale, u32 chunk) {
@@ -2246,7 +2390,7 @@ extern "C" __global__ void attention_part(const float *q, const float *K, const 
 
 // `attention_part` for a few gpt-oss tokens: the 8 heads of a KV head. Grid
 // (nh / 8, T, chunks).
-extern "C" __global__ void attention_oss_part(const float *q, const float *K, const float *V,
+extern "C" __global__ void attention_oss_part(const float *q, const u16 *K, const u16 *V,
                                               float *out, u32 hd, u32 nh, u32 nkv, u32 pos0,
                                               u32 window, float scale, u32 chunk) {
     attend<8, 2, true, true>(q, K, V, nullptr, out, nullptr, nullptr, hd, nh, nkv, pos0, 0, scale,

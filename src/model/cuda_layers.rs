@@ -8,6 +8,7 @@ use super::{
     split_fused, timed,
 };
 use crate::cuda::{Arg, Cuda, DevBuf, Glu};
+use crate::kv::Kv;
 use crate::store::Store;
 use rayon::prelude::*;
 use std::io;
@@ -1132,35 +1133,31 @@ impl Model {
         x: &DevBuf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
     ) -> (u64, u64) {
         let kvdim = self.kvdim();
         let (ks, _) = self.cuda_mm(g, &format!("{p}.attn_k.weight"), x, t);
-        let kp = kc.cuda_append(g, pos * kvdim, t * kvdim);
-        let vp = vc.cuda_append(g, pos * kvdim, t * kvdim);
+        let kp = kc.device_mut().cuda_append(g, pos * kvdim, t * kvdim);
+        let vp = vc.device_mut().cuda_append(g, pos * kvdim, t * kvdim);
         let vm = self.m(&format!("{p}.attn_v.weight"));
         let vw = g.weight(&vm).expect("checked in can_run_cuda");
-        g.mm(
-            &vm,
-            vw,
-            x.ptr(),
-            None,
-            t,
-            vp + 4 * (pos * kvdim) as u64,
-            None,
-        );
+        let vs = g.scratch(t * kvdim * 4);
+        g.mm(&vm, vw, x.ptr(), None, t, vs.ptr(), None);
+        let normed = g.scratch(t * kvdim * 4);
         let kn = self.cuda_v(g, &format!("{p}.attn_k_norm.weight"));
         self.norm_rope_cuda(
             g,
             ks.ptr(),
-            kp + 4 * (pos * kvdim) as u64,
+            normed.ptr(),
             kn,
             self.cfg.n_kv,
             self.cfg.head_dim,
             t,
             pos,
         );
+        let at = 2 * (pos * kvdim) as u64;
+        g.kv_half([normed.ptr(), kp + at, vs.ptr(), vp + at], t * kvdim);
         (kp, vp)
     }
 
@@ -1210,8 +1207,8 @@ impl Model {
         x: &DevBuf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         idx_raw: &mut Vec<Vec<f32>>,
         idx_blocks: &mut Blocks,
         deferred: &mut Option<(DevBuf, usize)>,

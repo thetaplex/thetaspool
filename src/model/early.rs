@@ -102,7 +102,7 @@ impl Early {
             return usize::MAX;
         }
         self.threads
-            .unwrap_or_else(|| reply_threads(rayon::current_num_threads()))
+            .unwrap_or_else(|| reply_threads(crate::team::reply_threads()))
     }
 
     pub(super) fn active(&self) -> bool {

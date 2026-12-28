@@ -145,6 +145,7 @@ impl Model {
                 unreachable!("gpt-oss layers are all attention")
             };
             let spec = Attn {
+                layer: l,
                 window: if c.swa_layers[l] { c.swa } else { 0 },
                 sinks: Some(&w("attn_sinks")),
                 scale: 1.0 / (hd as f32).sqrt(),

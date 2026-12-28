@@ -4,7 +4,7 @@ Date: 2026-12-13
 
 ## Status
 
-Accepted
+Accepted. ADR 50 supersedes "the routed experts stay on the CPU".
 
 ## Context
 

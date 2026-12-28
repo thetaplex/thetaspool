@@ -5,6 +5,7 @@
 //! blocks. Sequence state (`Store`) is shared memory, so the GPU updates it in place.
 
 use super::*;
+use crate::kv::Kv;
 use crate::metal::{Batch, Buf, Epilogue, Glu, Gpu, Ref, Wrapped};
 
 /// State rows per simdgroup of `dn_rec` (`DN_R` in kernels.metal).
@@ -38,7 +39,7 @@ fn glu(act: ops::Act) -> Glu {
 /// in kernels.metal): `bufs` are q, K, V, out, sinks, gate; `flags` are
 /// (use sinks, use gate).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fattn(
+pub(crate) fn fattn(
     b: &mut Batch,
     bufs: [crate::metal::Ref; 6],
     hd: usize,
@@ -161,6 +162,16 @@ pub(super) fn attn_few(
         ],
         [nh, t, 1],
         hd,
+    );
+}
+
+/// `y = x` as f16 over `n` values (`narrow` in kernels.metal).
+pub(crate) fn narrow(b: &mut Batch, x: crate::metal::Ref, y: crate::metal::Ref, n: usize) {
+    b.call(
+        "narrow",
+        &[x.into(), y.into(), n.into()],
+        [n.div_ceil(256), 1, 1],
+        256,
     );
 }
 
@@ -1553,28 +1564,34 @@ impl Model {
         x: &Buf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
     ) -> (Wrapped, Wrapped) {
         let kvdim = self.kvdim();
         let ks = self.gmm(g, b, &format!("{p}.attn_k.weight"), x, t);
+        let (kc, vc) = (kc.device_mut(), vc.device_mut());
         kc.resize((pos + t) * kvdim);
         vc.resize((pos + t) * kvdim);
         let (kw, vw) = (kc.gpu(g), vc.gpu(g));
+        // In f32 first: the products and `norm_rope` write no f16.
+        let (kn32, vn32) = (g.buf_dirty(t * kvdim * 4), g.buf_dirty(t * kvdim * 4));
         let (vm, vwt) = self.gm(g, &format!("{p}.attn_v.weight"));
-        b.matmul(&vm, &vwt, x.at(0), None, t, vw.at(pos * kvdim));
+        b.matmul(&vm, &vwt, x.at(0), None, t, vn32.at(0));
         b.barrier();
         let kn = self.gv(g, &format!("{p}.attn_k_norm.weight"));
         self.norm_rope_gpu(
             b,
             &ks,
-            kw.at(pos * kvdim),
+            kn32.at(0),
             &kn,
             self.cfg.n_kv,
             self.cfg.head_dim,
             t,
             pos,
         );
+        narrow(b, vn32.at(0), vw.half(pos * kvdim), t * kvdim);
+        b.barrier();
+        narrow(b, kn32.at(0), kw.half(pos * kvdim), t * kvdim);
         (kw, vw)
     }
 
@@ -1626,8 +1643,8 @@ impl Model {
         x: &Buf,
         t: usize,
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         idx_raw: &mut Vec<Vec<f32>>,
         idx_blocks: &mut Vec<Vec<f32>>,
         deferred: &mut Option<Buf>,
@@ -1722,15 +1739,15 @@ impl Model {
         let scale = 1.0 / (hd as f32).sqrt();
         let dummy = g.buf(4);
         let (sb, ob) = sel.as_ref().map_or((&dummy, &dummy), |(s, o)| (s, o));
-        if t >= 8 && nh == 8 * nkv && [64, 128, 256].contains(&hd) {
-            let name = match hd {
-                64 => "fattn_union_64",
-                128 => "fattn_union_128",
-                _ => "fattn_union_256",
-            };
+        let union = match hd {
+            64 => "fattn_union_64",
+            128 => "fattn_union_128",
+            _ => "fattn_union_256",
+        };
+        if t >= 8 && nh == 8 * nkv && [64, 128, 256].contains(&hd) && g.allows(union, 4 * hd) {
             let pos0 = if sel.is_some() { u32::MAX } else { pos as u32 };
             b.call(
-                name,
+                union,
                 &[
                     q.at(0).into(),
                     kw.at(0).into(),

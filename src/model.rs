@@ -10,6 +10,7 @@
 use crate::budget;
 use crate::experts::{ExpertCache, ExpertStore, Pending};
 use crate::gguf::{self, GgmlType, Gguf};
+use crate::kv::{Kv, KvRef};
 use crate::quant::{QMatrix, SplitHead};
 use crate::store::Store;
 use crate::team;
@@ -17,13 +18,18 @@ use attend::{Heads, Keys};
 
 #[cfg(target_os = "macos")]
 mod gpu;
+// For the kernel tests in metal/mod.rs.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use gpu::{fattn, narrow};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-mod attend;
+pub(crate) mod attend;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use attend::trials as attention_trials;
 #[cfg(feature = "cuda")]
 mod cuda_layers;
 #[cfg(feature = "cuda")]
@@ -32,7 +38,7 @@ mod eagle;
 mod early;
 mod gemma4;
 mod inkling;
-mod ops;
+pub(crate) mod ops;
 mod oss;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -252,16 +258,24 @@ pub(crate) fn timed<T>(label: &'static str, f: impl FnOnce() -> T) -> T {
     }
     let t = std::time::Instant::now();
     let r = f();
-    let dt = t.elapsed().as_secs_f64();
+    tally(label, t.elapsed().as_secs_f64(), 1);
+    r
+}
+
+/// Adds `dt` seconds and `n` calls to `label`, when profiling: for counts.
+pub(crate) fn tally(label: &'static str, dt: f64, n: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("THETASPOOL_PROFILE").is_some()) {
+        return;
+    }
     let mut p = PROFILE.lock().unwrap();
     match p.iter_mut().find(|e| e.0 == label) {
         Some(e) => {
             e.1 += dt;
-            e.2 += 1;
+            e.2 += n;
         }
-        None => p.push((label, dt, 1)),
+        None => p.push((label, dt, n)),
     }
-    r
 }
 
 /// The profiled steps since the last call, as (label, seconds, calls), and
@@ -274,7 +288,7 @@ pub fn profile_take() -> Vec<(&'static str, f64, u64)> {
 }
 
 /// Say that architecture `name` does not use the GPU, when there is one that
-/// it cannot use: CUDA or Vulkan, and Metal too when `metal`.
+/// it cannot use: CUDA, and Metal too when `metal`.
 fn refuse_gpu(name: &str, metal: bool) {
     #[allow(unused_mut)]
     let mut found = false;
@@ -288,10 +302,6 @@ fn refuse_gpu(name: &str, metal: bool) {
     {
         found |= crate::cuda::Cuda::present();
     }
-    #[cfg(feature = "vulkan")]
-    {
-        found |= crate::vulkan::Vulkan::new().is_some();
-    }
     if found {
         eprintln!("{name} does not run on this GPU yet: using the CPU");
     }
@@ -300,9 +310,10 @@ fn refuse_gpu(name: &str, metal: bool) {
 /// `softcap * tanh(x / softcap)` on each value, when the cap is above 0.
 fn softcap(y: &mut [Vec<f32>], cap: f32) {
     if cap > 0.0 {
-        y.iter_mut()
-            .flatten()
-            .for_each(|v| *v = cap * (*v / cap).tanh());
+        // The whole output matrix's rows: worth all threads.
+        ops::each_part(y, 4096, |_, _, part| {
+            part.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+        });
     }
 }
 
@@ -330,6 +341,25 @@ fn softplus(x: f32) -> f32 {
 }
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// [`dot8`] of `a` with each of 4 vectors, bit for bit. The 4 sums run side
+/// by side, so they do not wait for each other's adds.
+pub(crate) fn dot8x4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] {
+    let n = a.len();
+    let whole = n - n % 8;
+    let b = b.map(|b| &b[..n]);
+    let mut s = [[0.0f32; 8]; 4];
+    for at in (0..whole).step_by(8) {
+        let x: &[f32; 8] = a[at..at + 8].try_into().expect("8 values");
+        for (s, b) in s.iter_mut().zip(b) {
+            let y: &[f32; 8] = b[at..at + 8].try_into().expect("8 values");
+            for i in 0..8 {
+                s[i] += x[i] * y[i];
+            }
+        }
+    }
+    std::array::from_fn(|j| s[j].iter().sum::<f32>() + dot(&a[whole..], &b[j][whole..]))
 }
 
 /// `dot` in 8 lanes, so it vectorises (a different summation order).
@@ -506,8 +536,8 @@ enum LayerState {
         ssm: Store,
     },
     Attn {
-        k: Store,
-        v: Store,
+        k: Kv,
+        v: Kv,
         idx_raw: Vec<Vec<f32>>,
         idx_blocks: Blocks,
     },
@@ -619,7 +649,15 @@ pub fn bench_attention(
         hd,
         scale: 1.0 / (hd as f32).sqrt(),
     };
-    attend::attend(heads, q, kc, vc, &keys, sinks)
+    attend::attend(
+        heads,
+        q,
+        KvRef::Full(kc),
+        KvRef::Full(vc),
+        &keys,
+        sinks,
+        None,
+    )
 }
 
 /// The expert part of one gpt-oss layer for the tokens `xs`, as a reply runs
@@ -785,10 +823,11 @@ struct Undo {
 }
 
 impl LayerState {
-    fn empty_attn() -> Self {
+    /// An attention layer with nothing in it, its caches as `kv`.
+    fn empty_attn(kv: &Kv) -> Self {
         Self::Attn {
-            k: Store::default(),
-            v: Store::default(),
+            k: kv.clone(),
+            v: kv.clone(),
             idx_raw: vec![],
             idx_blocks: Blocks::default(),
         }
@@ -832,11 +871,11 @@ impl State {
                     v,
                     idx_raw,
                     idx_blocks,
-                } => (k.len() + v.len()) * 4 + f(idx_raw) + f(idx_blocks),
+                } => k.bytes() + v.bytes() + f(idx_raw) + f(idx_blocks),
             })
             .sum::<usize>()
             + match &self.mtp {
-                LayerState::Attn { k, v, .. } => (k.len() + v.len()) * 4,
+                LayerState::Attn { k, v, .. } => k.bytes() + v.bytes(),
                 LayerState::Linear { .. } => 0,
             };
         l + self.short.iter().map(|x| x.len() * 4).sum::<usize>()
@@ -872,6 +911,8 @@ pub struct Model {
     eagle: Option<eagle::Eagle>,
     /// `output.weight` in two planes, for the greedy pick on the CPU.
     split: Option<SplitHead>,
+    /// Set by [`Model::keep_f32_kv`].
+    f32_kv: bool,
     /// Expert reads ahead of the router (see `early.rs`).
     pub early: early::Early,
 }
@@ -939,22 +980,29 @@ impl Model {
                     .collect();
             }
         }
-        // ponytail: CUDA and Vulkan have neither Gemma 4's nor Inkling's ops
-        // yet, Metal not Inkling's: use the CPU.
+        // ponytail: CUDA has neither Gemma 4's nor Inkling's ops yet, Metal not
+        // Inkling's: use the CPU. Vulkan runs matrices and experts under the CPU
+        // ops, so it takes every architecture.
         let refused = match cfg.arch {
             Arch::Gemma4 => Some("gemma4"),
             Arch::Inkling => Some("inkling2_loop"),
             _ => None,
         };
-        if use_gpu && let Some(name) = refused {
+        // Vulkan asked for on a Mac runs what Metal does not.
+        let vulkan_instead = cfg!(all(target_os = "macos", feature = "vulkan"))
+            && std::env::var_os("THETASPOOL_VULKAN").is_some();
+        if use_gpu
+            && !vulkan_instead
+            && let Some(name) = refused
+        {
             refuse_gpu(name, cfg.arch == Arch::Inkling);
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
-        let other_gpu = use_gpu && refused.is_none();
+        #[cfg(feature = "cuda")]
+        let cuda_takes = use_gpu && refused.is_none();
         let store = Arc::new(ExpertStore::open(&g, cfg.layers + mtp.is_some() as usize)?);
         // Matrices the GPU multiplies besides the experts; the embedding
         // tables are only read row by row, on the CPU.
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
         let trunk: usize = g
             .tensors
             .iter()
@@ -992,13 +1040,16 @@ impl Model {
                 None
             },
             #[cfg(feature = "cuda")]
-            cuda: if other_gpu {
+            cuda: if cuda_takes {
                 crate::cuda::Cuda::new(expert_bytes, big, trunk).map(Arc::new)
             } else {
                 None
             },
+            // A Mac starts Vulkan only when the variable asks for it.
             #[cfg(feature = "vulkan")]
-            vulkan: if other_gpu {
+            vulkan: if use_gpu
+                && (!cfg!(target_os = "macos") || std::env::var_os("THETASPOOL_VULKAN").is_some())
+            {
                 crate::vulkan::Vulkan::new()
             } else {
                 None
@@ -1010,6 +1061,36 @@ impl Model {
             mtp: mtp.is_some(),
             eagle,
             split: None,
+            f32_kv: false,
+        };
+        #[cfg(feature = "vulkan")]
+        let model = {
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut model = model;
+            if let Some(v) = &model.vulkan {
+                let biases: u64 = (model.g.tensors.iter())
+                    .filter(|t| t.0.ends_with("_exps.bias"))
+                    .map(|t| t.1.nbytes)
+                    .sum();
+                // Room for 4,096 positions of keys and values.
+                let kv: usize = (0..model.cfg.layers)
+                    .map(|l| {
+                        let (nkv, hd, _) = model.attn_shape(l);
+                        4096 * nkv * hd * 4
+                    })
+                    .sum();
+                v.plan(
+                    &model.experts,
+                    model.cfg.layers,
+                    trunk + biases as usize + kv,
+                );
+                // Asked for on a Mac: in place of Metal.
+                #[cfg(target_os = "macos")]
+                {
+                    model.gpu = None;
+                }
+            }
+            model
         };
         // ponytail: the CUDA and Vulkan passes do not copy out the streams
         // EAGLE-3 reads without a wait at each tapped layer.
@@ -1046,6 +1127,44 @@ impl Model {
         self.experts.prefetch_all(|_| {});
     }
 
+    /// The rows that a CPU batch pass makes for each token.
+    fn widths(&self) -> budget::Widths {
+        let c = &self.cfg;
+        // The widest tensor of that name in any layer.
+        let inner = |name: &str| {
+            (0..c.layers)
+                .filter_map(|l| self.g.tensors.get(&format!("blk.{l}.{name}.weight")))
+                .map(|t| t.dims[0])
+                .max()
+                .unwrap_or(0)
+        };
+        let attention = (0..c.layers)
+            .map(|l| {
+                let (nkv, hd, _) = self.attn_shape(l);
+                (c.n_heads * hd + 2 * nkv * hd) as u64
+            })
+            .max()
+            .unwrap_or(0);
+        // A linear layer's queries, keys and values.
+        let linear = (2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv) as u64;
+        // Inkling keeps each block's input, and the looped passes a second set.
+        let blocks = c.inkling.map_or(0, |k| {
+            let looped = (k.loop_end - k.loop_start) / k.block + 1;
+            c.layers.div_ceil(k.block) + 1 + if k.passes > 1 { looped } else { 0 }
+        });
+        // EAGLE-3 keeps 3 streams and `g`.
+        let drafts = 4 * self.eagle.is_some() as usize;
+        budget::Widths {
+            residual: (c.hc * c.hidden) as u64,
+            qkv: attention.max(linear),
+            top_k: c.top_k as u64,
+            expert_ff: inner("ffn_down_exps"),
+            hidden: c.hidden as u64,
+            shared_ff: inner("ffn_down_shexp").max(inner("ffn_down")),
+            kept: ((blocks + drafts) * c.hidden) as u64,
+        }
+    }
+
     /// What a request takes besides the experts, by its length.
     pub fn memory_shape(&self) -> budget::Shape {
         let c = &self.cfg;
@@ -1064,10 +1183,14 @@ impl Model {
         budget::Shape {
             fixed: (linear * state as u64 + short as u64) * 4,
             // Keys and values, and the indexer's raw and pooled keys.
-            per_position: kv as u64 * 8 + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
-            // Measured on gpt-oss and Qwen4 prompts: 75 to 80 floats a hidden.
-            // EAGLE-3 keeps 3 streams and `g` besides.
-            per_batch_token: (80 + 4 * self.eagle.is_some() as u64) * c.hidden as u64,
+            per_position: kv as u64
+                * if matches!(self.empty_kv(), Kv::Full(_)) {
+                    8
+                } else {
+                    4
+                }
+                + indexed * (c.idx_heads * c.idx_dim * 4) as u64,
+            per_batch_token: self.widths().batch_token_bytes(),
         }
     }
 
@@ -1092,7 +1215,15 @@ impl Model {
                 v.reserve_total(positions * self.layer_kvdim(l));
             }
         }
-        let need = self.memory_shape().need(positions, batch.min(new)) + kept;
+        // Not state, so not in the shape: a CPU batch copies the keys and
+        // values of one layer at a time ([`attend::PACKED_BYTES`] a value).
+        let widest = (0..st.layers.len())
+            .filter(|&l| matches!(st.layers[l], LayerState::Attn { .. }))
+            .map(|l| self.layer_kvdim(l))
+            .max()
+            .unwrap_or(0);
+        let copy = (positions * widest * 2 * attend::PACKED_BYTES) as u64;
+        let need = self.memory_shape().need(positions, batch.min(new)) + copy + kept;
         self.experts.reserve(need);
         need
     }
@@ -1124,12 +1255,9 @@ impl Model {
         "cpu"
     }
 
-    /// Whether a CPU pass runs on the thread team. The team lost 11% of gpt-oss
-    /// reply speed on an M3 Pro (29.5 to 26.1 tok/s) while it gained 19 to 26%
-    /// on a Graviton3 (ADR 29); the cause is not known. Waiting time and thread
-    /// priority made no difference.
+    /// Whether a CPU pass runs on the thread team.
     fn takes_team(&self) -> bool {
-        self.backend() == "cpu" && !(cfg!(target_os = "macos") && self.cfg.arch == Arch::GptOss)
+        self.backend() == "cpu"
     }
 
     /// What Metal recommends the GPU keeps resident, in bytes.
@@ -1150,6 +1278,111 @@ impl Model {
             return v.shared_memory_budget();
         }
         0
+    }
+
+    /// The Vulkan GPU, when it runs the experts of `layer` for `tokens`.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vulkan_for(&self, layer: usize, tokens: usize) -> Option<&crate::vulkan::Vulkan> {
+        self.vulkan
+            .as_ref()
+            .filter(|v| self.backend() == "vulkan" && v.takes_experts(&self.experts, layer, tokens))
+    }
+
+    /// Each token's experts on `v`, weighted and summed.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_experts(
+        &self,
+        v: &crate::vulkan::Vulkan,
+        layer: usize,
+        routes: &[Route],
+        xs: &[Vec<f32>],
+        act: ops::Act,
+        bias: Option<[&[f32]; 3]>,
+    ) -> io::Result<Vec<Vec<f32>>> {
+        let (ids, users) = route_users(routes);
+        let users: Vec<Vec<(usize, f32)>> = users
+            .into_iter()
+            .map(|us| {
+                us.into_iter()
+                    .map(|(t, s)| (t, routes[t].1[s] / routes[t].2))
+                    .collect()
+            })
+            .collect();
+        let job = crate::vulkan::Moe {
+            layer,
+            ids: &ids,
+            users: &users,
+            xs,
+            act,
+            bias,
+        };
+        v.experts(&job, &self.experts)
+    }
+
+    /// Run one-token work on Vulkan even on an integrated GPU, with at most
+    /// `slots` experts in its memory, buffers of at most `range` bytes and, if
+    /// `staged`, weights copied as to a discrete GPU, for tests.
+    #[cfg(feature = "vulkan")]
+    #[doc(hidden)]
+    pub fn force_vulkan(&mut self, slots: usize, range: usize, staged: bool) {
+        if let Some(v) = &mut self.vulkan {
+            v.force(slots, range, staged);
+        }
+    }
+
+    /// The same `xs` times each of `ms` in one Vulkan submission; None when
+    /// Vulkan is not in use or cannot take them.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn vulkan_each(
+        &self,
+        ms: &[QMatrix],
+        xs: &[Vec<f32>],
+    ) -> Option<Vec<Vec<Vec<f32>>>> {
+        self.vulkan
+            .as_ref()
+            .filter(|_| self.backend() == "vulkan")?
+            .matmul_each(ms, xs)
+    }
+
+    /// [`ops::Ops::attention`] on Vulkan, after `q`'s own keys and values are
+    /// in the cache; None when it does not run there.
+    #[cfg(feature = "vulkan")]
+    fn vulkan_attention(
+        &self,
+        a: &ops::Attn,
+        q: &[Vec<f32>],
+        cache: (KvRef, KvRef),
+        pos: usize,
+        (nkv, hd): (usize, usize),
+        sinks: Option<&[f32]>,
+    ) -> Option<Vec<Vec<f32>>> {
+        let v = self
+            .vulkan
+            .as_ref()
+            .filter(|_| self.backend() == "vulkan")?;
+        let (KvRef::Half(k), KvRef::Half(vals)) = cache else {
+            return None;
+        };
+        let job = crate::vulkan::Attention {
+            layer: a.layer,
+            k,
+            v: vals,
+            pos,
+            nh: self.cfg.n_heads,
+            nkv,
+            hd,
+            window: a.window,
+            sinks,
+            scale: a.scale,
+        };
+        v.attention(&job, q)
+    }
+
+    /// Experts in the Vulkan GPU's memory.
+    #[cfg(feature = "vulkan")]
+    #[doc(hidden)]
+    pub fn vulkan_experts_held(&self) -> usize {
+        self.vulkan.as_ref().map_or(0, |v| v.held_experts())
     }
 
     /// The selected Vulkan device, if any.
@@ -1202,6 +1435,18 @@ impl Model {
             return ya;
         }
         self.mm_q(&self.m(name), xs)
+    }
+
+    /// `xs` times two matrices: on Vulkan in one submission.
+    fn mm_pair(&self, names: [&str; 2], xs: &[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        #[cfg(feature = "vulkan")]
+        if names.iter().all(|n| self.g.get(n).is_ok())
+            && let Some(y) = self.vulkan_each(&names.map(|n| self.m(n)), xs)
+            && let Ok([a, b]) = <[_; 2]>::try_from(y)
+        {
+            return (a, b);
+        }
+        (self.mm(names[0], xs), self.mm(names[1], xs))
     }
 
     fn mm_q(&self, m: &QMatrix, xs: &[impl AsRef<[f32]> + Sync]) -> Vec<Vec<f32>> {
@@ -1306,8 +1551,26 @@ impl Model {
             .collect()
     }
 
+    /// For tests only: keep f32 keys and values on the CPU, to compare with an
+    /// f32 reference. No effect on Metal or CUDA. Call before
+    /// [`Self::new_state`].
+    #[doc(hidden)]
+    pub fn keep_f32_kv(&mut self) {
+        self.f32_kv = true;
+    }
+
+    /// An empty key or value cache, as this backend keeps them.
+    fn empty_kv(&self) -> Kv {
+        match self.backend() {
+            "metal" | "cuda" => Kv::Device(Store::default()),
+            _ if self.f32_kv => Kv::Full(vec![]),
+            _ => Kv::Half(vec![]),
+        }
+    }
+
     pub fn new_state(&self) -> State {
         let c = &self.cfg;
+        let kv_cache = self.empty_kv();
         let conv_dim = 2 * c.lin_nk * c.lin_dk + c.lin_nv * c.lin_dv;
         let layers = (0..c.slots())
             .map(|l| {
@@ -1317,7 +1580,7 @@ impl Model {
                         ssm: Store::zeros(c.lin_nv * c.lin_dv * c.lin_dk),
                     }
                 } else {
-                    LayerState::empty_attn()
+                    LayerState::empty_attn(&kv_cache)
                 }
             })
             .collect();
@@ -1339,13 +1602,22 @@ impl Model {
                     .flat_map(|_| widths.map(|w| vec![0.0; (k.conv_len - 1) * w]))
                     .collect()
             }),
-            mtp: LayerState::empty_attn(),
+            mtp: LayerState::empty_attn(&kv_cache),
             tapped: vec![],
             pending: None,
             paired: None,
             high: 0,
             routed: Default::default(),
         }
+    }
+
+    /// Time the 256- and 512-bit CPU kernels that this model can use, and
+    /// take the faster ones (ADR 46). Call after the thread pool is built.
+    pub fn choose_simd(&self) -> Option<String> {
+        let matrices = self.g.tensors.values().filter(|t| t.dims.len() >= 2);
+        let head = self.g.tensors.get("output.weight");
+        let q8_head = head.is_some_and(|t| t.ty == GgmlType::Q8_0);
+        crate::quant::width::choose(matrices.map(|t| t.ty), q8_head)
     }
 
     /// Hold `output.weight` in the two planes of [`SplitHead`], so that
@@ -2268,8 +2540,8 @@ impl Model {
         layer: usize,
         xs: &[Vec<f32>],
         pos: usize,
-        kc: &mut Store,
-        vc: &mut Store,
+        kc: &mut Kv,
+        vc: &mut Kv,
         idx_raw: &mut Vec<Vec<f32>>,
         idx_blocks: &mut Vec<Vec<f32>>,
     ) -> Vec<Vec<f32>> {
@@ -2359,7 +2631,7 @@ impl Model {
             scale: 1.0 / (hd as f32).sqrt(),
         };
         let q: Vec<&[f32]> = qs.iter().map(Vec::as_slice).collect();
-        let mut outs = attend::attend(heads, &q, kc, vc, &keys, None);
+        let mut outs = attend::attend(heads, &q, kc.view(), vc.view(), &keys, None, None);
         for (out, gate) in outs.iter_mut().zip(&gates) {
             out.iter_mut()
                 .zip(gate)
@@ -2479,7 +2751,14 @@ impl Model {
         // Start routed-expert reads before the shared expert. The shared
         // expert's three matmuls then overlap the routed experts' disk I/O
         // instead of running after every routed expert has arrived.
-        let pending = (self.backend() != "cuda").then(|| {
+        // Vulkan takes the routed experts, and reads those it lacks itself.
+        #[cfg(feature = "vulkan")]
+        let vulkan = self.vulkan_for(layer, xs.len());
+        #[cfg(feature = "vulkan")]
+        let on_vulkan = vulkan.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let on_vulkan = false;
+        let pending = (self.backend() != "cuda" && !on_vulkan).then(|| {
             if !early {
                 let pending = self.experts.get_pending(layer, &ids);
                 self.experts.chosen(layer, &ids, &users);
@@ -2490,7 +2769,7 @@ impl Model {
             pending
         });
         // After the requested reads, the guess for the next layer.
-        if early && layer + 1 < c.layers && self.early.active() {
+        if early && !on_vulkan && layer + 1 < c.layers && self.early.active() {
             self.read_ahead(layer + 1, || {
                 Some(vec![early::drift(inputs, layer, &xs[0])?])
             });
@@ -2519,7 +2798,7 @@ impl Model {
                     let [g, u] = self.mm_one([&gate, &up], x);
                     (vec![g], vec![u])
                 } else {
-                    (self.mm(&gate, xs), self.mm(&up, xs))
+                    self.mm_pair([&gate, &up], xs)
                 };
                 let hmid: Vec<Vec<f32>> = g
                     .iter()
@@ -2538,6 +2817,7 @@ impl Model {
             (pending, _, alone) => {
                 let outs = match pending {
                     Some(pending) => self.run_pending(pending, &toks, xs),
+                    None if on_vulkan => Ok(vec![]),
                     None => self.expert_outputs(layer, &ids, &toks, xs),
                 }?;
                 Ok((outs, alone.expect("computed when not merged")))
@@ -2551,22 +2831,30 @@ impl Model {
         for (ti, s, o) in per_expert.into_iter().flatten() {
             outs[ti][s] = o;
         }
-        let sgw = self.vec(&format!("{p}.ffn_gate_inp_shexp.weight"));
-        Ok(xs
+        // Each token's routed experts, weighted and summed.
+        let mut sums: Vec<Vec<f32>> = routes
             .iter()
-            .zip(&routes)
             .zip(outs)
-            .zip(&shared)
-            .map(|(((x, (_, ws, wsum)), outs), s)| {
+            .map(|((_, ws, wsum), outs)| {
                 let mut y = vec![0.0f32; c.hidden];
                 for (o, w) in outs.iter().zip(ws) {
                     y.iter_mut().zip(o).for_each(|(y, o)| *y += o * w / wsum);
                 }
-                let sg = sigmoid(dot(&sgw, x));
-                y.iter_mut().zip(s).for_each(|(y, s)| *y += sg * s);
                 y
             })
-            .collect())
+            .collect();
+        #[cfg(feature = "vulkan")]
+        if let Some(v) = vulkan {
+            sums = timed("experts", || {
+                self.vulkan_experts(v, layer, &routes, xs, ops::Act::SwiGlu, None)
+            })?;
+        }
+        let sgw = self.vec(&format!("{p}.ffn_gate_inp_shexp.weight"));
+        for ((y, x), s) in sums.iter_mut().zip(xs).zip(&shared) {
+            let sg = sigmoid(dot(&sgw, x));
+            y.iter_mut().zip(s).for_each(|(y, s)| *y += sg * s);
+        }
+        Ok(sums)
     }
 
     /// Per token: top-k expert ids and their softmax weights (unnormalised, sum).

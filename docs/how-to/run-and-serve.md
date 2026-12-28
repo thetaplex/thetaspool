@@ -29,7 +29,7 @@ thetaspool pull qwen4 --mtp
 | `flash` | Qwen3.8-Flash-Next Q4_K_M | 119.6 GB | MTP (`mtp-Qwen3.8-Flash-Next-Q4_0.gguf`), 2.2 GB |
 | `gpt` | gpt-oss-20b MXFP4 | 12.1 GB | EAGLE-3, 0.9 GB |
 | `gemma4` | Gemma 4 26B A4B QAT Q4_0. Metal and CPU | 14.4 GB | None |
-| `inkling` | Inkling 2 Mini Q4_K_M, text only. CPU only for now | 18.7 GB | None |
+| `inkling` | Inkling 2 Mini Q4_K_M, text only. Vulkan or CPU | 18.7 GB | None |
 
 Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to put them in another folder.
@@ -38,8 +38,8 @@ To delete a model, delete its folder.
 ## Add your own model
 
 Only models with the `qwen4exp`, `gpt-oss`, `gemma4` or `inkling2_loop` architecture run. A `gemma4` model must be a MoE model
-such as 26B A4B. It runs on Metal and on the CPU: with a CUDA or Vulkan GPU,
-ThetaSpool says so and uses the CPU. An `inkling2_loop` model runs on the CPU only for now.
+such as 26B A4B. It runs on Metal, Vulkan and the CPU: with a CUDA GPU,
+ThetaSpool says so and uses the CPU. An `inkling2_loop` model runs on Vulkan and the CPU.
 
 1. Run `thetaspool list` once. This writes `~/.thetaspool/config.yaml` if it is absent.
 2. Add an entry under `models`. The [CLI reference](../reference/cli.md#config-file) explains each field.
@@ -200,15 +200,18 @@ RAM or the SSD. `THETASPOOL_VRAM_GB` caps the VRAM it uses.
 
 Vulkan (AMD Radeon, Intel Arc, and others) needs only the GPU's normal driver,
 which includes Vulkan on current Windows and Linux. ThetaSpool then says
-`backend: vulkan` and runs the Q8_0 and Q4_K trunk matrices on the GPU; other
-work stays on the CPU (ADR 17). `THETASPOOL_VULKAN_GB` caps the memory the
-weights take on the GPU, and `THETASPOOL_VULKAN=0` turns it off. Intel and
+`backend: vulkan`, runs the matrix products (and, except for Qwen4, attention)
+on the GPU and keeps the experts in its memory as they fit. The rest, and
+products too small to pay for a submission, run on the CPU (ADR 50).
+`THETASPOOL_VULKAN_GB` caps the memory the weights take on the GPU, and
+`THETASPOOL_VULKAN=0` turns it off. Intel and
 Qualcomm Adreno integrated GPUs use the CPU by default, because it is faster.
 `THETASPOOL_VULKAN=1` forces Vulkan.
 
-On the CPU, `--threads N` sets the compute threads. The default is the
-performance cores on Apple silicon and on hybrid Linux CPUs, else the physical
-cores ([details](../reference/cli.md#thetaspool-run-model-options)).
+On the CPU, `--threads N` sets the compute threads of prompts and replies. By
+default prompts use all physical cores, and replies use the performance cores on
+Apple silicon and on hybrid Linux CPUs, else all physical cores
+([details](../reference/cli.md#thetaspool-run-model-options)).
 
 ```bash
 thetaspool run qwen4 --cpu --threads 4 -p "Hi"

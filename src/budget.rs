@@ -19,6 +19,48 @@ pub const HIGH: u64 = 2048 * MB;
 pub const STEP: u64 = 256 * MB;
 pub const CALM: u32 = 20;
 
+/// The f32 values that a CPU batch pass makes for one token, from the model's
+/// shapes: the widest layer's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Widths {
+    /// The residual stream (every hyper-connection stream of it).
+    pub residual: u64,
+    /// Query, key and value together.
+    pub qkv: u64,
+    /// Experts a token takes, and each one's inner width.
+    pub top_k: u64,
+    pub expert_ff: u64,
+    /// An expert's output.
+    pub hidden: u64,
+    /// The inner width of the feed-forward that every token takes, if any.
+    pub shared_ff: u64,
+    /// Rows kept from earlier layers until the pass ends.
+    pub kept: u64,
+}
+
+impl Widths {
+    /// Bytes of private memory for one token of a batch.
+    ///
+    /// The sum of every row a layer makes, as if all were alive at once:
+    /// - 4 residual-wide rows: the stream, its normed form, a sublayer's output
+    ///   and their sum;
+    /// - 3 copies of query, key and value: the matrix output, the normed or
+    ///   rotated copy, and the copy for the cache or the attention;
+    /// - for each of the top-k experts, its gate and up products and its output;
+    /// - gate and up of the shared feed-forward, and the kept rows.
+    ///
+    /// A quarter is added for what the allocator keeps after a row is freed:
+    /// Linux private memory was 1.1 to 1.6 times the live heap.
+    pub fn batch_token_bytes(&self) -> u64 {
+        let floats = 4 * self.residual
+            + 3 * self.qkv
+            + self.top_k * (2 * self.expert_ff + self.hidden)
+            + 2 * self.shared_ff
+            + self.kept;
+        floats * 4 * 5 / 4
+    }
+}
+
 /// What a model's requests take besides the experts, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {

@@ -55,10 +55,7 @@ enum Path {
 /// The fastest one here, where `available`.
 fn path() -> Path {
     #[cfg(target_arch = "x86_64")]
-    return if is_x86_feature_detected!("avx512vnni")
-        && is_x86_feature_detected!("avx512bw")
-        && is_x86_feature_detected!("avx512vl")
-    {
+    return if crate::quant::wide() && is_x86_feature_detected!("avx512vnni") {
         Path::Avx512
     } else {
         Path::Avx2

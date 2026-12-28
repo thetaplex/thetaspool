@@ -66,11 +66,11 @@ pub struct Expert {
     locked: OnceLock<bool>,
 }
 
-// On macOS a mapped expert is pinned once read: its pages are clean file pages
-// that the GPU's use does not mark as used, so the OS would drop them. Wiring
-// nests per map entry there, so a page shared with a neighbour at a slice's
-// edge stays pinned until both are dropped.
-#[cfg(target_os = "macos")]
+// A mapped expert's pages belong to the whole file's map, which outlives it: a
+// pinned expert must be unpinned, or evicting it frees nothing. Wiring nests
+// per map entry on macOS, so a page shared with a neighbour at a slice's edge
+// stays pinned until both are dropped; on Linux the first drop unpins it.
+#[cfg(unix)]
 impl Drop for Expert {
     fn drop(&mut self) {
         if self.locked.get() == Some(&true) {
@@ -923,7 +923,10 @@ impl ExpertCache {
             let mut locked = Vec::with_capacity(cells.len());
             for c in cells {
                 match c.wait() {
-                    Ok(e) if e.lock() => locked.push(e.clone()),
+                    // Not once stopped: then not every expert is to stay.
+                    Ok(e) if !loading.stop.load(Ordering::Relaxed) && e.lock() => {
+                        locked.push(e.clone());
+                    }
                     _ => return,
                 }
             }
@@ -1477,6 +1480,14 @@ impl ExpertCache {
         self.settle(layer, ids);
         let (cells, slow) = self.request(layer, ids, true);
         (cells.into_iter().map(Pending).collect(), slow)
+    }
+
+    /// The gate, up and down matrices of `layer`'s experts as (type, rows,
+    /// cols); None for a layer without experts.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn shapes(&self, layer: usize) -> Option<[(GgmlType, usize, usize); 3]> {
+        let s = self.store.layers.get(layer)?.as_ref()?;
+        Some(s.map(|s| (s.ty, s.rows, s.cols)))
     }
 
     /// Fetch experts for one layer, loading misses in parallel.
@@ -2357,6 +2368,32 @@ mod tests {
         get_soon(&cache, 1, &[3, 31]);
         assert_eq!(all.recv_timeout(Duration::from_secs(20)), Ok(64));
         assert!(!cache.loading(0) && !cache.loading(1));
+    }
+
+    /// The file's map outlives the expert, so dropping it must unlock it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dropped_mapped_expert_is_unlocked() {
+        let locked = |at: usize| {
+            let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut here = false;
+            for line in maps.lines() {
+                let range = line.split_once(' ').and_then(|l| l.0.split_once('-'));
+                if let Some((a, b)) = range {
+                    let hex = |s| usize::from_str_radix(s, 16).unwrap();
+                    here = (hex(a)..hex(b)).contains(&at);
+                } else if here && line.starts_with("VmFlags:") {
+                    return line.split(' ').any(|f| f == "lo");
+                }
+            }
+            panic!("{at:#x} is not mapped");
+        };
+        let cache = mapped(small_cache("unlocked", 1, 1, 1 << 20, 1));
+        let e = cache.store.load((0, 0)).unwrap();
+        let at = e.parts[0].as_ptr() as usize;
+        assert!(e.lock() && locked(at));
+        drop(e);
+        assert!(!locked(at));
     }
 
     #[cfg(target_os = "macos")]

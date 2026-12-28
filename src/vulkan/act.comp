@@ -1,0 +1,61 @@
+// The activation between an expert's gate and up products, over its tokens:
+// h = act(gate + gate bias, up + up bias), written over the gate (ADR 50).
+// The same forms as `Act` in src/model/ops.rs.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; }; // biases
+layout(std430, set = 1, binding = 0) buffer M { uint m[]; };
+
+layout(push_constant) uniform P {
+    uint kind; // 0 SwiGLU, 1 gpt-oss SwiGLU, 2 gated GELU, 3 SiTU
+    float a; // alpha or beta
+    float b; // limit or linear
+    uint ff;
+    uint g_off; // words, as the offsets below
+    uint u_off;
+    uint bg_off; // into the biases, NONE: no bias
+    uint bu_off;
+} p;
+
+#define NONE 0xFFFFFFFFu
+
+float f(uint i) {
+    return uintBitsToFloat(m[i]);
+}
+
+// Some drivers compute tanh from exp, which overflows to inf / inf. Past 15
+// the result is 1 in f32 anyway.
+float tanh_in_range(float x) {
+    return tanh(clamp(x, -15.0, 15.0));
+}
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= p.ff) {
+        return;
+    }
+    uint at = gl_GlobalInvocationID.y * p.ff + r;
+    float g = f(p.g_off + at);
+    float u = f(p.u_off + at);
+    if (p.bg_off != NONE) {
+        g += uintBitsToFloat(w[p.bg_off + r]);
+        u += uintBitsToFloat(w[p.bu_off + r]);
+    }
+    float h;
+    if (p.kind == 0u) {
+        h = g / (1.0 + exp(-g)) * u;
+    } else if (p.kind == 1u) {
+        float x = min(g, p.b);
+        h = x / (1.0 + exp(-p.a * x)) * (clamp(u, -p.b, p.b) + 1.0);
+    } else if (p.kind == 2u) {
+        // sqrt(2 / pi)
+        float x = 0.7978845608 * g * (1.0 + 0.044715 * g * g);
+        h = 0.5 * g * (1.0 + tanh_in_range(x)) * u;
+    } else {
+        float gate = p.a * tanh_in_range(g / p.a) / (1.0 + exp(-g));
+        h = gate * p.b * tanh_in_range(u / p.b);
+    }
+    m[p.g_off + at] = floatBitsToUint(h);
+}

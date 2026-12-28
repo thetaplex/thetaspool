@@ -23,6 +23,21 @@ mod experts;
 pub(crate) use attention::Attention;
 pub(crate) use experts::Moe;
 
+/// A matrix pipeline and its shape.
+#[derive(Clone, Copy)]
+struct Kernel {
+    pipeline: vk::Pipeline,
+    lanes: u32,
+    tile: u32,
+}
+
+impl Kernel {
+    /// Threads across for a matrix of `rows`.
+    fn threads(self, rows: usize) -> usize {
+        rows.div_ceil(self.tile as usize) * self.lanes as usize
+    }
+}
+
 /// Tokens per thread (`NT` in matvec.comp).
 const NT: usize = 8;
 /// Threads per workgroup, the `local_size_x` of every shader.
@@ -30,6 +45,8 @@ const WG: usize = 64;
 /// Threads that share a matrix row (`LANES` in matvec.comp) by default, or
 /// `THETASPOOL_VULKAN_LANES`; `cargo run --example vkbench` compares them.
 const LANES: u32 = 16;
+/// Rows a thread takes for more than one token (`TILE` in matvec.comp).
+const TILE: u32 = 4;
 /// Bytes past each weight matrix, so the shader's unaligned word reads at the
 /// end of a row stay inside the buffer.
 const PAD: usize = 16;
@@ -117,12 +134,11 @@ pub struct Vulkan {
     /// Copy weights through a staging buffer even where the CPU can write the
     /// GPU's memory, as on a discrete GPU, for tests.
     staged: bool,
-    /// `LANES` of the matrix kernels.
-    lanes: usize,
     name: String,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipelines: Vec<(GgmlType, vk::Pipeline)>,
+    /// Per weight type, the matrix kernel for one token and for more.
+    pipelines: Vec<(GgmlType, [Kernel; 2])>,
     act: vk::Pipeline,
     sum: vk::Pipeline,
     pool: vk::DescriptorPool,
@@ -199,16 +215,19 @@ impl Vulkan {
             return None;
         }
         let quiet = mode.is_none();
-        let lanes = env_flag("THETASPOOL_VULKAN_LANES")
-            .and_then(|v| v.parse().ok())
+        let number = |name| env_flag(name).and_then(|v| v.parse().ok());
+        let lanes = number("THETASPOOL_VULKAN_LANES")
             .filter(|n: &u32| n.is_power_of_two() && *n <= WG as u32)
             .unwrap_or(LANES);
+        let tile = number("THETASPOOL_VULKAN_TILE")
+            .filter(|n| [1, 4].contains(n))
+            .unwrap_or(TILE);
         match unsafe {
             Self::init(
                 mode.as_deref() == Some("cpu"),
                 force_integrated(&mode),
                 quiet,
-                lanes,
+                [(lanes, 1), (1, tile)],
             )
         } {
             Ok(v) => Some(v),
@@ -282,15 +301,13 @@ fn err(what: &'static str) -> impl Fn(vk::Result) -> String {
 }
 
 impl Vulkan {
-    /// [`Self::new`] with `lanes` threads a row, one-token work included, for
-    /// tests and `examples/vkbench.rs`.
+    /// [`Self::new`] with one kernel shape, one-token work included, for tests
+    /// and `examples/vkbench.rs`.
     #[doc(hidden)]
-    pub fn with_lanes(lanes: u32) -> Option<Self> {
+    pub fn with_shape(lanes: u32, tile: u32) -> Option<Self> {
         let mut v = Self::new()?;
         v.single = true;
-        if lanes as usize != v.lanes {
-            v.respecialize(lanes).ok()?;
-        }
+        v.respecialize([(lanes, tile); 2]).ok()?;
         Some(v)
     }
 
@@ -298,7 +315,7 @@ impl Vulkan {
         allow_cpu: bool,
         force_integrated: bool,
         quiet: bool,
-        lanes: u32,
+        shapes: [(u32, u32); 2],
     ) -> Result<Self, String> {
         #[cfg(unix)]
         let quiet = quiet.then(QuietStderr::new);
@@ -485,10 +502,17 @@ impl Vulkan {
             .map_err(err("pipeline layout"))?;
             let mut pipelines = Vec::new();
             for (ty, spv) in TYPES {
-                pipelines.push((ty, pipeline(&device, layout, spv, Some(lanes))?));
+                let [one, many] = shapes.map(|(lanes, tile)| {
+                    pipeline(&device, layout, spv, &[lanes, tile]).map(|pipeline| Kernel {
+                        pipeline,
+                        lanes,
+                        tile,
+                    })
+                });
+                pipelines.push((ty, [one?, many?]));
             }
-            let act = pipeline(&device, layout, spv!("act"), None)?;
-            let sum = pipeline(&device, layout, spv!("sum"), None)?;
+            let act = pipeline(&device, layout, spv!("act"), &[])?;
+            let sum = pipeline(&device, layout, spv!("sum"), &[])?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(SETS)];
@@ -547,7 +571,6 @@ impl Vulkan {
             integrated,
             single: false,
             staged: false,
-            lanes: lanes as usize,
             name,
             set_layout,
             layout,
@@ -583,25 +606,34 @@ impl Vulkan {
         self.shared_budget
     }
 
-    /// Matrix pipelines again, for another `lanes`.
-    fn respecialize(&mut self, lanes: u32) -> Result<(), String> {
-        for ((_, p), (_, spv)) in self.pipelines.iter_mut().zip(TYPES) {
-            let new = pipeline(&self.device, self.layout, spv, Some(lanes))?;
-            unsafe { self.device.destroy_pipeline(*p, None) };
-            *p = new;
+    /// Matrix pipelines again, for other shapes: (threads that share a row,
+    /// rows a thread takes), for one token and for more.
+    fn respecialize(&mut self, shapes: [(u32, u32); 2]) -> Result<(), String> {
+        for (p, (_, spv)) in self.pipelines.iter_mut().zip(TYPES) {
+            for (old, (lanes, tile)) in p.1.iter_mut().zip(shapes) {
+                let new = pipeline(&self.device, self.layout, spv, &[lanes, tile])?;
+                unsafe { self.device.destroy_pipeline(old.pipeline, None) };
+                *old = Kernel {
+                    pipeline: new,
+                    lanes,
+                    tile,
+                };
+            }
         }
-        self.lanes = lanes as usize;
         Ok(())
     }
 
     /// Whether a matrix has a kernel.
     pub fn supports(&self, m: &QMatrix) -> bool {
-        self.kernel(m.ty, m.cols, m.data.len()).is_some()
+        self.kernel(m.ty, m.cols, m.data.len(), 1).is_some()
     }
 
-    fn kernel(&self, ty: GgmlType, cols: usize, bytes: usize) -> Option<vk::Pipeline> {
+    fn kernel(&self, ty: GgmlType, cols: usize, bytes: usize, tokens: usize) -> Option<Kernel> {
         (cols.is_multiple_of(32) && bytes + PAD <= self.max_range)
-            .then(|| self.pipelines.iter().find(|p| p.0 == ty).map(|p| p.1))
+            .then(|| {
+                let found = self.pipelines.iter().find(|p| p.0 == ty);
+                found.map(|p| p.1[usize::from(tokens > 1)])
+            })
             .flatten()
     }
 
@@ -863,7 +895,7 @@ impl Vulkan {
         }
         let pipelines = ms
             .iter()
-            .map(|m| self.kernel(m.ty, m.cols, m.data.len()))
+            .map(|m| self.kernel(m.ty, m.cols, m.data.len(), xs.len()))
             .collect::<Option<Vec<_>>>()?;
         let (ntok, cols) = (xs.len(), ms[0].cols);
         let xn = ntok * cols;
@@ -892,7 +924,7 @@ impl Vulkan {
                 self.barrier();
                 self.bind(1, set);
                 let mut y_off = xn;
-                for ((m, &pipeline), &w) in ms.iter().zip(&pipelines).zip(&weights) {
+                for ((m, kernel), &w) in ms.iter().zip(&pipelines).zip(&weights) {
                     let push = [
                         0,
                         m.rows,
@@ -906,7 +938,8 @@ impl Vulkan {
                     ]
                     .map(|v| v as u32);
                     self.bind(0, w);
-                    self.dispatch(pipeline, &push, m.rows * self.lanes, ntok.div_ceil(NT));
+                    let x = kernel.threads(m.rows);
+                    self.dispatch(kernel.pipeline, &push, x, ntok.div_ceil(NT));
                     y_off += ntok * m.rows;
                 }
                 self.barrier();
@@ -932,12 +965,12 @@ impl Vulkan {
     }
 }
 
-/// A compute pipeline of `spv`, with its constant 0 set to `lanes` if any.
+/// A compute pipeline of `spv`, with constants 0, 1, ... set.
 fn pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     spv: &[u8],
-    lanes: Option<u32>,
+    constants: &[u32],
 ) -> Result<vk::Pipeline, String> {
     let code =
         ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("SPIR-V: {e}"))?;
@@ -945,17 +978,24 @@ fn pipeline(
         device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
     }
     .map_err(err("shader module"))?;
-    let entries = [vk::SpecializationMapEntry::default().size(4)];
-    let value = lanes.unwrap_or(0).to_le_bytes();
-    let constants = vk::SpecializationInfo::default()
+    let entries: Vec<_> = (0..constants.len() as u32)
+        .map(|i| {
+            vk::SpecializationMapEntry::default()
+                .constant_id(i)
+                .offset(4 * i)
+                .size(4)
+        })
+        .collect();
+    let values: Vec<u8> = constants.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let info = vk::SpecializationInfo::default()
         .map_entries(&entries)
-        .data(&value);
+        .data(&values);
     let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main");
-    if lanes.is_some() {
-        stage = stage.specialization_info(&constants);
+    if !constants.is_empty() {
+        stage = stage.specialization_info(&info);
     }
     let p = unsafe {
         device.create_compute_pipelines(
@@ -1008,7 +1048,7 @@ impl Drop for Vulkan {
             for p in self
                 .pipelines
                 .iter()
-                .map(|p| p.1)
+                .flat_map(|p| p.1.map(|k| k.pipeline))
                 .chain(attention)
                 .chain([self.act, self.sum])
             {
@@ -1141,13 +1181,13 @@ mod tests {
     /// `=1` on a Mac with MoltenVK.
     #[test]
     fn matvec_matches_cpu() {
-        let Some(mut v) = Vulkan::with_lanes(LANES) else {
+        let Some(mut v) = Vulkan::with_shape(LANES, 1) else {
             eprintln!("no Vulkan device, skipping");
             return;
         };
         eprintln!("vulkan device: {}", v.name());
-        for lanes in [1, LANES, 64] {
-            v.respecialize(lanes).unwrap();
+        for shape in [(1, 1), (LANES, 1), (64, 1), (1, 4), (4, 4), (64, 4)] {
+            v.respecialize([shape; 2]).unwrap();
             check_all(&v);
         }
     }

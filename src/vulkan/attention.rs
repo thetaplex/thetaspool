@@ -190,7 +190,7 @@ impl Vulkan {
             return Some(p.1);
         }
         let spv = spv!("attention");
-        let p = pipeline(&self.device, self.layout, spv, Some(hd as u32))
+        let p = pipeline(&self.device, self.layout, spv, &[hd as u32])
             .inspect_err(|e| eprintln!("vulkan: {e}"))
             .ok()?;
         st.attention.push((hd, p));
@@ -227,7 +227,7 @@ mod tests {
     fn attention_matches_cpu() {
         use crate::kv::Kv;
         use crate::model::attend::{Heads, Keys, attend};
-        let Some(v) = Vulkan::with_lanes(super::super::LANES) else {
+        let Some(v) = Vulkan::with_shape(1, 1) else {
             eprintln!("no Vulkan device, skipping");
             return;
         };

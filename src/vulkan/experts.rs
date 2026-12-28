@@ -166,7 +166,10 @@ impl Vulkan {
         self.takes(tokens)
             && st.slots.most > 0
             && s.size <= st.slots.size
-            && (0..3).all(|p| self.kernel(s.ty[p], s.cols[p], s.bytes[p]).is_some())
+            && (0..3).all(|p| {
+                self.kernel(s.ty[p], s.cols[p], s.bytes[p], tokens)
+                    .is_some()
+            })
     }
 
     /// Each token's weighted sum of its experts' outputs. Experts that are not
@@ -486,8 +489,8 @@ impl Vulkan {
             }
         }
 
-        let kernel = |p: usize| {
-            self.kernel(s.ty[p], s.cols[p], s.bytes[p])
+        let kernel = |p: usize, tokens: usize| {
+            self.kernel(s.ty[p], s.cols[p], s.bytes[p], tokens)
                 .expect("checked by takes_experts")
         };
         let slots = &st.slots;
@@ -512,10 +515,11 @@ impl Vulkan {
                 s.rows[p],
             ]
             .map(|v| v as u32);
+            let kernel = kernel(p, n_users);
             self.dispatch(
-                kernel(p),
+                kernel.pipeline,
                 &push,
-                s.rows[p] * self.lanes,
+                kernel.threads(s.rows[p]),
                 n_users.div_ceil(NT),
             );
         };

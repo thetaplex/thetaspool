@@ -3,7 +3,7 @@
     python3 scripts/release_bench.py run --backend cpu|cuda|vulkan --version X.Y.Z \
         --new PATH --previous PATH --previous-version A.B.C --llama PATH/llama-completion \
         --llama-version TAG --models DIR --out DIR [--repo DIR] [--rounds 3] [--timeout 600]
-    python3 scripts/release_bench.py render PAGE.md results-*.json
+    python3 scripts/release_bench.py render PAGE.md results-*.json   (also writes PAGE-summary.md)
     python3 scripts/release_bench.py previous X.Y.Z < tags.txt
     python3 scripts/release_bench.py llama-release
     python3 scripts/release_bench.py fetch --backend B --version V --previous P --llama-tag TAG --dir DIR
@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import datetime
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -554,6 +555,9 @@ METRICS = (
     ("rss_mb", "Peak memory, RSS (GB)", True, False, 1 / 1024),
     ("gpu_mb", "Peak GPU memory (GB)", True, False, 1 / 1024),
 )
+# The comparison columns of the summary page, in order. Peak GPU memory is on the metrics page only.
+SUMMARY = (("prompt_tps", "Prompt Speed (tok/s)"), ("reply_tps", "Reply Speed (tok/s)"),
+           ("ttft_s", "Time To First Token (s)"), ("rss_mb", "Peak Memory (GB)"))
 
 
 def values(runs, key):
@@ -592,39 +596,61 @@ def case_label(model, draft, size):
     return f"`{model}`{' + ' + draft.upper() if draft else ''}, {size}"
 
 
-def render(results):
+def comparison_table(previous, rows):
+    """HTML, because a Markdown header cannot span columns. GitHub removes `style`, not `align`."""
+    heads = "".join(f"<th>{title}</th>" for _, title in SUMMARY)
+    out = ["<table>", "<thead>",
+           f'<tr><th rowspan="2">Case</th><th rowspan="2">Cache</th><th colspan="4">vs {html.escape(previous)}</th>'
+           '<th colspan="4">vs llama.cpp</th></tr>',
+           f"<tr>{heads}{heads}</tr>", "</thead>", "<tbody>"]
+    for label, cache, cells in rows:
+        label = re.sub(r"`(.*?)`", r"<code>\1</code>", html.escape(label))
+        out.append(f"<tr><td>{label}</td><td>{html.escape(cache)}</td>"
+                   + "".join(f'<td align="right">{html.escape(c)}</td>' for c in cells) + "</tr>")
+    return out + ["</tbody>", "</table>", ""]
+
+
+def render(results, page_name):
+    """(the metrics page, the comparison summary page); `page_name` is the file name of the first."""
+    summary_name = f"{page_name.removesuffix('.md')}-summary.md"
     order = ("cpu", "cuda", "vulkan")
     results = sorted(results, key=lambda r: order.index(r["backend"]))
     first = results[0]
     version, previous = first["version"], first["previous_version"]
     names = {"new": f"ThetaSpool {version}", "previous": f"ThetaSpool {previous}",
              "llama": f"llama.cpp {first['llama_version']}"}
-    regressions, body = [], []
+    regressions, body, compared = [], [], []
     for res in results:
         backend, rounds = res["backend"], res["rounds"]
         groups = {}
         for r in res["runs"]:
             groups.setdefault((r["model"], r["draft"], r["size"]), {}).setdefault(r["engine"], []).append(r)
         keys = [(m, MODELS[m]["draft"][0] if d else None, s) for m, d, s in cases()]
-        body.append(f"## {backend.upper() if backend != 'vulkan' else 'Vulkan'}\n")
+        heading = f"## {backend.upper() if backend != 'vulkan' else 'Vulkan'}\n"
         m = res["machine"]
-        body.append(f"{m['cpu']}, {m['cores']} vCPU, {m['ram_gb']} GiB RAM"
-                    f"{', GPU ' + m['gpu'] if m['gpu'] else ''}. Measured on {res['date']}.\n")
+        machine_line = (f"{m['cpu']}, {m['cores']} vCPU, {m['ram_gb']} GiB RAM"
+                        f"{', GPU ' + m['gpu'] if m['gpu'] else ''}. Measured on {res['date']}.\n")
+        body += [heading, machine_line]
+        compared += [heading, machine_line]
         if len(res["runs"]) < len(keys) * len(ENGINES) * rounds:
             body.append("**This backend did not finish.** `not run` marks the missing results.\n")
+            compared.append("**This backend did not finish.** `n/a` marks a comparison without results.\n")
+        if any(r.get("gpu_mb") is not None for r in res["runs"]):
+            compared.append(f"Peak GPU memory is only on [the metrics page]({page_name}).\n")
+        vs = {}
         for key, title, lower, counts, scale in METRICS:
             if key == "gpu_mb" and not any(r.get(key) is not None for r in res["runs"]):
                 continue
             body.append(f"### {backend}: {title}\n")
-            body.append("| Case | Cache | " + " | ".join(names[e] for e in ENGINES)
-                        + f" | vs {previous} | vs llama.cpp |")
-            body.append("|---|---|" + "---:|" * 5)
+            body.append("| Case | Cache | " + " | ".join(names[e] for e in ENGINES) + " |")
+            body.append("|---|---|" + "---:|" * 3)
             for case in keys:
                 g = groups.get(case, {})
                 cache = next((r["cache"] for runs in g.values() for r in runs if r.get("cache")), "not run")
                 new = values(g.get("new", []), key)
                 worse, vs_previous = compare(new, values(g.get("previous", []), key), lower)
                 _, vs_llama = compare(new, values(g.get("llama", []), key), lower)
+                vs[key, case] = (cache, vs_previous, vs_llama)
                 # A short prompt's speed depends on how much of the model load runs during the prompt:
                 # time to first token covers both.
                 loads = key == "prompt_tps" and case[2] == "short"
@@ -632,9 +658,11 @@ def render(results):
                     regressions.append(f"- {backend}, {case_label(*case)} ({cache}): {title.split(' (')[0].lower()} "
                                        f"{vs_previous} against {previous}.")
                 body.append(f"| {case_label(*case)} | {cache} | "
-                            + " | ".join(cell(g.get(e, []), key, scale, rounds) for e in ENGINES)
-                            + f" | {vs_previous} | {vs_llama} |")
+                            + " | ".join(cell(g.get(e, []), key, scale, rounds) for e in ENGINES) + " |")
             body.append("")
+        compared += comparison_table(previous, [
+            (case_label(*case), vs[SUMMARY[0][0], case][0],
+             [vs[key, case][side] for side in (1, 2) for key, _ in SUMMARY]) for case in keys])
         body.append(f"### {backend}: tokens and drafts\n")
         body.append("Prompt tokens / reply tokens, then accepted / drafted tokens.\n")
         body.append("| Case | " + " | ".join(names[e] for e in ENGINES) + " |")
@@ -659,20 +687,31 @@ def render(results):
                  if k in res["commands"]]
         body.append("```\n")
     missing = [b for b in order if b not in {r["backend"] for r in results}]
+    missing = [f"**No results for: {', '.join(missing)}.**\n"] if missing else []
+    against = f"ThetaSpool {previous} and llama.cpp {first['llama_version']}"
     head = [
         f"# Release benchmark: ThetaSpool {version}\n",
-        f"ThetaSpool {version} against ThetaSpool {previous} and llama.cpp {first['llama_version']}. "
+        f"ThetaSpool {version} against {against}. "
         "The method is in [the definition page](release-benchmark.md).",
         f"Each cell is the median of {first['rounds']} runs, with the lowest and highest.",
-        "A difference below 3% is a tie. Never compare a cold row with a warm row. "
-        "🟢 better, 🔴 worse, 🔵 tie. The sign is the change of the number, so for time and memory `-` is better.\n",
+        "Never compare a cold row with a warm row.\n",
+        f"For the comparisons and the regressions, see [the comparison summary]({summary_name}).\n",
+        *missing,
+    ]
+    summary = [
+        f"# Release benchmark: ThetaSpool {version}, comparisons\n",
+        f"ThetaSpool {version} compared with {against}, from the medians on [the metrics page]({page_name}); "
+        "the method is in [the definition page](release-benchmark.md).",
+        "A difference below 3% is a tie. 🟢 better, 🔴 worse, 🔵 tie. "
+        "The sign is the change of the number, so for time and memory `-` is better.",
+        "Never compare a cold row with a warm row.\n",
         "## Regressions\n",
         f"More than 5% worse than {previous}:\n",
         *(regressions or ["- None found."]),
         "",
-        *([f"**No results for: {', '.join(missing)}.**\n"] if missing else []),
+        *missing,
     ]
-    return "\n".join(head + body)
+    return "\n".join(head + body), "\n".join(summary + compared)
 
 
 # --- download ----------------------------------------------------------------
@@ -932,17 +971,22 @@ for name in sys.argv[10], sys.argv[12]:
         # The llama.cpp stub only knows CUDA, so the Vulkan matrix must refuse it.
         assert one(results[1]["runs"], "llama", "qwen4", None)["status"] == "failed: wrong backend"
         assert one(results[1]["runs"], "new", "qwen4", None)["status"] == "ok"
-        page = render(results)
+        page, summary = render(results, "p.md")
         assert "failed: wrong backend" in page and "**No results for: cpu.**" in page
         assert "| " + "|" not in page
+        assert "(p-summary.md)" in page and "(p.md)" in summary and "**No results for: cpu.**" in summary
+        assert " vs " not in page and "## Regressions" not in page and "🟢" not in page
+        assert summary.count('colspan="4"') == 4 and summary.count('rowspan="2"') == 4  # 2 tables
+        rows = [line for line in summary.splitlines() if line.startswith("<tr><td")]
+        assert len(rows) == 2 * len(cases()) and all(line.count("<td") == 10 for line in rows), rows
         results[0]["runs"] = [r for r in results[0]["runs"] if r["model"] != "flash"]
         for r in results[0]["runs"]:
             if r["engine"] == "previous" and r["model"] == "qwen4" and r["draft"] is None:
                 r.update(status="ok", reply_tps=20.0, prompt_tps=1e6, ttft_s=None)
-        page = render(results[:1])
-        assert "not run" in page and "reply speed 🔴 -50% against 0.1.4" in page, page[:600]
-        assert "🟢 better, 🔴 worse, 🔵 tie." in page
-        slow = [line for line in page.splitlines() if "prompt speed 🔴" in line]
+        page, summary = render(results[:1], "p.md")
+        assert "not run" in page and "reply speed 🔴 -50% against 0.1.4" in summary, summary[:600]
+        assert "🟢 better, 🔴 worse, 🔵 tie." in summary
+        slow = [line for line in summary.splitlines() if "prompt speed 🔴" in line]
         assert any("medium" in line for line in slow) and not any("short" in line for line in slow), slow
 
 
@@ -979,7 +1023,10 @@ def main(argv=None):
             run_matrix(args)
         elif args.command == "render":
             results = [json.loads(pathlib.Path(p).read_text(encoding="utf-8")) for p in args.results]
-            pathlib.Path(args.page).write_text(render(results), encoding="utf-8")
+            path = pathlib.Path(args.page)
+            metrics, summary = render(results, path.name)
+            path.write_text(metrics, encoding="utf-8")
+            path.with_name(f"{path.name.removesuffix('.md')}-summary.md").write_text(summary, encoding="utf-8")
         elif args.command == "previous":
             print(previous_version(args.version, sys.stdin.read().split()))
         elif args.command == "llama-release":

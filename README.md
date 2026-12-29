@@ -21,7 +21,7 @@ does not know which ones are experts. ThetaSpool instead:
 
 Speed against llama.cpp:
 
-- [0.2.0 release benchmark](docs/reference/benchmarks/2026-12-27-release-0.2.0.md)
+- [0.2.0 release benchmark](docs/reference/benchmarks/2026-12-27-release-0.2.0-summary.md)
   (Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, llama.cpp v1.2.0):
   ThetaSpool read short, medium and long prompts 1.5, 2.1 and 2.5 times as fast.
   Its replies were 12% and 9% faster on the short and medium prompts, and a tie

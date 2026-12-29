@@ -1,6 +1,10 @@
 # Release benchmark: definition
 
-What the release benchmark measures, and how. Each result page follows this definition.
+What the release benchmark measures, and how. Each result follows this definition and has two pages:
+
+- `<date>-release-<version>.md`: all measured values.
+- `<date>-release-<version>-summary.md`: the comparisons and the regressions only.
+
 To set it up or run it, see [the how-to](../../how-to/set-up-release-benchmarks.md).
 
 ## When it runs
@@ -103,12 +107,13 @@ because `llama-completion` has no speculative decoding.
 
 ## Rules
 
-- Each cell shows the median, the lowest and the highest run.
+- Each cell on the metrics page shows the median, the lowest and the highest run.
+- The summary page compares the medians. It does not compare peak GPU memory.
 - A difference below 3% is a tie.
 - 🟢 better, 🔴 worse, 🔵 tie. The sign is the change of the number, so for time and memory `-` is better.
 - A speed or time to first token more than 5% worse than the previous release is a regression.
 - The prompt speed of a short prompt never counts as a regression, because it can include a part of the model load. Time to first token covers both.
-- Regressions are first on the page. They do not fail the job.
+- Regressions are first on the summary page. They do not fail the job.
 
 ## Cells without a number
 

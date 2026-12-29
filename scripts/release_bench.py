@@ -555,9 +555,9 @@ METRICS = (
     ("rss_mb", "Peak memory, RSS (GB)", True, False, 1 / 1024),
     ("gpu_mb", "Peak GPU memory (GB)", True, False, 1 / 1024),
 )
-# The comparison columns of the summary page, in order. Peak GPU memory is on the metrics page only.
+# The comparison columns of the summary page, in order. Peak memory is RAM on the CPU, GPU memory on a GPU.
 SUMMARY = (("prompt_tps", "Prompt Speed (tok/s)"), ("reply_tps", "Reply Speed (tok/s)"),
-           ("ttft_s", "Time To First Token (s)"), ("rss_mb", "Peak Memory (GB)"))
+           ("ttft_s", "Time To First Token (s)"), ("memory", "Peak Memory (GB)"))
 
 
 def values(runs, key):
@@ -635,8 +635,8 @@ def render(results, page_name):
         if len(res["runs"]) < len(keys) * len(ENGINES) * rounds:
             body.append("**This backend did not finish.** `not run` marks the missing results.\n")
             compared.append("**This backend did not finish.** `n/a` marks a comparison without results.\n")
-        if any(r.get("gpu_mb") is not None for r in res["runs"]):
-            compared.append(f"Peak GPU memory is only on [the metrics page]({page_name}).\n")
+        memory = "rss_mb" if backend == "cpu" else "gpu_mb"
+        compared.append(f"Peak memory is {'RAM (RSS)' if backend == 'cpu' else 'GPU memory'}.\n")
         vs = {}
         for key, title, lower, counts, scale in METRICS:
             if key == "gpu_mb" and not any(r.get(key) is not None for r in res["runs"]):
@@ -662,7 +662,8 @@ def render(results, page_name):
             body.append("")
         compared += comparison_table(previous, [
             (case_label(*case), vs[SUMMARY[0][0], case][0],
-             [vs[key, case][side] for side in (1, 2) for key, _ in SUMMARY]) for case in keys])
+             [vs.get((memory if key == "memory" else key, case), (cache, "n/a", "n/a"))[side]
+              for side in (1, 2) for key, _ in SUMMARY]) for case in keys])
         body.append(f"### {backend}: tokens and drafts\n")
         body.append("Prompt tokens / reply tokens, then accepted / drafted tokens.\n")
         body.append("| Case | " + " | ".join(names[e] for e in ENGINES) + " |")
@@ -977,6 +978,7 @@ for name in sys.argv[10], sys.argv[12]:
         assert "(p-summary.md)" in page and "(p.md)" in summary and "**No results for: cpu.**" in summary
         assert " vs " not in page and "## Regressions" not in page and "🟢" not in page
         assert summary.count('colspan="4"') == 4 and summary.count('rowspan="2"') == 4  # 2 tables
+        assert summary.count("Peak memory is GPU memory.") == 2 and "RAM (RSS)" not in summary
         rows = [line for line in summary.splitlines() if line.startswith("<tr><td")]
         assert len(rows) == 2 * len(cases()) and all(line.count("<td") == 10 for line in rows), rows
         results[0]["runs"] = [r for r in results[0]["runs"] if r["model"] != "flash"]

@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # The tests use none of these files, and a macOS runner can take 20 minutes to get.
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "scripts/**"]
 
 permissions:
   contents: read

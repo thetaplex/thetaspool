@@ -583,8 +583,9 @@ def compare(new, ref, lower_is_better):
     change = statistics.median(new) / statistics.median(ref) - 1
     worse = change if lower_is_better else -change
     if abs(worse) < TIE:
-        return worse, "tie"
-    return worse, f"{abs(change):.0%} {'worse' if worse > 0 else 'better'}"
+        return worse, "🔵 tie"
+    emoji = "🔴" if worse > 0 else "🟢"
+    return worse, f"{emoji} {'+' if change > 0 else '-'}{abs(change):.0%}"
 
 
 def case_label(model, draft, size):
@@ -629,7 +630,7 @@ def render(results):
                 loads = key == "prompt_tps" and case[2] == "short"
                 if counts and not loads and worse is not None and worse > REGRESSION:
                     regressions.append(f"- {backend}, {case_label(*case)} ({cache}): {title.split(' (')[0].lower()} "
-                                       f"is {vs_previous} than {previous}.")
+                                       f"{vs_previous} against {previous}.")
                 body.append(f"| {case_label(*case)} | {cache} | "
                             + " | ".join(cell(g.get(e, []), key, scale, rounds) for e in ENGINES)
                             + f" | {vs_previous} | {vs_llama} |")
@@ -663,7 +664,8 @@ def render(results):
         f"ThetaSpool {version} against ThetaSpool {previous} and llama.cpp {first['llama_version']}. "
         "The method is in [the definition page](release-benchmark.md).",
         f"Each cell is the median of {first['rounds']} runs, with the lowest and highest.",
-        "A difference below 3% is a tie. Never compare a cold row with a warm row.\n",
+        "A difference below 3% is a tie. Never compare a cold row with a warm row. "
+        "🟢 better, 🔴 worse, 🔵 tie. The sign is the change of the number, so for time and memory `-` is better.\n",
         "## Regressions\n",
         f"More than 5% worse than {previous}:\n",
         *(regressions or ["- None found."]),
@@ -836,8 +838,9 @@ def self_test():
     assert pick_index("0.2.0", "long", 1000) == pick_index("v0.2.0-rc.3", "long", 1000)
     assert len({pick_index(f"0.{n}.0", "long", 1000) for n in range(10)}) > 5
 
-    assert compare([98], [100], False)[1] == "tie" and compare([94], [100], False)[0] > REGRESSION
-    assert compare([90], [100], False)[1] == "10% worse" and compare([110], [100], True)[1] == "10% worse"
+    assert compare([98], [100], False)[1] == "🔵 tie" and compare([94], [100], False)[0] > REGRESSION
+    assert compare([90], [100], False)[1] == "🔴 -10%" and compare([110], [100], True)[1] == "🔴 +10%"
+    assert compare([112], [100], False)[1] == "🟢 +12%" and compare([90], [100], True)[1] == "🟢 -10%"
     assert compare([], [1], False) == (None, "n/a")
     ok = {"status": "ok", "reply_tps": 2.0}
     assert cell([], "reply_tps", 1, 3) == "not run"
@@ -908,7 +911,7 @@ for name in sys.argv[10], sys.argv[12]:
                 s3="s3://b" if backend == "vulkan" else None, repo=str(root),
                 out=str(root / "out"), rounds=1, timeout=60, no_drop_caches=True)
             with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
-                results.append(json.loads(run_matrix(args).read_text()))
+                results.append(json.loads(run_matrix(args).read_text(encoding="utf-8")))
         os.environ["PATH"] = path
         assert results[0]["models"] == results[1]["models"] and len(results[1]["models"]) == len(MODELS)
         assert [p.name for p in (root / "copies").iterdir()] == [list(MODELS)[-1]]
@@ -937,8 +940,9 @@ for name in sys.argv[10], sys.argv[12]:
             if r["engine"] == "previous" and r["model"] == "qwen4" and r["draft"] is None:
                 r.update(status="ok", reply_tps=20.0, prompt_tps=1e6, ttft_s=None)
         page = render(results[:1])
-        assert "not run" in page and "reply speed is 50% worse than 0.1.4" in page, page[:600]
-        slow = [line for line in page.splitlines() if "prompt speed is" in line]
+        assert "not run" in page and "reply speed 🔴 -50% against 0.1.4" in page, page[:600]
+        assert "🟢 better, 🔴 worse, 🔵 tie." in page
+        slow = [line for line in page.splitlines() if "prompt speed 🔴" in line]
         assert any("medium" in line for line in slow) and not any("short" in line for line in slow), slow
 
 

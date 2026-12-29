@@ -26,7 +26,7 @@ The CPU is a 16 GB Graviton3; CUDA is an NVIDIA T4 with 16 GB RAM.
 
 The bad results:
 
-- One regression against 0.1.4: the `flash` short cold reply on the CPU is 10% worse.
+- One regression against 0.1.4: the `flash` short cold reply on the CPU is 🔴 -10%.
 - On CUDA, llama.cpp was faster in most of these cells.
 - On the CPU, llama.cpp was faster on the `gpt` short cold prompt and reply.
 - The Vulkan run did not finish.

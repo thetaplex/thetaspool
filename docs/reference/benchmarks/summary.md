@@ -11,10 +11,10 @@ The [0.3.0 release benchmark](2026-12-29-release-0.3.0.md) was measured on 2026-
 
 The bad results:
 
-- Seven regressions against 0.2.0, all on CUDA with the medium prompt. `qwen4`: prompt 🔴 -23%, reply 🔴 -5%, first token 🔴 +26%. `qwen4` + MTP: prompt 🔴 -15%, reply 🔴 -7%, first token 🔴 +15%. `gpt`: prompt 🔴 -7%.
-- On CUDA and Vulkan, llama.cpp had faster prompts and replies in most medium and long cells.
-- On Vulkan with the long prompt, the first token came later than with llama.cpp: `qwen4` + MTP 🔴 +66%, `gpt` 🔴 +70%.
-- On Vulkan, 6 of the 9 llama.cpp runs of `qwen4` without drafts failed, so the long prompt has no comparison.
+- Seven regressions against 0.2.0, all on CUDA with prompts of about 1,400 tokens. `qwen4`: prompt 🔴 -23%, reply 🔴 -5%, first token 🔴 +26%. `qwen4` + MTP: prompt 🔴 -15%, reply 🔴 -7%, first token 🔴 +15%. `gpt`: prompt 🔴 -7%.
+- On CUDA and Vulkan, llama.cpp had faster prompts and replies in most results with prompts of 1,378 tokens or more.
+- On Vulkan with the longest prompts (4,240 and 4,604 tokens), the first token came later than with llama.cpp: `qwen4` + MTP 🔴 +66%, `gpt` 🔴 +70%.
+- On Vulkan, 6 of the 9 llama.cpp runs of `qwen4` without drafts failed, so the 4,604-token prompt has no comparison.
 
 ## Release 0.2.0
 
@@ -25,9 +25,9 @@ The [0.2.0 release benchmark](2026-12-27-release-0.2.0.md) was measured on 2026-
 
 The bad results:
 
-- One regression against 0.1.4: the `flash` short cold reply on the CPU is 🔴 -10%.
+- One regression against 0.1.4: the `flash` reply on the CPU after a 25-token prompt from a cold start is 🔴 -10%.
 - On CUDA, llama.cpp had faster prompts and replies in most cells without drafts.
-- On the CPU, llama.cpp was faster on the `gpt` short cold prompt and reply.
+- On the CPU, llama.cpp was faster on the `gpt` prompt and reply with 80 prompt tokens from a cold start.
 - The Vulkan run did not finish.
 
 ## Measurements of 2026-12-10

@@ -23,7 +23,7 @@ Speed against llama.cpp:
 
 - [0.3.0 release benchmark](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md)
   (Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, llama.cpp v1.2.0):
-  ThetaSpool read medium and long prompts 2.5 and 2.6 times as fast. Its replies
+  ThetaSpool read prompts of 1,404 and 4,604 tokens 2.5 and 2.6 times as fast. Its replies
   were 30% and 44% faster. From a cold start, the first token came 40% sooner.
 - On an 8 GB machine, an earlier measurement (2026-12-10) showed
   [replies 2.6 times as fast](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).

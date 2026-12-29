@@ -195,7 +195,7 @@ The prefix can contain owner and repository ids, for example `repo:<OWNER>@<OWNE
    The workflow uses the existing `RELEASE_APP_ID` variable and `RELEASE_APP_PRIVATE_KEY` secret.
 
 Without the secrets, the workflow skips with a notice. Without the app, it opens no pull request,
-and the page is in the job summary and the artifacts.
+and the two result pages are in the job summary and the artifacts.
 
 ## Run it on GitHub
 
@@ -214,7 +214,7 @@ To use the files of a release or a candidate, name it:
 gh workflow run release-benchmark.yml -f version=0.2.0-rc.1
 ```
 
-A run on `main` or on a candidate opens no pull request. The page is in the job summary.
+A run on `main` or on a candidate opens no pull request. The two result pages are in the job summary.
 After a run, check that EC2 shows no running `release-bench-*` machine.
 
 ## Run it by hand
@@ -228,5 +228,7 @@ just bench-release run --backend cpu --version 0.2.0 --previous-version 0.1.4 \
   --models <MODELS_DIR> --out target/release-bench
 just bench-release render target/release-bench/page.md target/release-bench/results-cpu.json
 ```
+
+`render` writes `page.md`, with all metrics, and `page-summary.md`, with the comparisons.
 
 Without root access, short runs are marked `cache not emptied`.

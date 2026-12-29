@@ -5,6 +5,15 @@ agent to ThetaSpool's OpenAI-compatible server. First install `thetaspool` as
 in the [README](../../README.md#install), or build it from source as in
 [CONTRIBUTING.md](../../CONTRIBUTING.md#build-from-source).
 
+## Check a release download
+
+Each release archive has a build provenance attestation. To check that a
+downloaded archive was built by this repo's release workflow:
+
+```bash
+gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetaspool
+```
+
 ## Get a model
 
 Pull a tested model by its short name:
@@ -23,13 +32,15 @@ Add `--mtp` to also get the draft file, for [faster replies](#faster-replies-wit
 thetaspool pull qwen4 --mtp
 ```
 
-| Short name | Model | Size | Draft file, only with `--mtp` |
-|---|---|---|---|
-| `qwen4` | Qwen4-35B-A3B Q4_K_M | 32.9 GB | MTP, 2.0 GB |
-| `flash` | Qwen3.8-Flash-Next Q4_K_M | 119.6 GB | MTP (`mtp-Qwen3.8-Flash-Next-Q4_0.gguf`), 2.2 GB |
-| `gpt` | gpt-oss-20b MXFP4 | 12.1 GB | EAGLE-3, 0.9 GB |
-| `gemma4` | Gemma 4 26B A4B QAT Q4_0. Metal and CPU | 14.4 GB | None |
-| `inkling` | Inkling 2 Mini Q4_K_M, text only. Vulkan or CPU | 18.7 GB | None |
+| Short name | Model (tested file) | GGUF architecture | Size | Runs on | Draft file, only with `--mtp` |
+|---|---|---|---|---|---|
+| `qwen4` | Qwen4-35B-A3B, ggml-org Q4_K_M | `qwen4exp` | 32.9 GB | CPU, Metal, CUDA, Vulkan | MTP, 2.0 GB |
+| `flash` | Qwen3.8-Flash-Next, bartowski Q4_K_M | `qwen4exp` | 119.6 GB | CPU, Metal, CUDA | MTP (`mtp-Qwen3.8-Flash-Next-Q4_0.gguf`), 2.2 GB |
+| `gpt` | gpt-oss-20b, ggml-org MXFP4 | `gpt-oss` | 12.1 GB | CPU, Metal, CUDA, Vulkan | EAGLE-3 (CPU and Metal only), 0.9 GB |
+| `gemma4` | Gemma 4 26B A4B, Google QAT Q4_0 | `gemma4` | 14.4 GB | CPU, Metal, Vulkan | None |
+| `inkling` | Inkling 2 Mini, bartowski Q4_K_M | `inkling2_loop` | 18.7 GB | CPU, Vulkan | None |
+
+All models are text only.
 
 Files go to `~/.thetaspool/models/<name>` (`%USERPROFILE%\.thetaspool\models\<name>` on Windows).
 Set `THETASPOOL_MODELS` to put them in another folder.
@@ -198,7 +209,8 @@ toolkit, or the `nvidia-cuda-nvrtc` pip package). ThetaSpool then says
 `backend: cuda` and keeps as many experts in VRAM as fit; the rest stream from
 RAM or the SSD. `THETASPOOL_VRAM_GB` caps the VRAM it uses.
 
-Vulkan (AMD Radeon, Intel Arc, and others) needs only the GPU's normal driver,
+Vulkan (AMD Radeon, Intel Arc and Iris Xe, Qualcomm Adreno, and others) is
+early: part of the work runs on the GPU. It needs only the GPU's normal driver,
 which includes Vulkan on current Windows and Linux. ThetaSpool then says
 `backend: vulkan`, runs the matrix products (and, except for Qwen4, attention)
 on the GPU and keeps the experts in its memory as they fit. The rest, and

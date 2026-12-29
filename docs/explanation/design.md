@@ -39,9 +39,10 @@ for the SSD. When the cache evicts an expert, its pages stay in the page cache,
 so a restart finds them there (ADR 13). On macOS an expert is locked while the
 cache holds it, so the OS does not drop its pages (ADR 34).
 
-Prompts use many experts in each layer. While a prompt runs, the cache evicts
-the experts that the prompt loaded first, newest first. So the experts that
-were in the cache before the prompt stay there for the reply (ADR 18).
+Prompts use many experts in each layer. The cache first evicts the experts
+that a prompt loaded: those that the fewest tokens chose go first, and of those
+the newest. So the experts that were in the cache before the prompt stay there
+for the reply (ADR 18).
 
 On Metal, the next layer's experts are read ahead of the router, and reads go in
 file order. While all experts load at start, a layer waits only for the experts

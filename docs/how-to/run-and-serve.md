@@ -132,7 +132,7 @@ the cache size plus 3.5 GB, plus the saved conversation states of `serve`.
 Without `--budget-gb`, the cache is the memory free at start less the trunk and
 0.5 GB (1.5 GB on Windows when running on the CPU), at least 1 GB; inside a container the memory limit bounds it. On the CPU
 this default cache also gives up room for a long request's state and buffers,
-and on Windows it shrinks while less than 1 GB is free and grows back later. On
+and on Linux and Windows it shrinks while less than 1 GB is free and grows back later. On
 Metal, when not every expert fits, the default is at most 0.83 of what the GPU
 keeps resident, less the trunk, because a larger cache makes replies slower. A
 budget given with `--budget-gb` does not move. For `serve`

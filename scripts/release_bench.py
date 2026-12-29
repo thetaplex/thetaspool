@@ -558,6 +558,11 @@ METRICS = (
 # The comparison columns of the summary page, in order. Peak memory is RAM on the CPU, GPU memory on a GPU.
 SUMMARY = (("prompt_tps", "Prompt Speed (tok/s)"), ("reply_tps", "Reply Speed (tok/s)"),
            ("ttft_s", "Time To First Token (s)"), ("memory", "Peak Memory (GB)"))
+# A short prompt's speed depends on how much of the model load runs during the prompt, so the short prompts
+# have their own tables, without the speeds.
+COLD_SUMMARY = SUMMARY[2:]
+COLD_NOTE = ("These are the short prompts: the time includes loading the model, "
+             "and prompt and reply speed are left out because loading affects them.\n")
 
 
 def values(runs, key):
@@ -596,12 +601,13 @@ def case_label(model, draft, size):
     return f"`{model}`{' + ' + draft.upper() if draft else ''}, {size}"
 
 
-def comparison_table(previous, rows):
+def comparison_table(previous, columns, rows):
     """HTML, because a Markdown header cannot span columns. GitHub removes `style`, not `align`."""
-    heads = "".join(f"<th>{title}</th>" for _, title in SUMMARY)
+    heads = "".join(f"<th>{title}</th>" for _, title in columns)
     out = ["<table>", "<thead>",
-           f'<tr><th rowspan="2">Case</th><th rowspan="2">Cache</th><th colspan="4">vs {html.escape(previous)}</th>'
-           '<th colspan="4">vs llama.cpp</th></tr>',
+           f'<tr><th rowspan="2">Case</th><th rowspan="2">Cache</th>'
+           f'<th colspan="{len(columns)}">vs {html.escape(previous)}</th>'
+           f'<th colspan="{len(columns)}">vs llama.cpp</th></tr>',
            f"<tr>{heads}{heads}</tr>", "</thead>", "<tbody>"]
     for label, cache, cells in rows:
         label = re.sub(r"`(.*?)`", r"<code>\1</code>", html.escape(label))
@@ -637,33 +643,50 @@ def render(results, page_name):
             compared.append("**This backend did not finish.** `n/a` marks a comparison without results.\n")
         memory = "rss_mb" if backend == "cpu" else "gpu_mb"
         compared.append(f"Peak memory is {'RAM (RSS)' if backend == 'cpu' else 'GPU memory'}.\n")
-        vs = {}
-        for key, title, lower, counts, scale in METRICS:
-            if key == "gpu_mb" and not any(r.get(key) is not None for r in res["runs"]):
-                continue
-            body.append(f"### {backend}: {title}\n")
-            body.append("| Case | Cache | " + " | ".join(names[e] for e in ENGINES) + " |")
-            body.append("|---|---|" + "---:|" * 3)
+        vs, caches = {}, {}
+        metrics = [metric for metric in METRICS
+                   if metric[0] != "gpu_mb" or any(r.get("gpu_mb") is not None for r in res["runs"])]
+        for key, title, lower, counts, _ in metrics:
             for case in keys:
                 g = groups.get(case, {})
                 cache = next((r["cache"] for runs in g.values() for r in runs if r.get("cache")), "not run")
+                caches[case] = cache
                 new = values(g.get("new", []), key)
                 worse, vs_previous = compare(new, values(g.get("previous", []), key), lower)
                 _, vs_llama = compare(new, values(g.get("llama", []), key), lower)
-                vs[key, case] = (cache, vs_previous, vs_llama)
-                # A short prompt's speed depends on how much of the model load runs during the prompt:
-                # time to first token covers both.
-                loads = key == "prompt_tps" and case[2] == "short"
-                if counts and not loads and worse is not None and worse > REGRESSION:
-                    regressions.append(f"- {backend}, {case_label(*case)} ({cache}): {title.split(' (')[0].lower()} "
-                                       f"{vs_previous} against {previous}.")
-                body.append(f"| {case_label(*case)} | {cache} | "
+                vs[key, case] = (vs_previous, vs_llama)
+                cold = case[2] == "short"
+                # The pages show only the time to first token and the memory of a short prompt.
+                if counts and (not cold or key == "ttft_s") and worse is not None and worse > REGRESSION:
+                    regressions.append(f"- {backend}, {'cold start, ' if cold else ''}{case_label(*case)} ({cache}): "
+                                       f"{title.split(' (')[0].lower()} {vs_previous} against {previous}.")
+
+        def metric_table(heading, key, scale, chosen):
+            body.append(f"{heading}\n")
+            body.append("| Case | Cache | " + " | ".join(names[e] for e in ENGINES) + " |")
+            body.append("|---|---|" + "---:|" * 3)
+            for case in chosen:
+                g = groups.get(case, {})
+                body.append(f"| {case_label(*case)} | {caches[case]} | "
                             + " | ".join(cell(g.get(e, []), key, scale, rounds) for e in ENGINES) + " |")
             body.append("")
-        compared += comparison_table(previous, [
-            (case_label(*case), vs[SUMMARY[0][0], case][0],
-             [vs.get((memory if key == "memory" else key, case), (cache, "n/a", "n/a"))[side]
-              for side in (1, 2) for key, _ in SUMMARY]) for case in keys])
+
+        def vs_table(columns, chosen):
+            return comparison_table(previous, columns, [
+                (case_label(*case), caches[case],
+                 [vs.get((memory if key == "memory" else key, case), ("n/a", "n/a"))[side]
+                  for side in (0, 1) for key, _ in columns]) for case in chosen])
+
+        warm_keys = [case for case in keys if case[2] != "short"]
+        cold_keys = [case for case in keys if case[2] == "short"]
+        for key, title, _, _, scale in metrics:
+            metric_table(f"### {backend}: {title}", key, scale, warm_keys)
+        body += [f"### {backend}: cold start\n", COLD_NOTE]
+        for key, title, _, _, scale in metrics:
+            if key not in ("prompt_tps", "reply_tps"):
+                metric_table(f"#### {backend}: cold start, {title}", key, scale, cold_keys)
+        compared += [*vs_table(SUMMARY, warm_keys), f"### {backend}: cold start\n", COLD_NOTE,
+                     *vs_table(COLD_SUMMARY, cold_keys)]
         body.append(f"### {backend}: tokens and drafts\n")
         body.append("Prompt tokens / reply tokens, then accepted / drafted tokens.\n")
         body.append("| Case | " + " | ".join(names[e] for e in ENGINES) + " |")
@@ -695,7 +718,8 @@ def render(results, page_name):
         f"ThetaSpool {version} against {against}. "
         "The method is in [the definition page](release-benchmark.md).",
         f"Each cell is the median of {first['rounds']} runs, with the lowest and highest.",
-        "Never compare a cold row with a warm row.\n",
+        "Never compare a cold row with a warm row.",
+        "The raw JSON files next to this page hold all values, also the speeds of the short prompts.\n",
         f"For the comparisons and the regressions, see [the comparison summary]({summary_name}).\n",
         *missing,
     ]
@@ -977,19 +1001,35 @@ for name in sys.argv[10], sys.argv[12]:
         assert "| " + "|" not in page
         assert "(p-summary.md)" in page and "(p.md)" in summary and "**No results for: cpu.**" in summary
         assert " vs " not in page and "## Regressions" not in page and "🟢" not in page
-        assert summary.count('colspan="4"') == 4 and summary.count('rowspan="2"') == 4  # 2 tables
+        # A main table and a cold start table for each of the 2 backends.
+        assert summary.count('colspan="4"') == 4 and summary.count('colspan="2"') == 4
+        assert summary.count('rowspan="2"') == 8 and summary.count("### cuda: cold start") == 1
         assert summary.count("Peak memory is GPU memory.") == 2 and "RAM (RSS)" not in summary
-        rows = [line for line in summary.splitlines() if line.startswith("<tr><td")]
-        assert len(rows) == 2 * len(cases()) and all(line.count("<td") == 10 for line in rows), rows
+        tables = [[line for line in t.splitlines() if line.startswith("<tr><td")]
+                  for t in summary.split("<table>")[1:]]
+        short = sum(size == "short" for _, _, size in cases())
+        for table, cold in zip(tables, (False, True) * 2, strict=True):
+            assert len(table) == (short if cold else len(cases()) - short), table
+            assert all(line.count("<td") == (6 if cold else 10) for line in table), table
+            assert all((", short<" in line) == cold for line in table), table
+        for section in re.split(r"^(?=##)", page, flags=re.M):
+            rows = [line for line in section.splitlines() if line.startswith("| `")]
+            if "tokens and drafts" not in section:
+                assert all((", short |" in line) == ("cold start" in section) for line in rows), section
+        assert page.count("#### cuda: cold start, ") == 2 and "cold start, Reply" not in page
         results[0]["runs"] = [r for r in results[0]["runs"] if r["model"] != "flash"]
         for r in results[0]["runs"]:
             if r["engine"] == "previous" and r["model"] == "qwen4" and r["draft"] is None:
-                r.update(status="ok", reply_tps=20.0, prompt_tps=1e6, ttft_s=None)
+                r.update(status="ok", reply_tps=20.0, prompt_tps=1e6, ttft_s=1e-6 if r["size"] == "short" else None)
         page, summary = render(results[:1], "p.md")
         assert "not run" in page and "reply speed 🔴 -50% against 0.1.4" in summary, summary[:600]
         assert "🟢 better, 🔴 worse, 🔵 tie." in summary
-        slow = [line for line in summary.splitlines() if "prompt speed 🔴" in line]
-        assert any("medium" in line for line in slow) and not any("short" in line for line in slow), slow
+        listed = [line for line in summary.splitlines() if line.startswith("- cuda, ")]
+        for speed in ("prompt speed 🔴", "reply speed 🔴"):
+            slow = [line for line in listed if speed in line]
+            assert any("medium" in line for line in slow) and not any("short" in line for line in slow), slow
+        assert any("cold start, `qwen4`, short" in line and "time to first token 🔴" in line
+                   for line in listed), listed
 
 
 def main(argv=None):

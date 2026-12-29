@@ -3,10 +3,11 @@
 [![CI](https://github.com/thetaplex/thetaspool/actions/workflows/ci.yml/badge.svg)](https://github.com/thetaplex/thetaspool/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
 
-ThetaSpool runs large sparse Mixture-of-Experts language models on machines
-with little RAM. It keeps the dense trunk of the model in memory and streams
-the routed experts each token needs from the SSD, through its own expert
-cache. One Rust codebase runs on macOS, Linux and Windows.
+ThetaSpool runs large Mixture-of-Experts language models on an ordinary CPU,
+even when the model is bigger than the RAM. **No GPU needed.** It keeps the
+dense trunk of the model in memory and streams the routed experts each token
+needs from the SSD, through its own expert cache. One Rust codebase runs on
+macOS, Linux and Windows, and can also use Metal, CUDA and Vulkan GPUs.
 
 θ is the usual symbol for model parameters: ThetaSpool spools parameters off disk.
 

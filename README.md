@@ -12,43 +12,23 @@ macOS, Linux and Windows, and can also use Metal, CUDA and Vulkan GPUs.
 ## Why
 
 A model such as Qwen4-35B-A3B stores about 33 GB at 4 bits but touches only
-about 3 B parameters per token. With mmap, the OS pages weights in and out
-without knowing which ones are experts. ThetaSpool instead:
+about 3 B parameters per token. With mmap, the OS pages weights in and out but
+does not know which ones are experts. ThetaSpool instead:
 
-- reads only the experts that a token uses (1.77 MB each for Qwen4 Q4_K),
+- reads only the experts that a token uses,
 - keeps the most recently used experts in a cache with a fixed byte budget,
 - on the CPU, locks the trunk in memory, so the OS does not evict it.
 
-In the [0.2.0 release benchmark](docs/reference/benchmarks/2026-12-27-release-0.2.0.md)
-(Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, against llama.cpp v1.2.0),
-ThetaSpool read short, medium and long prompts 1.5, 2.1 and 2.5 times as fast.
-Its replies were 12% and 9% faster on the short and medium prompts, and a tie on
-the long one. On an 8 GB machine, an earlier measurement (2026-12-10) showed
-[replies 2.6 times as fast](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).
-It also runs on Metal, CUDA and Vulkan GPUs. On an NVIDIA T4, llama.cpp was
-faster in most Qwen4 and gpt-oss speed results.
+Speed against llama.cpp:
 
-## Status
-
-Early: 0.2 is the current release series. Options and names can still change
-before 1.0. See the [0.2.0 results](docs/reference/benchmarks/2026-12-27-release-0.2.0.md)
-and the [changelog](CHANGELOG.md). All measured results, with their commands and
-hardware, are in [docs/reference/benchmarks/](docs/reference/benchmarks/).
-
-Upgrading from 0.1? The short names `flash` and `gpt` are new, `pull` gets draft
-files only with `--mtp`, and `--mtp auto` is gone. Rename the old model folders
-first, or `pull` downloads those models again. See the
-[0.2.0 changes](CHANGELOG.md#020---2026-12-26).
-
-Supported models, text only (the architecture is read from the GGUF):
-
-| Model | Short name | GGUF architecture | Tested file |
-|---|---|---|---|
-| Qwen4-35B-A3B | `qwen4` | `qwen4exp` | ggml-org Q4_K_M, optional MTP draft file |
-| Qwen3.8-Flash-Next | `flash` | `qwen4exp` | bartowski Q4_K_M (119.6 GB), optional MTP draft file; CPU, Metal and CUDA |
-| gpt-oss-20b | `gpt` | `gpt-oss` | ggml-org MXFP4, optional EAGLE-3 draft file (CPU and Metal only) |
-| Gemma 4 26B A4B | `gemma4` | `gemma4` | Google QAT Q4_0 (14.4 GB); Metal, Vulkan and CPU |
-| Inkling 2 Mini | `inkling` | `inkling2_loop` | bartowski Q4_K_M (18.7 GB); Vulkan and CPU |
+- [0.2.0 release benchmark](docs/reference/benchmarks/2026-12-27-release-0.2.0.md)
+  (Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, llama.cpp v1.2.0):
+  ThetaSpool read short, medium and long prompts 1.5, 2.1 and 2.5 times as fast.
+  Its replies were 12% and 9% faster on the short and medium prompts, and a tie
+  on the long one.
+- On an 8 GB machine, an earlier measurement (2026-12-10) showed
+  [replies 2.6 times as fast](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).
+- On an NVIDIA T4, llama.cpp was faster in most Qwen4 and gpt-oss speed results.
 
 ## Install
 
@@ -70,95 +50,72 @@ Windows (PowerShell):
 irm https://github.com/thetaplex/thetaspool/releases/latest/download/install.ps1 | iex
 ```
 
-Windows (winget): planned, not available yet.
-
-Build from source: see [CONTRIBUTING.md](CONTRIBUTING.md).
-
-Each release archive has a build provenance attestation. To check that a
-downloaded archive was built by this repo's release workflow:
-
-```bash
-gh attestation verify thetaspool-aarch64-apple-darwin.tar.gz -R thetaplex/thetaspool
-```
+Or [build from source](CONTRIBUTING.md#build-from-source).
 
 ## Quickstart
 
-1. Download a tested model. Qwen4-35B-A3B (32.9 GB) gives the best answers;
-   gpt-oss-20b (`gpt`, 12.1 GB) is smaller. Add `--mtp` to also get the draft
-   file for faster replies (2.0 GB and 0.9 GB).
+`qwen4` (32.9 GB) gives the best answers; `gpt` (gpt-oss-20b, 12.1 GB) is the
+smaller choice.
 
-   ```bash
-   thetaspool pull qwen4
-   ```
+```bash
+# Download the model
+thetaspool pull qwen4
 
-   Or pull the smaller model:
+# Ask it something
+thetaspool run qwen4 -p "Explain SSD wear levelling in two sentences."
 
-   ```bash
-   thetaspool pull gpt
-   ```
+# Install and start the background OpenAI-compatible server on http://127.0.0.1:8080/v1
+thetaspool service install qwen4
 
-2. Ask it something:
-
-   ```bash
-   thetaspool run qwen4 -p "Explain SSD wear levelling in two sentences."
-   ```
-
-3. Install and start the background OpenAI-compatible server on
-   `http://127.0.0.1:8080/v1`:
-
-   ```bash
-   thetaspool service install qwen4
-   ```
-
-   ```bash
-   curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
-   ```
-
-- On Apple silicon, ThetaSpool uses the GPU (Metal) automatically.
-- Release binaries for Linux and Windows include CUDA (NVIDIA) and Vulkan (AMD
-  Radeon, Qualcomm Adreno, Intel Iris Xe; early, part of the work runs on the
-  GPU). Windows on Arm binaries include Vulkan only.
-- Without a usable GPU driver, ThetaSpool uses the CPU. CUDA also needs NVRTC.
-- On Intel and Qualcomm Adreno integrated GPUs, the CPU is the default because
-  it is faster. Set `THETASPOOL_VULKAN=1` to force Vulkan.
-- `--cpu` forces the CPU.
-
-ThetaSpool sizes its expert memory from the memory free at start. When every
-expert fits, it reads them all into RAM and pins them there, so nothing streams.
-For memory settings on 8 and 16 GB machines, faster replies with drafts, and
-connecting agents, see
-[Run a model and serve an agent](docs/how-to/run-and-serve.md).
-
-## Usage
-
-```text
-thetaspool pull <name> [--mtp]
-thetaspool list
-thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--cpu] [--mtp [FILE]] [--draft N] [--raw] [--think]
-thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [model options as for run]
-thetaspool service install <model> [serve options]
-thetaspool service <start|stop|status|logs|uninstall>
-thetaspool perplexity <model> -f FILE [--ctx N] [--chunks N]
-thetaspool bench-io <model> [--budget-gb GB] [--tokens N]
-thetaspool inspect <model>
-thetaspool tokenize <model> TEXT
+# Send a request, when the server has started
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
 ```
 
-`<model>` is a short name (`qwen4`, `flash`, `gpt`, `gemma4`, `inkling`), a
-folder holding one model, a `.gguf` file, or a Hugging Face repo already in the
-local cache (`owner/repo[:QUANT]`).
-You can add or change short names in [the config file](docs/reference/cli.md#config-file).
+ThetaSpool picks a GPU or the CPU at start, and `--cpu` forces the CPU. See
+[GPU or CPU](docs/how-to/run-and-serve.md#gpu-or-cpu) and
+[memory settings](docs/how-to/run-and-serve.md#choose-memory-settings).
 
-See [docs/reference/cli.md](docs/reference/cli.md) for every option.
+## Models
+
+All models are text only.
+
+| Model | Short name | Download | Runs on |
+|---|---|---|---|
+| Qwen4-35B-A3B | `qwen4` | 32.9 GB | CPU, Metal, CUDA, Vulkan |
+| Qwen3.8-Flash-Next | `flash` | 119.6 GB | CPU, Metal, CUDA |
+| gpt-oss-20b | `gpt` | 12.1 GB | CPU, Metal, CUDA, Vulkan |
+| Gemma 4 26B A4B | `gemma4` | 14.4 GB | CPU, Metal, Vulkan |
+| Inkling 2 Mini | `inkling` | 18.7 GB | CPU, Vulkan |
+
+See the run guide for [file details and draft files](docs/how-to/run-and-serve.md#get-a-model)
+and to [add your own model](docs/how-to/run-and-serve.md#add-your-own-model).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `thetaspool pull <name>` | Download a model |
+| `thetaspool list` | List the short names and local models |
+| `thetaspool run <model>` | Generate text |
+| `thetaspool serve <model>` | Start the API server |
+| `thetaspool service <command>` | Run the server in the background |
+
+The [CLI reference](docs/reference/cli.md) has every option and the other
+commands, such as `bench-io` and `inspect`.
+
+## Status
+
+Early: options and names can still change before 1.0. See the
+[changelog](CHANGELOG.md).
 
 ## Documentation
 
 - [Run a model and serve an agent](docs/how-to/run-and-serve.md)
 - [How ThetaSpool works](docs/explanation/design.md)
 - [Benchmark ThetaSpool](docs/how-to/benchmark.md)
+- [Benchmark results](docs/reference/benchmarks/), with commands and hardware
 - [CLI reference](docs/reference/cli.md)
 - [Architecture decisions](docs/adr/)
-- [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## License

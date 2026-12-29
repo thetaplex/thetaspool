@@ -21,11 +21,10 @@ does not know which ones are experts. ThetaSpool instead:
 
 Speed against llama.cpp:
 
-- [0.2.0 release benchmark](docs/reference/benchmarks/2026-12-27-release-0.2.0-summary.md)
+- [0.3.0 release benchmark](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md)
   (Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, llama.cpp v1.2.0):
-  ThetaSpool read short, medium and long prompts 1.5, 2.1 and 2.5 times as fast.
-  Its replies were 12% and 9% faster on the short and medium prompts, and a tie
-  on the long one.
+  ThetaSpool read medium and long prompts 2.5 and 2.6 times as fast. Its replies
+  were 30% and 44% faster. From a cold start, the first token came 40% sooner.
 - On an 8 GB machine, an earlier measurement (2026-12-10) showed
   [replies 2.6 times as fast](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).
 - On an NVIDIA T4, llama.cpp was faster in most Qwen4 and gpt-oss speed results.

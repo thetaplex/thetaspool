@@ -120,7 +120,8 @@ The raw JSON holds them.
 ## Rules
 
 - Each metric cell on the metrics page shows the median, the lowest and the highest run.
-- The summary page compares the medians. Its peak memory is RAM (RSS) for the CPU, and GPU memory for CUDA and Vulkan.
+- The summary page compares the medians. Its peak memory is RAM (RSS) for the CPU, and RAM plus VRAM for CUDA and Vulkan.
+- That sum adds the two peaks of a run, which can be at different times. Weights that are in both count twice.
 - A difference below 3% is a tie.
 - 🟢 better, 🔴 worse, 🔵 tie. The sign is the change of the number, so for time and memory `-` is better.
 - A speed or time to first token more than 5% worse than the previous release is a regression.

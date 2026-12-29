@@ -555,9 +555,13 @@ METRICS = (
     ("rss_mb", "Peak memory, RSS (GB)", True, False, 1 / 1024),
     ("gpu_mb", "Peak GPU memory (GB)", True, False, 1 / 1024),
 )
-# The comparison columns of the summary page, in order. Peak memory is RAM on the CPU, GPU memory on a GPU.
+MEMORY_TITLE = "Peak Memory, RAM + VRAM (GB)"
+GPU_MEMORY_NOTE = ("Peak memory is the highest RAM use plus the highest VRAM use. RAM includes model file pages\n"
+                   "that the system can free, and weights can be in both, so this is more than the free memory\n"
+                   "you need.\n")
+# The comparison columns of the summary page, in order. Peak memory is RAM on the CPU, RAM + VRAM on a GPU.
 SUMMARY = (("prompt_tps", "Prompt Speed (tok/s)"), ("reply_tps", "Reply Speed (tok/s)"),
-           ("ttft_s", "Time To First Token (s)"), ("memory", "Peak Memory (GB)"))
+           ("ttft_s", "Time To First Token (s)"), ("memory", MEMORY_TITLE))
 # A short prompt's speed depends on how much of the model load runs during the prompt, so the short prompts
 # have their own tables, without the speeds.
 COLD_SUMMARY = SUMMARY[2:]
@@ -641,12 +645,15 @@ def render(results, page_name):
         if len(res["runs"]) < len(keys) * len(ENGINES) * rounds:
             body.append("**This backend did not finish.** `not run` marks the missing results.\n")
             compared.append("**This backend did not finish.** `n/a` marks a comparison without results.\n")
-        memory = "rss_mb" if backend == "cpu" else "gpu_mb"
-        compared.append(f"Peak memory is {'RAM (RSS)' if backend == 'cpu' else 'GPU memory'}.\n")
+        gpu = backend != "cpu"
+        for r in res["runs"]:
+            parts = [r.get("rss_mb"), r.get("gpu_mb")] if gpu else [r.get("rss_mb")]
+            r["memory"] = None if None in parts else sum(parts)
+        compared.append(GPU_MEMORY_NOTE if gpu else "Peak memory is RAM (RSS).\n")
         vs, caches = {}, {}
         metrics = [metric for metric in METRICS
                    if metric[0] != "gpu_mb" or any(r.get("gpu_mb") is not None for r in res["runs"])]
-        for key, title, lower, counts, _ in metrics:
+        for key, title, lower, counts, _ in [*metrics, ("memory", "", True, False, 1)]:
             for case in keys:
                 g = groups.get(case, {})
                 cache = next((r["cache"] for runs in g.values() for r in runs if r.get("cache")), "not run")
@@ -672,9 +679,10 @@ def render(results, page_name):
             body.append("")
 
         def vs_table(columns, chosen):
+            columns = [(k, t if gpu else t.replace("RAM + VRAM", "RAM")) for k, t in columns]
             return comparison_table(previous, columns, [
                 (case_label(*case), caches[case],
-                 [vs.get((memory if key == "memory" else key, case), ("n/a", "n/a"))[side]
+                 [vs.get((key, case), ("n/a", "n/a"))[side]
                   for side in (0, 1) for key, _ in columns]) for case in chosen])
 
         warm_keys = [case for case in keys if case[2] != "short"]
@@ -1004,7 +1012,8 @@ for name in sys.argv[10], sys.argv[12]:
         # A main table and a cold start table for each of the 2 backends.
         assert summary.count('colspan="4"') == 4 and summary.count('colspan="2"') == 4
         assert summary.count('rowspan="2"') == 8 and summary.count("### cuda: cold start") == 1
-        assert summary.count("Peak memory is GPU memory.") == 2 and "RAM (RSS)" not in summary
+        assert summary.count(GPU_MEMORY_NOTE) == 2 and "RAM (RSS)" not in summary
+        assert summary.count(MEMORY_TITLE) == 8
         tables = [[line for line in t.splitlines() if line.startswith("<tr><td")]
                   for t in summary.split("<table>")[1:]]
         short = sum(size == "short" for _, _, size in cases())
@@ -1028,6 +1037,15 @@ for name in sys.argv[10], sys.argv[12]:
         for speed in ("prompt speed 🔴", "reply speed 🔴"):
             slow = [line for line in listed if speed in line]
             assert any("medium" in line for line in slow) and not any("short" in line for line in slow), slow
+        # Memory is RAM + VRAM on a GPU and RAM alone on the CPU: 10 + 10 GB against 9 + 1 GB is +100%.
+        for run in results[0]["runs"]:
+            if run["status"] == "ok":
+                run.update(rss_mb=9000 if run["engine"] == "previous" else 10000,
+                           gpu_mb=1000 if run["engine"] == "previous" else 10000)
+        both = render(results[:1], "p.md")[1]
+        ram = render([{**results[0], "backend": "cpu"}], "p.md")[1]
+        assert "🔴 +100%</td>" in both and "🔴 +100%</td>" not in ram and "🔴 +11%</td>" in ram
+        assert "Peak Memory, RAM (GB)" in ram and "VRAM" not in ram
         assert any("cold start, `qwen4`, short" in line and "time to first token 🔴" in line
                    for line in listed), listed
 

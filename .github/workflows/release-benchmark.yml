@@ -182,7 +182,7 @@ jobs:
           for f in "${results[@]}"; do
             cp "$f" "page/$name-${f##*results-}"
           done
-          head -c 1000000 "page/$name.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "page/$name-summary.md" "page/$name.md" | head -c 1000000 >> "$GITHUB_STEP_SUMMARY"
           echo "NAME=$name" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         with:
@@ -221,4 +221,4 @@ jobs:
           git commit -qm "docs(benchmarks): release $VERSION"
           git push -q origin "$branch"
           gh pr create --base main --head "$branch" --title "docs(benchmarks): release $VERSION" \
-            --body "Results of the release benchmark, run $GITHUB_RUN_ID. Read the regressions at the top of the page first."
+            --body "Results of the release benchmark, run $GITHUB_RUN_ID. Read the regressions at the top of the summary page first."

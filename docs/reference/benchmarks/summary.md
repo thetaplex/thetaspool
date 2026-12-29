@@ -4,30 +4,15 @@ For each minor release, see the [release benchmark definition](release-benchmark
 
 ## Release 0.2.0
 
-Medians from the [0.2.0 release benchmark](2026-12-27-release-0.2.0.md),
-measured on 2026-12-26, without drafts. Each cell is
-ThetaSpool 0.2.0 / ThetaSpool 0.1.4 / llama.cpp v1.2.0, in tokens per second.
-The CPU is a 16 GB Graviton3; CUDA is an NVIDIA T4 with 16 GB RAM.
+The [0.2.0 release benchmark](2026-12-27-release-0.2.0.md) was measured on 2026-12-26.
 
-| Backend | Model, prompt | Reply | Prompt |
-|---|---|---|---|
-| CPU | `qwen4`, short (cold) | 9.89 / 6.68 / 8.86 | 4.30 / 4.29 / 2.87 |
-| CPU | `qwen4`, medium | 9.57 / 6.25 / 8.79 | 36.36 / 26.21 / 17.00 |
-| CPU | `qwen4`, long | 7.44 / 5.52 / 7.47 | 36.34 / 20.96 / 14.58 |
-| CPU | `gpt`, short (cold) | 22.15 / 19.42 / 24.25 | 5.57 / 5.36 / 42.98 |
-| CPU | `gpt`, medium | 21.44 / 16.23 / 18.40 | 61.38 / 48.51 / 36.13 |
-| CPU | `gpt`, long | 18.81 / 11.09 / 15.33 | 51.36 / 28.95 / 27.45 |
-| CUDA | `qwen4`, short (cold) | 9.69 / 8.48 / 17.77 | 1.46 / 1.47 / 2.93 |
-| CUDA | `qwen4`, medium | 22.38 / 10.19 / 21.85 | 27.29 / 28.14 / 48.58 |
-| CUDA | `qwen4`, long | 21.40 / 9.33 / 22.50 | 82.08 / 66.87 / 120.07 |
-| CUDA | `gpt`, short (cold) | 48.31 / 42.52 / 62.82 | 2.46 / 2.47 / 49.50 |
-| CUDA | `gpt`, medium | 43.27 / 39.09 / 61.38 | 410.76 / 145.38 / 786.12 |
-| CUDA | `gpt`, long | 32.11 / 30.13 / 59.96 | 715.24 / 122.70 / 1138.45 |
+- [Comparison summary](2026-12-27-release-0.2.0-summary.md): ThetaSpool 0.2.0 against ThetaSpool 0.1.4 and llama.cpp v1.2.0.
+- [All metrics](2026-12-27-release-0.2.0.md): the measured values of the three engines.
 
 The bad results:
 
-- One regression against 0.1.4: the `flash` short cold reply on the CPU is 10% worse.
-- On CUDA, llama.cpp was faster in most of these cells.
+- One regression against 0.1.4: the `flash` short cold reply on the CPU is 🔴 -10%.
+- On CUDA, llama.cpp had faster prompts and replies in most cells without drafts.
 - On the CPU, llama.cpp was faster on the `gpt` short cold prompt and reply.
 - The Vulkan run did not finish.
 

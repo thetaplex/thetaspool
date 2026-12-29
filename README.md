@@ -9,8 +9,6 @@ dense trunk of the model in memory and streams the routed experts each token
 needs from the SSD, through its own expert cache. One Rust codebase runs on
 macOS, Linux and Windows, and can also use Metal, CUDA and Vulkan GPUs.
 
-θ is the usual symbol for model parameters: ThetaSpool spools parameters off disk.
-
 ## Why
 
 A model such as Qwen4-35B-A3B stores about 33 GB at 4 bits but touches only

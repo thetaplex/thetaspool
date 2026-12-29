@@ -2,6 +2,20 @@
 
 For each minor release, see the [release benchmark definition](release-benchmark.md) and its dated result pages.
 
+## Release 0.3.0
+
+The [0.3.0 release benchmark](2026-12-29-release-0.3.0.md) was measured on 2026-12-29.
+
+- [Comparison summary](2026-12-29-release-0.3.0-summary.md): ThetaSpool 0.3.0 against ThetaSpool 0.2.0 and llama.cpp v1.2.0.
+- [All metrics](2026-12-29-release-0.3.0.md): the measured values of the three engines.
+
+The bad results:
+
+- Seven regressions against 0.2.0, all on CUDA with the medium prompt. `qwen4`: prompt 🔴 -23%, reply 🔴 -5%, first token 🔴 +26%. `qwen4` + MTP: prompt 🔴 -15%, reply 🔴 -7%, first token 🔴 +15%. `gpt`: prompt 🔴 -7%.
+- On CUDA and Vulkan, llama.cpp had faster prompts and replies in most medium and long cells.
+- On Vulkan with the long prompt, the first token came later than with llama.cpp: `qwen4` + MTP 🔴 +66%, `gpt` 🔴 +70%.
+- On Vulkan, 6 of the 9 llama.cpp runs of `qwen4` without drafts failed, so the long prompt has no comparison.
+
 ## Release 0.2.0
 
 The [0.2.0 release benchmark](2026-12-27-release-0.2.0.md) was measured on 2026-12-26.

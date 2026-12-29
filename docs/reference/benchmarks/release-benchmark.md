@@ -59,6 +59,7 @@ Each model runs without and with its draft file. The `MODELS` table in
 | medium | About 1,000 | About 4,000 characters of a docs page | Summarize in detail |
 | long | About 4,000 | About 14,000 characters of a Rust source file | Explain and review the code |
 
+- The result pages show the real number of prompt tokens instead of these names.
 - The text comes from the repository at the benchmarked tag.
 - The version number selects the question and the parts. A candidate and its final release get the same text.
 - All runs on `main` get the same parts. A part can change when its file changes.

@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
 - Gemma 4 26B A4B (`gemma4`), text only, on Metal, Vulkan and the CPU: CUDA GPUs are not used for it yet (ADR 41). The short name `gemma4` is Google's QAT Q4_0 file (14.4 GB). An existing `config.yaml` needs the new entry (ADR 39).
@@ -222,7 +224,8 @@ All notable changes are recorded here. The format follows
 - A failed expert load is retried instead of cached.
 - The n-gram embedding table is read uncached, like the experts, so it no longer fills the page cache.
 
-[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/thetaplex/thetaspool/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/thetaplex/thetaspool/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/thetaplex/thetaspool/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/thetaplex/thetaspool/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/thetaplex/thetaspool/compare/v0.1.2...v0.1.3

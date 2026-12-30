@@ -32,8 +32,8 @@
 
   <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
     <rect x="44" y="108" width="548" height="252" rx="10" fill="#161d26" stroke="#263241" stroke-width="1"/>
-    <text x="64" y="140" font-size="18" font-weight="700" fill="#f0f6fc">120 GB Model on 16 GB Windows Laptop</text>
-    <text x="64" y="161" font-size="13" fill="#9aa4af">Qwen3.8-Flash-Next (177B, Q4_K_M) • Dell Latitude 7430, i7-1265U, Win 11</text>
+    <text x="64" y="140" font-size="18" font-weight="700" fill="#f0f6fc">Qwen3.8-Flash-Next: Windows CPU Test</text>
+    <text x="64" y="161" font-size="13" fill="#9aa4af">i7-1265U, 15.4 GB RAM, Windows 11 • separate scripted benchmark</text>
     <text x="64" y="186" font-size="13" font-weight="600" fill="#e6edf3">Prompt speed (2,399 tokens)</text>
     <rect x="504" y="172" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
     <text x="538" y="187" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">1.6×</text>
@@ -48,7 +48,7 @@
     <text x="156.0" y="269" font-size="13" font-weight="700" fill="#f0f6fc">2.5 tok/s</text>
     <rect x="64" y="276" width="30.3" height="14" rx="4" fill="#3b4a5a"/>
     <text x="102.3" y="288" font-size="12" fill="#9aa4af">0.9 tok/s</text>
-    <text x="64" y="344" font-size="12" fill="#6e7b8b">Total wall time: 292 s vs 502 s (llama.cpp b13683 --no-repack). 2026-12-25.</text>
+    <text x="64" y="344" font-size="12" fill="#6e7b8b">2,399-token row: one pair; separate benchmark report, not demo-video timings.</text>
   </g>
   <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
     <rect x="612" y="108" width="544" height="252" rx="10" fill="#161d26" stroke="#263241" stroke-width="1"/>
@@ -111,6 +111,6 @@
     <text x="632" y="616" font-size="12" fill="#6e7b8b">Cold start TTFT on 120 GB flash: -83% vs llama.cpp. Note: llama.cpp is faster on CUDA T4.</text>
   </g>
   <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
-    <text x="44" y="664" font-size="13" fill="#6e7b8b">Source: docs/reference/benchmarks/ (2026-12-10, 2026-12-25, 2026-12-29 v0.3.0 release benchmarks). Reproducible commands included.</text>
+    <text x="44" y="664" font-size="13" fill="#6e7b8b">Upper-left: separate Windows CPU report (one pair for 2,399-token row). Other panels: AWS Graviton3 CPU benchmarks. See linked reports.</text>
   </g>
 </svg>

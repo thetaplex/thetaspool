@@ -31,9 +31,9 @@ https://github.com/user-attachments/assets/f004cd5f-0662-420c-a7cc-a2590fa0c281
 
 ![ThetaSpool vs llama.cpp CPU Speed](docs/assets/benchmark-cpu.svg)
 
-### Real Laptop: Dell Latitude 7430 (16 GB RAM, Intel i7-1265U, Windows 11, CPU only)
+### Separate Windows CPU Benchmark (Not the Dell Demo Videos)
 
-Cold OS page cache before every run, `ThetaSpool --cpu` vs `llama.cpp b13683 --no-repack` on the same GGUF files ([full report](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)):
+These scripted results are from the [2026-12-25 Windows laptop report](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md), not measurements from the Dell demo videos. The report identifies an Intel Core i7-1265U, 15.4 GB RAM, NVMe SSD, and Windows 11; it does not identify the laptop model. It compares `ThetaSpool --cpu` with `llama.cpp b13683 --no-repack` after dropping the model files from the OS cache. The 2,399-token Qwen3.8-Flash-Next row is one paired run; see the report for setup and caveats.
 
 | Model (on disk) | Prompt | Prompt speed (ThetaSpool / llama.cpp) | Reply speed (ThetaSpool / llama.cpp) | Total wall time |
 |---|---:|---:|---:|---:|
@@ -42,9 +42,9 @@ Cold OS page cache before every run, `ThetaSpool --cpu` vs `llama.cpp b13683 --n
 | **Qwen4-35B-A3B** (32.9 GB) | 484 tok | **30.8** / 23.0 tok/s (1.3×) | **7.8** / 7.1 tok/s | **29 s** vs 35 s |
 | **gpt-oss-20b** (12.1 GB) | 2,383 tok | **38.6** / 25.7 tok/s (1.5×) | **10.4** / 10.1 tok/s | **70 s** vs 103 s |
 
-### CPU Release Benchmarks (`v0.3.0` vs `llama.cpp v1.2.0`)
+### CPU Release Benchmarks (`v0.3.0` vs `llama.cpp v1.2.0`; AWS Graviton3)
 
-Measured on real 8 GB and 16 GB Graviton3 machines with local NVMe ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md), [8 GB summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu)):
+These release comparisons were measured on AWS Graviton3 machines with local NVMe—not on the Dell laptop in the demo videos. The 8 GB and 16 GB figures below are Graviton3 CPU results ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md), [8 GB summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu)):
 
 | Machine | Model | Scenario | ThetaSpool | llama.cpp | Speedup |
 |---|---|---|---:|---:|---:|

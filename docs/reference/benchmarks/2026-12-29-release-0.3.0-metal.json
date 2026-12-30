@@ -2216,15 +2216,15 @@
    "engine": "new",
    "cache": "cold",
    "status": "ok",
-   "prompt_tps": 8.4,
-   "reply_tps": 7.993124999999999,
-   "ttft_s": 3.6144812090001324,
-   "rss_mb": 30739.3,
+   "prompt_tps": 8.59,
+   "reply_tps": 6.76265625,
+   "ttft_s": 3.604917708999892,
+   "rss_mb": 27446.8,
    "prompt_tokens": 24,
    "reply_tokens": 64,
    "drafted": 50,
    "accepted": 42,
-   "wall_s": 12.2
+   "wall_s": 13.6
   },
   {
    "model": "flash",
@@ -2234,15 +2234,15 @@
    "engine": "previous",
    "cache": "cold",
    "status": "ok",
-   "prompt_tps": 8.5,
-   "reply_tps": 8.180156250000001,
-   "ttft_s": 3.837424000000283,
-   "rss_mb": 30778.0,
+   "prompt_tps": 8.47,
+   "reply_tps": 7.166250000000001,
+   "ttft_s": 3.9179047090001404,
+   "rss_mb": 27342.8,
    "prompt_tokens": 24,
    "reply_tokens": 64,
    "drafted": 50,
    "accepted": 42,
-   "wall_s": 12.2
+   "wall_s": 13.4
   },
   {
    "model": "flash",
@@ -2260,7 +2260,7 @@
    "reply_tokens": null,
    "drafted": null,
    "accepted": null,
-   "wall_s": 87.4
+   "wall_s": 78.1
   },
   {
    "model": "flash",
@@ -2270,15 +2270,15 @@
    "engine": "previous",
    "cache": "cold",
    "status": "ok",
-   "prompt_tps": 7.61,
-   "reply_tps": 7.973437499999999,
-   "ttft_s": 4.303330791000008,
-   "rss_mb": 30920.7,
+   "prompt_tps": 8.77,
+   "reply_tps": 7.74703125,
+   "ttft_s": 3.8645766660001755,
+   "rss_mb": 28892.4,
    "prompt_tokens": 24,
    "reply_tokens": 64,
    "drafted": 50,
    "accepted": 42,
-   "wall_s": 12.9
+   "wall_s": 12.7
   },
   {
    "model": "flash",
@@ -2296,15 +2296,15 @@
    "engine": "new",
    "cache": "cold",
    "status": "ok",
-   "prompt_tps": 8.12,
-   "reply_tps": 8.071874999999999,
-   "ttft_s": 3.7847450419999404,
-   "rss_mb": 30963.4,
+   "prompt_tps": 8.64,
+   "reply_tps": 7.983281249999999,
+   "ttft_s": 3.619945000000371,
+   "rss_mb": 29216.2,
    "prompt_tokens": 24,
    "reply_tokens": 64,
    "drafted": 50,
    "accepted": 42,
-   "wall_s": 12.3
+   "wall_s": 12.2
   },
   {
    "model": "flash",
@@ -2322,15 +2322,15 @@
    "engine": "new",
    "cache": "cold",
    "status": "ok",
-   "prompt_tps": 7.41,
-   "reply_tps": 7.90453125,
-   "ttft_s": 4.102929790999951,
-   "rss_mb": 30894.0,
+   "prompt_tps": 8.57,
+   "reply_tps": 7.82578125,
+   "ttft_s": 3.663857999999891,
+   "rss_mb": 29033.8,
    "prompt_tokens": 24,
    "reply_tokens": 64,
    "drafted": 50,
    "accepted": 42,
-   "wall_s": 12.8
+   "wall_s": 12.4
   },
   {
    "model": "flash",
@@ -2340,15 +2340,15 @@
    "engine": "previous",
    "cache": "cold",
    "status": "ok",
-   "prompt_tps": 7.53,
-   "reply_tps": 6.792187500000001,
-   "ttft_s": 4.255940915999872,
-   "rss_mb": 30958.0,
+   "prompt_tps": 8.38,
+   "reply_tps": 8.00296875,
+   "ttft_s": 3.9775556250006048,
+   "rss_mb": 29362.9,
    "prompt_tokens": 24,
    "reply_tokens": 64,
    "drafted": 50,
    "accepted": 42,
-   "wall_s": 14.2
+   "wall_s": 12.6
   }
  ]
 }

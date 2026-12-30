@@ -31,29 +31,28 @@ https://github.com/user-attachments/assets/f004cd5f-0662-420c-a7cc-a2590fa0c281
 
 ![ThetaSpool vs llama.cpp CPU Speed](docs/assets/benchmark-cpu.svg)
 
-### Real Laptop: Dell Latitude 7430 (16 GB RAM, Intel i7-1265U, Windows 11, CPU only)
+### CPU Release Benchmarks: `v0.3.0` vs `v0.2.0` (16 GB AWS Graviton3)
 
-Cold OS page cache before every run, `ThetaSpool --cpu` vs `llama.cpp b13683 --no-repack` on the same GGUF files ([full report](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)):
+Release-to-release changes below are from the same 16 GB AWS Graviton3 CPU runs. The full report also compares `v0.3.0` with `llama.cpp v1.2.0`; selected results from that comparison follow ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md)).
 
-| Model (on disk) | Prompt | Prompt speed (ThetaSpool / llama.cpp) | Reply speed (ThetaSpool / llama.cpp) | Total wall time |
-|---|---:|---:|---:|---:|
-| **Qwen3.8-Flash-Next** (119.6 GB) | 40 tok | **5.5** / 1.6 tok/s (3.4×) | **3.1** / 2.2 tok/s (1.4×) | **34 s** vs 62 s |
-| **Qwen3.8-Flash-Next** (119.6 GB) | 2,399 tok | **9.2** / 5.7 tok/s (1.6×) | **2.5** / 0.9 tok/s (**2.8×**) | **292 s** vs 502 s |
-| **Qwen4-35B-A3B** (32.9 GB) | 484 tok | **30.8** / 23.0 tok/s (1.3×) | **7.8** / 7.1 tok/s | **29 s** vs 35 s |
-| **gpt-oss-20b** (12.1 GB) | 2,383 tok | **38.6** / 25.7 tok/s (1.5×) | **10.4** / 10.1 tok/s | **70 s** vs 103 s |
+| Model and case | Prompt speed vs `v0.2.0` | Reply speed vs `v0.2.0` | TTFT vs `v0.2.0` |
+|---|---:|---:|---:|
+| Qwen4, 1,404-token prompt | +13% | +19% | 10% lower |
+| Qwen4, 4,604-token prompt | +10% | +21% | 9% lower |
+| Qwen4 + MTP, 4,604-token prompt | +13% | +26% | 12% lower |
+| gpt-oss-20b, 4,240-token prompt | +7% | +3% | 7% lower |
+| gpt-oss-20b + EAGLE-3, 4,240-token prompt | +10% | +5% | 9% lower |
 
-### CPU Release Benchmarks (`v0.3.0` vs `llama.cpp v1.2.0`)
+Selected results against `llama.cpp v1.2.0` on the same 16 GB Graviton3 setup:
 
-Measured on real 8 GB and 16 GB Graviton3 machines with local NVMe ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md), [8 GB summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu)):
+| Model and case | ThetaSpool `v0.3.0` | `llama.cpp` | Result |
+|---|---:|---:|---:|
+| Qwen4, 4,604-token prompt | 41.1 tok/s | 15.5 tok/s | 2.6× faster prompt |
+| Qwen4 + MTP, reply after 4,604-token prompt | 10.8 tok/s | 5.9 tok/s | 83% faster reply |
+| gpt-oss-20b + EAGLE-3, reply after 4,240-token prompt | 21.1 tok/s | 8.5 tok/s | 2.5× faster reply |
+| Qwen3.8-Flash-Next, cold start TTFT | 26.6 s | 158.2 s | 83% lower TTFT |
 
-| Machine | Model | Scenario | ThetaSpool | llama.cpp | Speedup |
-|---|---|---|---:|---:|---:|
-| **8 GB CPU** | Qwen4-35B-A3B (32.9 GB) | Defaults | **4.2 tok/s** | OOM / repack fails | Runs out of the box |
-| **8 GB CPU** | Qwen4-35B-A3B (32.9 GB) | Reply (`--repack 0`) | **4.2 tok/s** | 1.6 tok/s | **2.6×** |
-| **16 GB CPU** | Qwen4-35B-A3B (32.9 GB) | 4,604-tok prompt | **41.1 tok/s** | 15.5 tok/s | **2.6×** |
-| **16 GB CPU** | Qwen4-35B-A3B (32.9 GB) | Reply (no drafts / + MTP) | **11.2 / 10.8 tok/s** | 7.8 / 5.9 tok/s | **+44% / +83%** |
-| **16 GB CPU** | gpt-oss-20b + EAGLE-3 | 4,240-tok reply | **21.1 tok/s** | 8.5 tok/s | **2.5×** |
-| **16 GB CPU** | Qwen3.8-Flash-Next (119.6 GB) | Cold start TTFT | **26.6 s** | 158.2 s | **5.9× faster** |
+An earlier 8 GB Graviton3 comparison (2026-12-10, before this release benchmark) measured a 4.2 tok/s ThetaSpool restart reply vs 1.6 tok/s for a warm `llama.cpp --repack 0` run (2.6×). `llama.cpp` defaults failed to allocate its repack buffer on that machine. See the [8 GB benchmark summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).
 
 > **Honest caveat:** On an NVIDIA Tesla T4 (CUDA), `llama.cpp` is currently faster in most warm speed runs, though ThetaSpool starts 61–84% faster from a cold cache. Every measured number—including regressions—is published in [docs/reference/benchmarks/](docs/reference/benchmarks/).
 

@@ -1,6 +1,6 @@
 """Release benchmark: a new ThetaSpool release against the previous minor release and llama.cpp.
 
-    python3 scripts/release_bench.py run --backend cpu|cuda|vulkan --version X.Y.Z \
+    python3 scripts/release_bench.py run --backend cpu|cuda|vulkan|metal --version X.Y.Z \
         --new PATH --previous PATH --previous-version A.B.C --llama PATH/llama-completion \
         --llama-version TAG --models DIR --out DIR [--repo DIR] [--rounds 3] [--timeout 600]
     python3 scripts/release_bench.py render PAGE.md results-*.json   (also writes PAGE-summary.md)
@@ -17,11 +17,13 @@ Standard library only. Linux and macOS.
 
 import argparse
 import contextlib
+import ctypes
 import datetime
 import hashlib
 import html
 import http.client
 import json
+import mmap
 import os
 import pathlib
 import platform
@@ -85,6 +87,8 @@ QUESTIONS = (
     "Why do seasons change during the year?",
 )
 TIE, REGRESSION = 0.03, 0.05
+# A run is stopped when swap grows by more than this on macOS (out of memory).
+SWAP_LIMIT_MB = 8192
 # Text that an engine would read as a control token or tag inside a prompt.
 CONTROL_RE = re.compile(r"<\||</?think>|</?tool_")
 # A draft case that fails with one of these is "not supported", not "failed".
@@ -94,7 +98,7 @@ UNSUPPORTED_RE = re.compile(
     r"failed to load draft|unknown speculative|drafts do not run on|unsupported ggml type", re.I)
 DRAFTS_RE = re.compile(r"drafts accepted (\d+)/(\d+)")
 BACKEND_RE = re.compile(r"^backend: (\w+)", re.M)
-BUFFER_RE = re.compile(r"\b(CUDA|Vulkan|Metal)\d*\s+(?:\w+\s+)?model buffer size")
+BUFFER_RE = re.compile(r"\b(CUDA|Vulkan|MTL)\d*(?:_Mapped)?\s+(?:\w+\s+)?model buffer size")
 
 
 # --- versions and prompts ----------------------------------------------------
@@ -198,6 +202,41 @@ def reap(proc):
     return rss_mb(usage)
 
 
+def swap_used_mb():
+    """Swap in use, in MB, on macOS; None elsewhere or if sysctl gives no number."""
+    if sys.platform != "darwin":
+        return None
+    m = re.search(r"used = ([\d.]+)([KMG])", output_of(["sysctl", "-n", "vm.swapusage"]))
+    return float(m.group(1)) * {"K": 1 / 1024, "M": 1, "G": 1024}[m.group(2)] if m else None
+
+
+@contextlib.contextmanager
+def swap_guard(proc):
+    """While the process runs, kill it if swap grows by more than SWAP_LIMIT_MB (macOS only). Yields an
+    Event that is set when it kills. The caller stops this guard before it reaps the process. The watcher
+    also kills only a process with no returncode yet (poll and reap set it), so it never kills a reused pid."""
+    stopped, out_of_memory = threading.Event(), threading.Event()
+    start = swap_used_mb()
+
+    def watch():
+        if start is None:
+            return
+        while not stopped.wait(1):
+            used = swap_used_mb()
+            if used is not None and used - start > SWAP_LIMIT_MB and proc.returncode is None:
+                out_of_memory.set()
+                os.kill(proc.pid, signal.SIGKILL)  # as the timer does
+                return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield out_of_memory
+    finally:
+        stopped.set()
+        watcher.join()
+
+
 def run_process(cmd, env, timeout):
     """Run one process; ttft_s is from its start to its first output byte."""
     timed_out = threading.Event()
@@ -213,16 +252,17 @@ def run_process(cmd, env, timeout):
         timer.start()
         ttft = None
         try:
-            while os.read(proc.stdout.fileno(), 65536):
-                if ttft is None:
-                    ttft = time.monotonic() - t0
-            rss = reap(proc)
+            with swap_guard(proc) as out_of_memory:
+                while os.read(proc.stdout.fileno(), 65536):
+                    if ttft is None:
+                        ttft = time.monotonic() - t0
+            rss = reap(proc)  # after the guard has stopped, so it cannot kill a reused pid
         finally:
             timer.cancel()
             proc.stdout.close()
         err.seek(0)
         return {"exit": proc.returncode, "stderr": err.read().decode("utf-8", "replace"), "ttft": ttft,
-                "rss": rss, "timed_out": timed_out.is_set()}
+                "rss": rss, "timed_out": timed_out.is_set(), "out_of_memory": out_of_memory.is_set()}
 
 
 def run_server(cmd, env, timeout, body):
@@ -242,31 +282,32 @@ def run_server(cmd, env, timeout, body):
         timer.start()
         ttft, timings, rss, problem = None, None, None, ""
         try:
-            while proc.poll() is None:
-                try:
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-                    conn.request("GET", "/health")
+            with swap_guard(proc) as out_of_memory:
+                while proc.poll() is None:
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+                        conn.request("GET", "/health")
+                        response = conn.getresponse()
+                        response.read()
+                        if response.status == 200:
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.02)
+                if proc.returncode is None:
+                    conn.request("POST", "/completion", json.dumps(body), {"Content-Type": "application/json"})
                     response = conn.getresponse()
-                    response.read()
-                    if response.status == 200:
-                        break
-                except OSError:
-                    pass
-                time.sleep(0.02)
-            if proc.returncode is None:
-                conn.request("POST", "/completion", json.dumps(body), {"Content-Type": "application/json"})
-                response = conn.getresponse()
-                for line in response:
-                    if not line.startswith(b"data: "):
-                        if response.status != 200:
-                            problem += line.decode("utf-8", "replace")
-                        continue
-                    chunk = json.loads(line[6:])
-                    if ttft is None and chunk.get("content"):
-                        ttft = time.monotonic() - t0
-                    if chunk.get("stop"):
-                        timings = chunk.get("timings")
-                        break
+                    for line in response:
+                        if not line.startswith(b"data: "):
+                            if response.status != 200:
+                                problem += line.decode("utf-8", "replace")
+                            continue
+                        chunk = json.loads(line[6:])
+                        if ttft is None and chunk.get("content"):
+                            ttft = time.monotonic() - t0
+                        if chunk.get("stop"):
+                            timings = chunk.get("timings")
+                            break
         except (OSError, ValueError, http.client.HTTPException) as e:
             problem += str(e)
         finally:
@@ -279,7 +320,8 @@ def run_server(cmd, env, timeout, body):
                 killer.cancel()
         err.seek(0)
         return {"exit": 0 if timings else 1, "stderr": err.read().decode("utf-8", "replace") + problem,
-                "ttft": ttft, "rss": rss, "timed_out": timed_out.is_set(), "timings": timings}
+                "ttft": ttft, "rss": rss, "timed_out": timed_out.is_set(), "timings": timings,
+                "out_of_memory": out_of_memory.is_set()}
 
 
 def free_port():
@@ -352,11 +394,15 @@ def judge_run(backend, engine, run, draft):
     text = run["stderr"]
     r = {"status": "ok", "prompt_tps": None, "reply_tps": None, "ttft_s": run["ttft"], "rss_mb": run["rss"],
          "prompt_tokens": None, "reply_tokens": None, "drafted": None, "accepted": None}
+    if run.get("out_of_memory"):
+        return {**r, "status": "out of memory", "ttft_s": None, "rss_mb": None, "prompt_tps": None,
+                "reply_tps": None}
     if run["timed_out"]:
         return {**r, "status": "timed out", "ttft_s": None}
     if engine == "llama":
         found = set(BUFFER_RE.findall(text))
-        wrong = found != set() if backend == "cpu" else {"cuda": "CUDA", "vulkan": "Vulkan"}[backend] not in found
+        wrong = found != set() if backend == "cpu" else \
+            {"cuda": "CUDA", "vulkan": "Vulkan", "metal": "MTL"}[backend] not in found
         seen = bool(found) or "model buffer size" in text
     else:
         m = BACKEND_RE.search(text)
@@ -400,7 +446,44 @@ def judge_run(backend, engine, run, draft):
 
 # --- the matrix --------------------------------------------------------------
 
-def drop_caches():
+def drop_file_pages(paths):
+    """macOS without root: msync(MS_INVALIDATE) drops the clean pages of these files from the file cache.
+    True if less than 1% of their pages are still resident (mincore)."""
+    MS_INVALIDATE, MS_SYNC = 0x2, 0x10
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                          ctypes.c_longlong]
+    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    total = resident = 0
+    for path in paths:
+        size = os.path.getsize(path)
+        if not size:
+            continue
+        pages = -(-size // mmap.PAGESIZE)
+        with open(path, "rb") as f:
+            addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, f.fileno(), 0)
+            if addr in (None, ctypes.c_void_p(-1).value):  # MAP_FAILED
+                return False
+            libc.msync(addr, size, MS_INVALIDATE | MS_SYNC)
+            vec = ctypes.create_string_buffer(pages)
+            libc.mincore(addr, size, vec)
+            total += pages
+            resident += pages - vec.raw[:pages].count(0)
+            libc.munmap(addr, size)
+    return resident * 100 < total
+
+
+def drop_caches(paths):
+    if sys.platform == "darwin":
+        for attempt in range(5):  # a drop can fail right after a run and succeed a second later
+            if attempt:
+                time.sleep(1)
+            if drop_file_pages(paths):
+                return True
+        return False
     os.sync()
     try:
         pathlib.Path("/proc/sys/vm/drop_caches").write_text("3\n")
@@ -445,10 +528,15 @@ def output_of(cmd):
 
 
 def machine():
-    cpu = output_of(["lscpu"])
-    m = re.search(r"Model name:\s*(.+)", cpu)
-    return {"cpu": m.group(1) if m else platform.processor() or platform.machine(),
-            "cores": os.cpu_count(), "ram_gb": round(ram_bytes() / 2 ** 30, 1), "os": platform.platform(),
+    if sys.platform == "darwin":
+        cpu = output_of(["sysctl", "-n", "machdep.cpu.brand_string"]) or platform.machine()
+        system = f"macOS {platform.mac_ver()[0]}"
+    else:
+        m = re.search(r"Model name:\s*(.+)", output_of(["lscpu"]))
+        cpu = m.group(1) if m else platform.processor() or platform.machine()
+        system = platform.platform()
+    return {"cpu": cpu,
+            "cores": os.cpu_count(), "ram_gb": round(ram_bytes() / 2 ** 30, 1), "os": system,
             "gpu": output_of(["nvidia-smi", "--query-gpu=name,driver_version,memory.total",
                               "--format=csv,noheader"])}
 
@@ -485,7 +573,7 @@ def run_matrix(args):
         sampler = cc.ClockSampler(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits",
                                    "-lms", "200"])
         sampler.start()
-    unsupported = set()
+    stopped = {}  # (engine, model, drafted): "not supported"; (engine, model, drafted, size): "out of memory"
     try:
         for name, drafted, size in cases():
             spec = MODELS[name]
@@ -508,13 +596,15 @@ def run_matrix(args):
                 for engine in cc.engine_order(ENGINES, round_no):
                     rec = {"model": name, "draft": spec["draft"][0] if drafted else None, "size": size,
                            "round": round_no, "engine": engine}
+                    key = (engine, name, drafted)
+                    prior = stopped.get(key) or stopped.get((*key, size))
                     if drafted and not draft_file:
                         rec.update(status="failed", note=f"{spec['draft'][1]} is not in the model folder")
-                    elif (engine, name, drafted) in unsupported:
-                        rec.update(status="not supported")
+                    elif prior:
+                        rec.update(status=prior)
                     else:
                         if size == "short":
-                            dropped = not args.no_drop_caches and drop_caches()
+                            dropped = not args.no_drop_caches and drop_caches(every)
                             rec["cache"] = "cold" if dropped else "cache not emptied"
                         else:
                             if not too_big:
@@ -531,7 +621,9 @@ def run_matrix(args):
                         result["commands"].setdefault(
                             f"{engine} {name}{' draft' if drafted else ''} {size}", shown)
                         if fields["status"] == "not supported":
-                            unsupported.add((engine, name, drafted))
+                            stopped[key] = fields["status"]
+                        elif fields["status"] == "out of memory":
+                            stopped[(*key, size)] = fields["status"]
                     result["runs"].append(rec)
                     save()
                     print(f"{args.backend} {name}{' draft' if drafted else ''} {size} r{round_no} {engine}: "
@@ -629,7 +721,7 @@ def comparison_table(previous, columns, rows):
 def render(results, page_name):
     """(the metrics page, the comparison summary page); `page_name` is the file name of the first."""
     summary_name = f"{page_name.removesuffix('.md')}-summary.md"
-    order = ("cpu", "cuda", "vulkan")
+    order = ("cpu", "cuda", "vulkan", "metal")
     results = sorted(results, key=lambda r: order.index(r["backend"]))
     first = results[0]
     version, previous = first["version"], first["previous_version"]
@@ -643,21 +735,27 @@ def render(results, page_name):
             groups.setdefault((r["model"], r["draft"], r["size"]), {}).setdefault(r["engine"], []).append(r)
         keys = [(m, MODELS[m]["draft"][0] if d else None, s) for m, d, s in cases()]
         labels = {(m, d, s): case_label(m, d, prompt_size(groups.get((m, d, s), {}), s)) for m, d, s in keys}
-        shown = backend.upper() if backend != "vulkan" else "Vulkan"
+        shown = {"vulkan": "Vulkan", "metal": "Metal"}.get(backend, backend.upper())
         heading = f"## {shown}\n"
         m = res["machine"]
-        machine_line = (f"{m['cpu']}, {m['cores']} vCPU, {m['ram_gb']} GiB RAM"
+        unit = "cores" if backend == "metal" else "vCPU"
+        machine_line = (f"{m['cpu']}, {m['cores']} {unit}, {m['ram_gb']} GiB RAM"
                         f"{', GPU ' + m['gpu'] if m['gpu'] else ''}. Measured on {res['date']}.\n")
         body += [heading, machine_line]
         compared += [heading, machine_line]
         if len(res["runs"]) < len(keys) * len(ENGINES) * rounds:
             body.append("**This backend did not finish.** `not run` marks the missing results.\n")
             compared.append("**This backend did not finish.** `n/a` marks a comparison without results.\n")
-        gpu = backend != "cpu"
+        gpu = backend not in ("cpu", "metal")  # Metal's memory is RAM, shared with the GPU
         for r in res["runs"]:
             parts = [r.get("rss_mb"), r.get("gpu_mb")] if gpu else [r.get("rss_mb")]
             r["memory"] = None if None in parts else sum(parts)
-        compared.append(GPU_MEMORY_NOTE if gpu else "Peak memory is RAM (RSS).\n")
+        if gpu:
+            compared.append(GPU_MEMORY_NOTE)
+        elif backend == "metal":
+            compared.append("Peak memory is RAM (RSS). The GPU uses the same memory.\n")
+        else:
+            compared.append("Peak memory is RAM (RSS).\n")
         vs, caches = {}, {}
         metrics = [metric for metric in METRICS
                    if metric[0] != "gpu_mb" or any(r.get("gpu_mb") is not None for r in res["runs"])]
@@ -726,7 +824,8 @@ def render(results, page_name):
         body += [res["commands"][k] for k in ("llama qwen4 short", "llama qwen4 draft short")
                  if k in res["commands"]]
         body.append("```\n")
-    missing = [b for b in order if b not in {r["backend"] for r in results}]
+    # Metal runs by hand on a Mac, so it is never listed as missing.
+    missing = [b for b in order if b != "metal" and b not in {r["backend"] for r in results}]
     missing = [f"**No results for: {', '.join(missing)}.**\n"] if missing else []
     against = f"ThetaSpool {previous} and llama.cpp {first['llama_version']}"
     head = [
@@ -942,7 +1041,36 @@ def self_test():
     assert judge_run("cpu", "new", {**done, "timed_out": True}, None)["status"] == "timed out"
     host_only = "CUDA_Host model buffer size = 1 MiB"
     assert not BUFFER_RE.findall(host_only) and BUFFER_RE.findall("Vulkan0 model buffer size = 1") == ["Vulkan"]
+    assert not BUFFER_RE.findall("load_tensors:   CPU_Mapped model buffer size = 586.82 MiB")
+    assert BUFFER_RE.findall("load_tensors:  MTL0 model buffer size = 1 MiB") == ["MTL"]
+    timed = {"exit": 0, "ttft": 1.0, "rss": 2.0, "timed_out": False,
+             "timings": {"prompt_n": 40, "prompt_ms": 400, "predicted_n": 10, "predicted_ms": 100}}
+    on_gpu = ("load_tensors:  MTL0_Mapped model buffer size = 10362.52 MiB\n"
+              "load_tensors:   CPU_Mapped model buffer size = 586.82 MiB")
+    cpu_only = "load_tensors:   CPU_Mapped model buffer size = 586.82 MiB"
+    assert judge_run("metal", "llama", {**timed, "stderr": on_gpu}, None)["status"] == "ok"
+    assert judge_run("metal", "llama", {**timed, "stderr": "load_tensors:  MTL0 model buffer size = 1 MiB"},
+                     None)["status"] == "ok"
+    assert judge_run("metal", "llama", {**timed, "stderr": cpu_only}, None)["status"] == "failed: wrong backend"
+    assert judge_run("metal", "new", {**done, "stderr": "backend: metal, x\n" + perf}, None)["status"] == "ok"
+    assert judge_run("cuda", "new", {**done, "stderr": "backend: metal, x\n" + perf}, None)["status"] \
+        == "failed: wrong backend"
+    assert judge_run("cpu", "new", {**done, "out_of_memory": True}, None)["status"] == "out of memory"
+    oom = judge_run("cpu", "new", {**done, "out_of_memory": True, "timed_out": True}, None)
+    assert oom["status"] == "out of memory" and oom["rss_mb"] is None and oom["ttft_s"] is None
     assert len(cases()) * len(ENGINES) * 3 == 126
+    real_swap = swap_used_mb
+    try:
+        growing = iter([0.0] + [9000.0] * 100)  # swap rises by 9000 MB after the start
+        globals()["swap_used_mb"] = lambda: next(growing)
+        started = time.monotonic()
+        killed = run_process([sys.executable, "-c", "import time; time.sleep(30)"], dict(os.environ), 60)
+        assert killed["out_of_memory"] and not killed["timed_out"] and time.monotonic() - started < 20, killed
+        globals()["swap_used_mb"] = lambda: 100.0  # constant swap
+        calm = run_process([sys.executable, "-c", "import time; time.sleep(1.5)"], dict(os.environ), 60)
+        assert calm["exit"] == 0 and not calm["out_of_memory"], calm
+    finally:
+        globals()["swap_used_mb"] = real_swap
 
     names = ["llama-b1-bin-ubuntu-x64.tar.gz", "llama-b1-bin-ubuntu-arm64.tar.gz",
              "llama-b1-bin-ubuntu-vulkan-x64.tar.gz", "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz",
@@ -1059,6 +1187,37 @@ for name in sys.argv[10], sys.argv[12]:
         assert "Peak Memory, RAM (GB)" in ram and "VRAM" not in ram
         assert any("cold start, `qwen4`, 40 tokens" in line and "time to first token 🔴" in line
                    for line in listed), listed
+        # Metal: RAM only, like the CPU, with its own heading and note; it is never named as missing.
+        metal = {**results[0], "backend": "metal", "machine": {**results[0]["machine"], "gpu": ""},
+                 "runs": [{k: v for k, v in r.items() if k != "gpu_mb"} for r in results[0]["runs"]]}
+        page, summary = render([metal], "p.md")
+        assert "## Metal\n" in page and "Peak memory is RAM (RSS). The GPU uses the same memory.\n" in summary
+        assert "RAM + VRAM" not in summary and "Peak Memory, RAM (GB)" in summary
+        page, summary = render([results[0], metal], "p.md")
+        (missing,) = [line for line in page.splitlines() if line.startswith("**No results for")]
+        assert missing == "**No results for: cpu, vulkan.**" and "## Metal\n" in page, missing
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as tmp:
+            model = pathlib.Path(tmp) / "model.gguf"
+            model.write_bytes(os.urandom(1 << 20))
+            assert drop_caches([model])
+        assert swap_used_mb() >= 0
+        real_drop, real_sleep, calls = drop_file_pages, time.sleep, []
+
+        def flaky(paths):
+            calls.append(paths)
+            return len(calls) == 3
+
+        try:
+            globals()["drop_file_pages"] = flaky
+            time.sleep = lambda seconds: None
+            assert drop_caches(["a"]) is True and len(calls) == 3
+            calls.clear()
+            globals()["drop_file_pages"] = lambda paths: calls.append(paths) and False
+            assert drop_caches(["a"]) is False and len(calls) == 5
+        finally:
+            globals()["drop_file_pages"] = real_drop
+            time.sleep = real_sleep
 
 
 def main(argv=None):
@@ -1070,7 +1229,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--backend", required=True, choices=("cpu", "cuda", "vulkan"))
+    run.add_argument("--backend", required=True, choices=("cpu", "cuda", "vulkan", "metal"))
     for name in ("--version", "--new", "--previous", "--previous-version", "--llama", "--llama-version",
                  "--models", "--out"):
         run.add_argument(name, required=True)

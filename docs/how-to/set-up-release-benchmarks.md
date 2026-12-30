@@ -220,6 +220,7 @@ After a run, check that EC2 shows no running `release-bench-*` machine.
 ## Run it by hand
 
 On a Linux or macOS machine that has the engines and models. The script needs one folder for each model.
+On a Mac, use `--backend metal` with the macOS archives of the releases. Run on AC power, with other programs closed. No root access is needed.
 
 ```bash
 just bench-release run --backend cpu --version 0.2.0 --previous-version 0.1.4 \
@@ -231,4 +232,4 @@ just bench-release render target/release-bench/page.md target/release-bench/resu
 
 `render` writes `page.md`, with all metrics, and `page-summary.md`, with the comparisons.
 
-Without root access, short runs are marked `cache not emptied`.
+On Linux without root access, short runs are marked `cache not emptied`.

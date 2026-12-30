@@ -14,6 +14,7 @@ To set it up or run it, see [the how-to](../../how-to/set-up-release-benchmarks.
 - Automatically after each release `vX.Y.0`.
 - By hand for a release candidate or any other release.
 - By hand for the newest commit of `main`, without a tag. The page shows it as `main-<commit>`.
+- Metal runs by hand on a Mac, not automatically.
 
 ## Engines
 
@@ -29,16 +30,17 @@ To set it up or run it, see [the how-to](../../how-to/set-up-release-benchmarks.
 
 ## Machines
 
-All machines are in `us-east-1`.
+The AWS machines are in `us-east-1`.
 
 | Backend | Machine | RAM | GPU |
 |---|---|---|---|
 | CPU | `c7gd.2xlarge` (Graviton3) | 16 GB | None |
 | CUDA | `g4dn.xlarge` | 16 GB | NVIDIA T4, 16 GB |
 | Vulkan | `g4dn.xlarge` | 16 GB | NVIDIA T4, 16 GB |
+| Metal | `MacBook Pro (M3 Pro)` | 36 GB | In the chip, shared memory |
 
-- All machines have 16 GB of RAM, because ThetaSpool is made for models that are larger than the RAM.
-- The models are on the machine's own SSD. The script copies one model from S3, runs all its cases, and deletes it before the next model.
+- The AWS machines have 16 GB of RAM, because ThetaSpool is made for models that are larger than the RAM.
+- On AWS, the models are on the machine's own SSD. The script copies one model from S3, runs all its cases, and deletes it before the next model.
 
 ## Models
 
@@ -75,6 +77,7 @@ Each model runs without and with its draft file. The `MODELS` table in
 - The order of the engines rotates between rounds.
 - Each run is a new process. It decodes greedily.
 - A run stops after 10 minutes.
+- On macOS, a run stops if swap grows by more than 8 GB during it. Later rounds of that case are not run.
 - Engines use their own defaults for threads, memory and GPU offload.
 - llama.cpp on the CPU runs with `-ngl 0 --no-repack`, because repacking does not fit the larger models in 16 GB.
 - ThetaSpool 0.1.x has no `--ignore-eos`, so its reply can be shorter. The page shows the real token count.
@@ -91,7 +94,8 @@ because `llama-completion` has no speculative decoding.
 | `partly cached` (medium and long prompts) | Nothing. The files were read once at the start of the case |
 
 - `cache not emptied` marks a short run where the script could not drop the file cache.
-- `qwen4` is larger than the file cache on all machines, so reading it before each run would not cache more.
+- On macOS, the script drops only the pages of the model files from the file cache, without root.
+- `qwen4` is larger than the file cache on all AWS machines, so reading it before each run would not cache more.
 - Never compare a cold row with a warm row.
 
 ## Cold start
@@ -111,7 +115,7 @@ The raw JSON holds them.
 | Prompt and reply speed | The engine's own timing line or response |
 | Time to first token | Wall clock from the start of the process to the first byte of generated text |
 | Peak memory | Maximum resident set size from the operating system (`wait4`), for all engines |
-| Peak GPU memory | The highest `nvidia-smi` sample during the run, 5 samples a second |
+| Peak GPU memory | The highest `nvidia-smi` sample during the run, 5 samples a second. Metal has no such row: its memory is RAM |
 
 - Time to first token includes the model load. All engines print special tokens, so hidden reasoning does not delay it.
 - For `llama-server`, the clock also starts at the server process. The text arrives through HTTP on the same machine.
@@ -121,7 +125,7 @@ The raw JSON holds them.
 ## Rules
 
 - Each metric cell on the metrics page shows the median, the lowest and the highest run.
-- The summary page compares the medians. Its peak memory is RAM (RSS) for the CPU, and RAM plus VRAM for CUDA and Vulkan.
+- The summary page compares the medians. Its peak memory is RAM (RSS) for the CPU and Metal, and RAM plus VRAM for CUDA and Vulkan.
 - That sum adds the two peaks of a run, which can be at different times. Weights that are in both count twice.
 - A difference below 3% is a tie.
 - 🟢 better, 🔴 worse, 🔵 tie. The sign is the change of the number, so for time and memory `-` is better.
@@ -137,6 +141,7 @@ The raw JSON holds them.
 | `failed: wrong backend` | The output does not confirm the wanted backend |
 | `timed out` | The run took more than 10 minutes |
 | `not supported` | The engine cannot use the draft file |
+| `out of memory` | On macOS, the run was stopped because swap grew by more than 8 GB. Later rounds of that case are not run |
 | `not run` | The benchmark stopped before this run |
 
 ThetaSpool supports a draft file when the run loads and prints a `drafts accepted` line.

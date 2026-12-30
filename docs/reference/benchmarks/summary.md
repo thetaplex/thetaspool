@@ -4,7 +4,7 @@ For each minor release, see the [release benchmark definition](release-benchmark
 
 ## Release 0.3.0
 
-The [0.3.0 release benchmark](2026-12-29-release-0.3.0.md) was measured on 2026-12-29.
+The [0.3.0 release benchmark](2026-12-29-release-0.3.0.md) was measured on 2026-12-29, and on 2026-12-30 for Metal.
 
 - [Comparison summary](2026-12-29-release-0.3.0-summary.md): ThetaSpool 0.3.0 against ThetaSpool 0.2.0 and llama.cpp v1.2.0.
 - [All metrics](2026-12-29-release-0.3.0.md): the measured values of the three engines.
@@ -15,6 +15,9 @@ The bad results:
 - On CUDA and Vulkan, llama.cpp had faster prompts and replies in most results with prompts of 1,378 tokens or more.
 - On Vulkan with the longest prompts (4,240 and 4,604 tokens), the first token came later than with llama.cpp: `qwen4` + MTP 🔴 +66%, `gpt` 🔴 +70%.
 - On Vulkan, 6 of the 9 llama.cpp runs of `qwen4` without drafts failed, so the 4,604-token prompt has no comparison.
+- On Metal, one regression against 0.2.0: the `qwen4` + MTP prompt of 1,404 tokens is 🔴 -8%.
+- On Metal, llama.cpp was faster on `gpt` without drafts: prompts 🔴 -17% and -22%, replies 🔴 -13% and -16%.
+- On Metal, `flash` has no comparison with llama.cpp: its runs were stopped because they used more than 8 GB of swap.
 
 ## Release 0.2.0
 

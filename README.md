@@ -44,7 +44,7 @@ These scripted results are from the [2026-12-25 Windows laptop report](docs/refe
 
 ### CPU Release Benchmarks (`v0.3.0` vs `llama.cpp v1.2.0`; AWS Graviton3)
 
-These release comparisons were measured on AWS Graviton3 machines with local NVMe—not on the Dell laptop in the demo videos. The 8 GB and 16 GB figures below are Graviton3 CPU results ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md), [8 GB summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu)):
+These release comparisons were measured on AWS Graviton3 machines with local NVMe; the 8 GB and 16 GB figures below are Graviton3 CPU results ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md), [8 GB summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu)):
 
 | Machine | Model | Scenario | ThetaSpool | llama.cpp | Speedup |
 |---|---|---|---:|---:|---:|

@@ -1,111 +1,213 @@
 # ThetaSpool
 
 [![CI](https://github.com/thetaplex/thetaspool/actions/workflows/ci.yml/badge.svg)](https://github.com/thetaplex/thetaspool/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/thetaplex/thetaspool)](https://github.com/thetaplex/thetaspool/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](#license)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-informational)](#install)
 
-ThetaSpool runs large Mixture-of-Experts language models on an ordinary CPU,
-even when the model is bigger than the RAM. **No GPU needed.** It keeps the
-dense trunk of the model in memory and streams the routed experts each token
-needs from the SSD, through its own expert cache. One Rust codebase runs on
-macOS, Linux and Windows, and can also use Metal, CUDA and Vulkan GPUs.
+**Run 20B–177B Mixture-of-Experts models on an ordinary 8–32 GB laptop—no GPU required.**
 
-## Why
+ThetaSpool is a from-scratch **Rust** inference engine (not a `llama.cpp` wrapper) built for sparse Mixture-of-Experts (MoE) GGUF models that are larger than your RAM. It locks the dense trunk in memory and streams only the active experts each token needs off your NVMe SSD through a fixed-budget expert cache.
 
-A model such as Qwen4-35B-A3B stores about 33 GB at 4 bits but touches only
-about 3 B parameters per token. With mmap, the OS pages weights in and out but
-does not know which ones are experts. ThetaSpool instead:
+One binary runs on **macOS, Linux, and Windows** (CPU, Metal, CUDA, and Vulkan) and serves both **OpenAI** (`/v1/chat/completions`) and **Anthropic** (`/v1/messages`) APIs with tool calling and prompt-state caching—ready for **Claude Code** and local coding agents.
 
-- reads only the experts that a token uses,
-- keeps the most recently used experts in a cache with a fixed byte budget,
-- on the CPU, locks the trunk in memory, so the OS does not evict it.
+---
 
-Speed against llama.cpp:
+## See It Running on a 16 GB Windows Laptop (No GPU)
 
-- [0.3.0 release benchmark](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md)
-  (Qwen4-35B-A3B without drafts, 16 GB Graviton3 CPU, llama.cpp v1.2.0):
-  ThetaSpool read prompts of 1,404 and 4,604 tokens 2.5 and 2.6 times as fast. Its replies
-  were 30% and 44% faster. From a cold start, the first token came 40% sooner.
-- On an 8 GB machine, an earlier measurement (2026-12-10) showed
-  [replies 2.6 times as fast](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu).
-- On an NVIDIA T4, llama.cpp was faster in most Qwen4 and gpt-oss speed results.
+Recorded on an ordinary **Dell Latitude 7430** (Intel Core i7-1265U, 16 GB RAM, NVMe SSD, Windows 11, CPU only):
+
+### 1. 120 GB `Qwen3.8-Flash-Next` (177B) on 16 GB RAM
+
+https://github.com/user-attachments/assets/5bc603eb-9d8a-4836-8989-7f9c8185a36f
+
+### 2. 12.1 GB `gpt-oss-20b` on 16 GB RAM
+
+https://github.com/user-attachments/assets/f004cd5f-0662-420c-a7cc-a2590fa0c281
+
+---
+
+## Benchmarks
+
+![ThetaSpool vs llama.cpp CPU Speed](docs/assets/benchmark-cpu.svg)
+
+### Real Laptop: Dell Latitude 7430 (16 GB RAM, Intel i7-1265U, Windows 11, CPU only)
+
+Cold OS page cache before every run, `ThetaSpool --cpu` vs `llama.cpp b13683 --no-repack` on the same GGUF files ([full report](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md)):
+
+| Model (on disk) | Prompt | Prompt speed (ThetaSpool / llama.cpp) | Reply speed (ThetaSpool / llama.cpp) | Total wall time |
+|---|---:|---:|---:|---:|
+| **Qwen3.8-Flash-Next** (119.6 GB) | 40 tok | **5.5** / 1.6 tok/s (3.4×) | **3.1** / 2.2 tok/s (1.4×) | **34 s** vs 62 s |
+| **Qwen3.8-Flash-Next** (119.6 GB) | 2,399 tok | **9.2** / 5.7 tok/s (1.6×) | **2.5** / 0.9 tok/s (**2.8×**) | **292 s** vs 502 s |
+| **Qwen4-35B-A3B** (32.9 GB) | 484 tok | **30.8** / 23.0 tok/s (1.3×) | **7.8** / 7.1 tok/s | **29 s** vs 35 s |
+| **gpt-oss-20b** (12.1 GB) | 2,383 tok | **38.6** / 25.7 tok/s (1.5×) | **10.4** / 10.1 tok/s | **70 s** vs 103 s |
+
+### CPU Release Benchmarks (`v0.3.0` vs `llama.cpp v1.2.0`)
+
+Measured on real 8 GB and 16 GB Graviton3 machines with local NVMe ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md), [8 GB summary](docs/reference/benchmarks/summary.md#against-llamacpp-on-the-cpu)):
+
+| Machine | Model | Scenario | ThetaSpool | llama.cpp | Speedup |
+|---|---|---|---:|---:|---:|
+| **8 GB CPU** | Qwen4-35B-A3B (32.9 GB) | Defaults | **4.2 tok/s** | OOM / repack fails | Runs out of the box |
+| **8 GB CPU** | Qwen4-35B-A3B (32.9 GB) | Reply (`--repack 0`) | **4.2 tok/s** | 1.6 tok/s | **2.6×** |
+| **16 GB CPU** | Qwen4-35B-A3B (32.9 GB) | 4,604-tok prompt | **41.1 tok/s** | 15.5 tok/s | **2.6×** |
+| **16 GB CPU** | Qwen4-35B-A3B (32.9 GB) | Reply (no drafts / + MTP) | **11.2 / 10.8 tok/s** | 7.8 / 5.9 tok/s | **+44% / +83%** |
+| **16 GB CPU** | gpt-oss-20b + EAGLE-3 | 4,240-tok reply | **21.1 tok/s** | 8.5 tok/s | **2.5×** |
+| **16 GB CPU** | Qwen3.8-Flash-Next (119.6 GB) | Cold start TTFT | **26.6 s** | 158.2 s | **5.9× faster** |
+
+> **Honest caveat:** On an NVIDIA Tesla T4 (CUDA), `llama.cpp` is currently faster in most warm speed runs, though ThetaSpool starts 61–84% faster from a cold cache. Every measured number—including regressions—is published in [docs/reference/benchmarks/](docs/reference/benchmarks/).
+
+---
+
+## How It Works
+
+![How ThetaSpool Streams Sparse Experts Off SSD](docs/assets/architecture.svg)
+
+A model like `Qwen4-35B-A3B` takes 32.9 GB on disk at 4 bits, yet touches only ~3 B parameters per token (8 of 256 routed experts per layer). Ordinary `mmap` lets the OS page weights in and out blindly—often evicting the dense layers every token needs. ThetaSpool instead:
+
+- **Locks the dense trunk** (~3.3 GB for Qwen4) via `mlock()` or a private copy, so the OS never evicts attention, DeltaNet, or shared experts.
+- **Streams only missed experts** (~1.77 MB each) through an explicit byte-budgeted cache with async I/O and read-ahead.
+- **Uses sweep eviction on prompts** ([ADR 18](docs/adr/0018-prompt-passes-and-sweep-eviction.md)) so one-off experts loaded during a long prompt are evicted before the hot experts needed for your reply.
+- **Pins everything automatically when it fits**—on a 32 GB+ machine where all experts fit in RAM, nothing streams from disk.
+
+Read the full deep dive in [How ThetaSpool works](docs/explanation/design.md) or browse all 50 [Architecture Decision Records](docs/adr/).
+
+---
 
 ## Install
 
-macOS and Linux (Homebrew):
+**macOS and Linux (Homebrew):**
 
 ```bash
 brew install thetaplex/tap/thetaspool
 ```
 
-macOS and Linux (shell script):
+**macOS and Linux (shell script):**
 
 ```bash
 curl -fsSL https://github.com/thetaplex/thetaspool/releases/latest/download/install.sh | sh
 ```
 
-Windows (PowerShell):
+**Windows (PowerShell):**
 
 ```powershell
 irm https://github.com/thetaplex/thetaspool/releases/latest/download/install.ps1 | iex
 ```
 
-Or [build from source](CONTRIBUTING.md#build-from-source).
+Or [build from source](CONTRIBUTING.md#build-from-source) with Cargo (Rust 1.98+). Every release archive includes a GitHub build provenance attestation (`gh attestation verify`).
+
+---
 
 ## Quickstart
 
-`qwen4` (32.9 GB) gives the best answers; `gpt` (gpt-oss-20b, 12.1 GB) is the
-smaller choice.
+Pick a model for your disk and RAM—`gpt` (12.1 GB) or `gemma4` (14.4 GB) download fastest; `qwen4` (32.9 GB) gives the strongest answers; `flash` (119.6 GB) is the 177B giant:
 
 ```bash
-# Download the model
-thetaspool pull qwen4
+# 1. Download a model (add --mtp for speculative drafting on qwen4, flash, or gpt)
+thetaspool pull gpt
 
-# Ask it something
-thetaspool run qwen4 -p "Explain SSD wear levelling in two sentences."
-
-# Install and start the background OpenAI-compatible server on http://127.0.0.1:8080/v1
-thetaspool service install qwen4
-
-# Send a request, when the server has started
-curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
+# 2. Ask it something
+thetaspool run gpt -p "Explain SSD wear levelling in two sentences."
 ```
 
-ThetaSpool picks a GPU or the CPU at start, and `--cpu` forces the CPU. See
-[GPU or CPU](docs/how-to/run-and-serve.md#gpu-or-cpu) and
-[memory settings](docs/how-to/run-and-serve.md#choose-memory-settings).
+ThetaSpool picks Metal, CUDA, Vulkan, or CPU automatically at startup (`--cpu` forces CPU). See [GPU or CPU](docs/how-to/run-and-serve.md#gpu-or-cpu) and [memory settings](docs/how-to/run-and-serve.md#choose-memory-settings).
 
-## Models
+---
 
-All models are text only.
+## Use With Claude Code & Coding Agents
 
-| Model | Short name | Download | Runs on |
+ThetaSpool runs as a per-user background service (no root/admin required) exposing both **OpenAI** (`/v1/chat/completions`) and **Anthropic Messages** (`/v1/messages`) endpoints, complete with tool calling and multi-turn prompt-state caching:
+
+```bash
+# Install and start the local server on http://127.0.0.1:8080
+thetaspool service install qwen4
+```
+
+**Connect Claude Code (Anthropic Messages API):**
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=unused claude
+```
+
+**Connect OpenAI-compatible agents (Cline, Roo, OpenCode, Pi, SDKs):**
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+export OPENAI_API_KEY=unused
+```
+
+**Or test with `curl`:**
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"off"}'
+```
+
+See [Run a model and serve an agent](docs/how-to/run-and-serve.md#serve-an-agent) for 8 GB / 16 GB agent tuning tips (`--budget-gb`, `--states 1`, `reasoning_effort`).
+
+---
+
+## Supported Models
+
+All models are text-only standard GGUF files. Add your own compatible GGUF in `~/.thetaspool/config.yaml` ([guide](docs/how-to/run-and-serve.md#add-your-own-model)).
+
+| Model | Short name | Size | Runs on | Speculative drafts (`--mtp`) |
+|---|---|---:|---|---|
+| **Qwen4-35B-A3B** | `qwen4` | 32.9 GB | CPU, Metal, CUDA, Vulkan | MTP (2.0 GB) |
+| **Qwen3.8-Flash-Next** (177B) | `flash` | 119.6 GB | CPU, Metal, CUDA | MTP (2.2 GB) |
+| **gpt-oss-20b** | `gpt` | 12.1 GB | CPU, Metal, CUDA, Vulkan | EAGLE-3 (0.9 GB, CPU & Metal) |
+| **Gemma 4 26B A4B** | `gemma4` | 14.4 GB | CPU, Metal, Vulkan | — |
+| **Inkling 2 Mini** | `inkling` | 18.7 GB | CPU, Vulkan | — |
+
+---
+
+## How ThetaSpool Compares
+
+| Feature | ThetaSpool | `llama.cpp --mmap` | Mac-only MLX SSD streamers |
 |---|---|---|---|
-| Qwen4-35B-A3B | `qwen4` | 32.9 GB | CPU, Metal, CUDA, Vulkan |
-| Qwen3.8-Flash-Next | `flash` | 119.6 GB | CPU, Metal, CUDA |
-| gpt-oss-20b | `gpt` | 12.1 GB | CPU, Metal, CUDA, Vulkan |
-| Gemma 4 26B A4B | `gemma4` | 14.4 GB | CPU, Metal, Vulkan |
-| Inkling 2 Mini | `inkling` | 18.7 GB | CPU, Vulkan |
+| **Platforms** | macOS, Linux, Windows | macOS, Linux, Windows | macOS (Apple Silicon) only |
+| **Backends** | CPU, Metal, CUDA, Vulkan | CPU, Metal, CUDA, Vulkan | Metal (MLX) only |
+| **Expert-aware SSD cache** | Built-in byte-budgeted cache + sweep eviction | OS page cache (`mmap`) | Built-in |
+| **Dense trunk locking** | Automatic (`mlock` / private copy) | Manual (`--mlock` locks whole file) | Varies |
+| **8 GB laptop defaults** | Auto-sizes budget, avoids OOM | Default repack OOMs on 33 GB MoE | Mac 16 GB+ typical |
+| **Anthropic + OpenAI API** | Both built in (`/v1/messages` + `/v1/chat/completions`) | OpenAI + Anthropic | Varies |
+| **Model format** | Standard GGUF | Standard GGUF | MLX weights |
 
-See the run guide for [file details and draft files](docs/how-to/run-and-serve.md#get-a-model)
-and to [add your own model](docs/how-to/run-and-serve.md#add-your-own-model).
+---
+
+## FAQ
+
+**Will streaming experts wear out my SSD?**
+No. SSD endurance (TBW — *Terabytes Written*) is consumed by **writes and erase cycles**, not reads. ThetaSpool only **reads** the model file. The main risk of SSD wear when running oversized models is *OS swap writes*—which is why ThetaSpool enforces a fixed byte budget and locks the dense trunk in RAM instead of letting your OS thrash swap.
+
+**Why build an inference engine from scratch in Rust instead of patching `llama.cpp`?**
+Expert-aware scheduling touches every layer of the stack: file I/O (`O_DIRECT` / `F_NOCACHE` / unmapping on Windows so reads run in parallel), prompt batching grouped by expert, sweep eviction between prompt and decode, and a custom thread team for short 1-token passes. Owning the full engine in one dependency-free Rust codebase made all of those clean to test across macOS, Linux, and Windows.
+
+**What happens if the model fits in my RAM?**
+ThetaSpool checks free memory at startup. When all experts fit, it loads and pins them in RAM/VRAM (`all experts in RAM`) and performs zero SSD streaming.
+
+**How can I share results from my machine?**
+Run `thetaspool run <model> -p "Explain SSD wear levelling in two sentences."` (or `thetaspool bench-io <model>`) and submit your numbers using the [Hardware Benchmark issue template](.github/ISSUE_TEMPLATE/hardware_benchmark.md).
+
+---
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `thetaspool pull <name>` | Download a model |
-| `thetaspool list` | List the short names and local models |
-| `thetaspool run <model>` | Generate text |
-| `thetaspool serve <model>` | Start the API server |
-| `thetaspool service <command>` | Run the server in the background |
+| `thetaspool pull <name>` | Download a model (add `--mtp` for draft weights) |
+| `thetaspool list` | List short names and local models |
+| `thetaspool run <model>` | Generate text from the CLI |
+| `thetaspool serve <model>` | Start the OpenAI + Anthropic API server |
+| `thetaspool service <command>` | Install/manage the per-user background service |
+| `thetaspool bench-io <model>` | Measure SSD expert streaming throughput |
 
-The [CLI reference](docs/reference/cli.md) has every option and the other
-commands, such as `bench-io` and `inspect`.
+See the [CLI reference](docs/reference/cli.md) for every flag and subcommand (`perplexity`, `inspect`, `tokenize`).
 
 ## Status
 
-Early: options and names can still change before 1.0. See the
-[changelog](CHANGELOG.md).
+Early (`0.3.x`): options and names can still change before `1.0`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
 
@@ -114,7 +216,7 @@ Early: options and names can still change before 1.0. See the
 - [Benchmark ThetaSpool](docs/how-to/benchmark.md)
 - [Benchmark results](docs/reference/benchmarks/), with commands and hardware
 - [CLI reference](docs/reference/cli.md)
-- [Architecture decisions](docs/adr/)
+- [Architecture decisions](docs/adr/) (50 ADRs)
 - [Contributing](CONTRIBUTING.md)
 
 ## License

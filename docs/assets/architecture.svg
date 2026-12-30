@@ -1,0 +1,135 @@
+<svg width="1200" height="440" viewBox="0 0 1200 440" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#151b23"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f59e0b"/>
+      <stop offset="0.55" stop-color="#f97316"/>
+      <stop offset="1" stop-color="#ef4444"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="440" rx="12" fill="url(#bg)"/>
+  <rect width="8" height="440" rx="4" fill="url(#accent)"/>
+
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <text x="44" y="48" font-size="26" font-weight="700" fill="#f0f6fc" letter-spacing="-0.4">How ThetaSpool Streams Sparse Experts Off SSD</text>
+    <text x="44" y="74" font-size="15" fill="#9aa4af">Example: Qwen4-35B-A3B (32.9 GB on disk, 256 experts/layer, only 8 active per token)</text>
+
+    <!-- Column 1: SSD -->
+    <rect x="44" y="102" width="320" height="292" rx="10" fill="#161d26" stroke="#263241" stroke-width="1.2"/>
+    <text x="64" y="132" font-size="13" font-weight="700" fill="#9aa4af" letter-spacing="0.8">1. NVMe SSD (GGUF FILE)</text>
+    <text x="64" y="156" font-size="18" font-weight="700" fill="#f0f6fc">33–120 GB Model Weights</text>
+
+    <!-- Mini expert grid inside SSD box -->
+    <rect x="64" y="174" width="280" height="106" rx="6" fill="#0f151d" stroke="#263241" stroke-width="1"/>
+    <text x="76" y="195" font-size="12" font-weight="600" fill="#9aa4af">Stacked routed experts (18.1 GB)</text>
+    <rect x="76.0" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="97.5" y="206" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="119.0" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="140.5" y="206" width="17" height="14" rx="2.5" fill="#f97316"/>
+    <rect x="162.0" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="183.5" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="205.0" y="206" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="226.5" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="248.0" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="269.5" y="206" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="291.0" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="312.5" y="206" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="76.0" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="97.5" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="119.0" y="228" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="140.5" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="162.0" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="183.5" y="228" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="205.0" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="226.5" y="228" width="17" height="14" rx="2.5" fill="#f97316"/>
+    <rect x="248.0" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="269.5" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="291.0" y="228" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="312.5" y="228" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="76.0" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="97.5" y="250" width="17" height="14" rx="2.5" fill="#f97316"/>
+    <rect x="119.0" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="140.5" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="162.0" y="250" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="183.5" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="205.0" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="226.5" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="248.0" y="250" width="17" height="14" rx="2.5" fill="#663a15"/>
+    <rect x="269.5" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+    <rect x="291.0" y="250" width="17" height="14" rx="2.5" fill="#f97316"/>
+    <rect x="312.5" y="250" width="17" height="14" rx="2.5" fill="#24303d"/>
+
+    <text x="64" y="304" font-size="13" fill="#e6edf3">• Reads only missed experts (~1.77 MB)</text>
+    <text x="64" y="326" font-size="13" fill="#e6edf3">• Async I/O pool + read-ahead</text>
+    <text x="64" y="348" font-size="13" fill="#9aa4af">• Mapped page cache or direct I/O</text>
+    <text x="64" y="370" font-size="12" fill="#6e7b8b">  (O_DIRECT / F_NOCACHE / NO_BUFFERING)</text>
+
+    <!-- Arrow 1 -> 2 -->
+    <line x1="368" y1="226" x2="418" y2="226" stroke="#f97316" stroke-width="2.5"/>
+    <polygon points="416,219 428,226 416,233" fill="#f97316"/>
+    <text x="396" y="214" text-anchor="middle" font-size="11" font-weight="700" fill="#f59e0b">misses</text>
+    <text x="396" y="245" text-anchor="middle" font-size="11" fill="#9aa4af">only</text>
+
+    <!-- Column 2: RAM / VRAM -->
+    <rect x="432" y="102" width="356" height="292" rx="10" fill="#161d26" stroke="#f97316" stroke-width="1.5"/>
+    <text x="452" y="132" font-size="13" font-weight="700" fill="#f59e0b" letter-spacing="0.8">2. RAM / VRAM (FIXED BYTE BUDGET)</text>
+    <text x="452" y="156" font-size="18" font-weight="700" fill="#f0f6fc">Never Thrashing, Never OOM</text>
+
+    <!-- Sub-box A: Locked Trunk -->
+    <rect x="452" y="174" width="316" height="84" rx="7" fill="#1b2430" stroke="#58a6ff" stroke-width="1.2"/>
+    <text x="466" y="196" font-size="14" font-weight="700" fill="#58a6ff">Locked Dense Trunk (~3.3 GB)</text>
+    <text x="466" y="216" font-size="12.5" fill="#e6edf3">Attention, DeltaNet, shared experts, output head</text>
+    <text x="466" y="236" font-size="12" fill="#9aa4af">mlock() or private copy — OS cannot evict it</text>
+
+    <!-- Sub-box B: Expert Cache -->
+    <rect x="452" y="272" width="316" height="104" rx="7" fill="#231c17" stroke="#f97316" stroke-width="1.2"/>
+    <text x="466" y="294" font-size="14" font-weight="700" fill="#f59e0b">Byte-Budgeted Expert Cache</text>
+    <text x="466" y="314" font-size="12.5" fill="#e6edf3">Hot routed experts stay resident in RAM/VRAM</text>
+    <text x="466" y="334" font-size="12" fill="#9aa4af">Sweep eviction drops low-reuse prompt experts</text>
+    <text x="466" y="354" font-size="12" fill="#9aa4af">Auto-pins all experts if the full model fits</text>
+
+    <!-- Arrow 2 -> 3 -->
+    <line x1="792" y1="226" x2="842" y2="226" stroke="#58a6ff" stroke-width="2.5"/>
+    <polygon points="840,219 852,226 840,233" fill="#58a6ff"/>
+    <text x="820" y="214" text-anchor="middle" font-size="11" font-weight="700" fill="#58a6ff">active</text>
+    <text x="820" y="245" text-anchor="middle" font-size="11" fill="#9aa4af">weights</text>
+
+    <!-- Column 3: Compute + API -->
+    <rect x="856" y="102" width="300" height="292" rx="10" fill="#161d26" stroke="#263241" stroke-width="1.2"/>
+    <text x="876" y="132" font-size="13" font-weight="700" fill="#9aa4af" letter-spacing="0.8">3. ONE RUST ENGINE</text>
+    <text x="876" y="156" font-size="18" font-weight="700" fill="#f0f6fc">Compute &amp; Agent API</text>
+
+    <!-- Backends -->
+    <rect x="876" y="174" width="260" height="92" rx="7" fill="#0f151d" stroke="#263241" stroke-width="1"/>
+    <text x="890" y="196" font-size="13" font-weight="700" fill="#e6edf3">Backends (auto-selected)</text>
+    <rect x="890" y="208" width="52" height="22" rx="4" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="916" y="223" text-anchor="middle" font-size="11.5" font-weight="700" fill="#f59e0b">CPU</text>
+    <rect x="950" y="208" width="56" height="22" rx="4" fill="#182536" stroke="#58a6ff" stroke-width="1"/>
+    <text x="978" y="223" text-anchor="middle" font-size="11.5" font-weight="600" fill="#58a6ff">Metal</text>
+    <rect x="1014" y="208" width="54" height="22" rx="4" fill="#182536" stroke="#58a6ff" stroke-width="1"/>
+    <text x="1041" y="223" text-anchor="middle" font-size="11.5" font-weight="600" fill="#58a6ff">CUDA</text>
+    <rect x="1076" y="208" width="54" height="22" rx="4" fill="#182536" stroke="#58a6ff" stroke-width="1"/>
+    <text x="1103" y="223" text-anchor="middle" font-size="11.5" font-weight="600" fill="#58a6ff">Vulkan</text>
+    <text x="890" y="252" font-size="11.5" fill="#9aa4af">+ MTP / EAGLE-3 speculative drafts</text>
+
+    <!-- Serving -->
+    <rect x="876" y="280" width="260" height="96" rx="7" fill="#0f151d" stroke="#263241" stroke-width="1"/>
+    <text x="890" y="302" font-size="13" font-weight="700" fill="#3fb950">OpenAI &amp; Anthropic APIs</text>
+    <text x="890" y="322" font-size="12" fill="#e6edf3">POST /v1/chat/completions</text>
+    <text x="890" y="340" font-size="12" fill="#e6edf3">POST /v1/messages (Claude Code)</text>
+    <text x="890" y="360" font-size="11.5" fill="#9aa4af">Tool calling • Prompt-state cache</text>
+
+    <!-- Footer -->
+    <text x="44" y="422" font-size="12.5" fill="#6e7b8b">macOS • Linux • Windows — zero C++ runtime dependencies, standard GGUF files (docs/explanation/design.md)</text>
+  </g>
+</svg>

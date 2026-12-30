@@ -1,0 +1,116 @@
+<svg width="1200" height="690" viewBox="0 0 1200 690" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#151b23"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f59e0b"/>
+      <stop offset="0.55" stop-color="#f97316"/>
+      <stop offset="1" stop-color="#ef4444"/>
+    </linearGradient>
+    <linearGradient id="barTs" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#f97316"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="690" rx="12" fill="url(#bg)"/>
+  <rect width="8" height="690" rx="4" fill="url(#accent)"/>
+
+  <!-- Header -->
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <text x="44" y="54" font-size="30" font-weight="700" fill="#f0f6fc" letter-spacing="-0.5">CPU Speed: ThetaSpool vs llama.cpp (Higher is better)</text>
+    <text x="44" y="82" font-size="16" fill="#9aa4af">Same GGUF files, same prompts, no GPU. Measured on real 8 GB and 16 GB machines.</text>
+
+    <!-- Legend -->
+    <rect x="868" y="34" width="16" height="16" rx="3" fill="url(#barTs)"/>
+    <text x="892" y="48" font-size="15" font-weight="600" fill="#e6edf3">ThetaSpool</text>
+    <rect x="1008" y="34" width="16" height="16" rx="3" fill="#3b4a5a"/>
+    <text x="1032" y="48" font-size="15" fill="#9aa4af">llama.cpp</text>
+  </g>
+
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <rect x="44" y="108" width="548" height="252" rx="10" fill="#161d26" stroke="#263241" stroke-width="1"/>
+    <text x="64" y="140" font-size="18" font-weight="700" fill="#f0f6fc">120 GB Model on 16 GB Windows Laptop</text>
+    <text x="64" y="161" font-size="13" fill="#9aa4af">Qwen3.8-Flash-Next (177B, Q4_K_M) • Dell Latitude 7430, i7-1265U, Win 11</text>
+    <text x="64" y="186" font-size="13" font-weight="600" fill="#e6edf3">Prompt speed (2,399 tokens)</text>
+    <rect x="504" y="172" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="538" y="187" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">1.6×</text>
+    <rect x="64" y="194" width="309.3" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="381.3" y="207" font-size="13" font-weight="700" fill="#f0f6fc">9.2 tok/s</text>
+    <rect x="64" y="214" width="191.6" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="263.6" y="226" font-size="12" fill="#9aa4af">5.7 tok/s</text>
+    <text x="64" y="248" font-size="13" font-weight="600" fill="#e6edf3">Reply speed (2,399-tok prompt)</text>
+    <rect x="504" y="234" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="538" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">2.8×</text>
+    <rect x="64" y="256" width="84.0" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="156.0" y="269" font-size="13" font-weight="700" fill="#f0f6fc">2.5 tok/s</text>
+    <rect x="64" y="276" width="30.3" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="102.3" y="288" font-size="12" fill="#9aa4af">0.9 tok/s</text>
+    <text x="64" y="344" font-size="12" fill="#6e7b8b">Total wall time: 292 s vs 502 s (llama.cpp b13683 --no-repack). 2026-12-25.</text>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <rect x="612" y="108" width="544" height="252" rx="10" fill="#161d26" stroke="#263241" stroke-width="1"/>
+    <text x="632" y="140" font-size="18" font-weight="700" fill="#f0f6fc">33 GB Model on 8 GB RAM</text>
+    <text x="632" y="161" font-size="13" fill="#9aa4af">Qwen4-35B-A3B (Q4_K_M) • 8 GB Graviton3 CPU, 4 vCPU, NVMe SSD</text>
+    <text x="632" y="186" font-size="13" font-weight="600" fill="#e6edf3">Reply speed (restart, vs --repack 0)</text>
+    <rect x="1068" y="172" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="1102" y="187" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">2.6×</text>
+    <rect x="632" y="194" width="305.4" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="945.4" y="207" font-size="13" font-weight="700" fill="#f0f6fc">4.2 tok/s</text>
+    <rect x="632" y="214" width="116.3" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="756.3" y="226" font-size="12" fill="#9aa4af">1.6 tok/s (--repack 0)</text>
+    <text x="632" y="248" font-size="13" font-weight="600" fill="#e6edf3">Cold reply (vs --repack 0)</text>
+    <rect x="1068" y="234" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="1102" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">2.4×</text>
+    <rect x="632" y="256" width="239.9" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="879.9" y="269" font-size="13" font-weight="700" fill="#f0f6fc">3.3 tok/s</text>
+    <rect x="632" y="276" width="101.8" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="741.8" y="288" font-size="12" fill="#9aa4af">1.4 tok/s (--repack 0)</text>
+    <text x="632" y="344" font-size="12" fill="#6e7b8b">llama.cpp default fails on 8 GB (CPU_REPACK OOM). ThetaSpool runs with defaults.</text>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <rect x="44" y="380" width="548" height="252" rx="10" fill="#161d26" stroke="#263241" stroke-width="1"/>
+    <text x="64" y="412" font-size="18" font-weight="700" fill="#f0f6fc">33 GB Qwen4-35B-A3B on 16 GB CPU (v0.3.0)</text>
+    <text x="64" y="433" font-size="13" fill="#9aa4af">4,604-token prompt, partly cached • 16 GB Graviton3, 8 vCPU, vs llama.cpp v1.2.0</text>
+    <text x="64" y="458" font-size="13" font-weight="600" fill="#e6edf3">Prompt processing</text>
+    <rect x="504" y="444" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="538" y="459" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">2.6×</text>
+    <rect x="64" y="466" width="315.4" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="387.4" y="479" font-size="13" font-weight="700" fill="#f0f6fc">41.1 tok/s</text>
+    <rect x="64" y="486" width="118.9" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="190.9" y="498" font-size="12" fill="#9aa4af">15.5 tok/s</text>
+    <text x="64" y="520" font-size="13" font-weight="600" fill="#e6edf3">Reply speed (with MTP drafts)</text>
+    <rect x="504" y="506" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="538" y="521" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">1.8×</text>
+    <rect x="64" y="528" width="82.9" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="154.9" y="541" font-size="13" font-weight="700" fill="#f0f6fc">10.8 tok/s</text>
+    <rect x="64" y="548" width="45.3" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="117.3" y="560" font-size="12" fill="#9aa4af">5.9 tok/s</text>
+    <text x="64" y="616" font-size="12" fill="#6e7b8b">Without drafts: reply 11.2 vs 7.8 tok/s (+44%), TTFT 113 s vs 298 s (-62%).</text>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <rect x="612" y="380" width="544" height="252" rx="10" fill="#161d26" stroke="#263241" stroke-width="1"/>
+    <text x="632" y="412" font-size="18" font-weight="700" fill="#f0f6fc">12 GB gpt-oss-20b on 16 GB CPU (v0.3.0)</text>
+    <text x="632" y="433" font-size="13" fill="#9aa4af">4,240-token prompt, warm • 16 GB Graviton3, 8 vCPU, vs llama.cpp v1.2.0</text>
+    <text x="632" y="458" font-size="13" font-weight="600" fill="#e6edf3">Prompt processing (with EAGLE-3)</text>
+    <rect x="1068" y="444" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="1102" y="459" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">2.4×</text>
+    <rect x="632" y="466" width="312.5" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="952.5" y="479" font-size="13" font-weight="700" fill="#f0f6fc">58.2 tok/s</text>
+    <rect x="632" y="486" width="131.0" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="771.0" y="498" font-size="12" fill="#9aa4af">24.4 tok/s</text>
+    <text x="632" y="520" font-size="13" font-weight="600" fill="#e6edf3">Reply speed (with EAGLE-3)</text>
+    <rect x="1068" y="506" width="68" height="22" rx="11" fill="#2b1e14" stroke="#f97316" stroke-width="1"/>
+    <text x="1102" y="521" text-anchor="middle" font-size="12" font-weight="700" fill="#f59e0b">2.5×</text>
+    <rect x="632" y="528" width="113.3" height="16" rx="4" fill="url(#barTs)"/>
+    <text x="753.3" y="541" font-size="13" font-weight="700" fill="#f0f6fc">21.1 tok/s</text>
+    <rect x="632" y="548" width="45.6" height="14" rx="4" fill="#3b4a5a"/>
+    <text x="685.6" y="560" font-size="12" fill="#9aa4af">8.5 tok/s</text>
+    <text x="632" y="616" font-size="12" fill="#6e7b8b">Cold start TTFT on 120 GB flash: -83% vs llama.cpp. Note: llama.cpp is faster on CUDA T4.</text>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+    <text x="44" y="664" font-size="13" fill="#6e7b8b">Source: docs/reference/benchmarks/ (2026-12-10, 2026-12-25, 2026-12-29 v0.3.0 release benchmarks). Reproducible commands included.</text>
+  </g>
+</svg>

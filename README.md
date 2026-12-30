@@ -31,17 +31,6 @@ https://github.com/user-attachments/assets/f004cd5f-0662-420c-a7cc-a2590fa0c281
 
 ![ThetaSpool vs llama.cpp CPU Speed](docs/assets/benchmark-cpu.svg)
 
-### Separate Windows CPU Benchmark (Not the Dell Demo Videos)
-
-These scripted results are from the [2026-12-25 Windows laptop report](docs/reference/benchmarks/2026-12-25-windows-laptop-cpu.md), not measurements from the Dell demo videos. The report identifies an Intel Core i7-1265U, 15.4 GB RAM, NVMe SSD, and Windows 11; it does not identify the laptop model. It compares `ThetaSpool --cpu` with `llama.cpp b13683 --no-repack` after dropping the model files from the OS cache. The 2,399-token Qwen3.8-Flash-Next row is one paired run; see the report for setup and caveats.
-
-| Model (on disk) | Prompt | Prompt speed (ThetaSpool / llama.cpp) | Reply speed (ThetaSpool / llama.cpp) | Total wall time |
-|---|---:|---:|---:|---:|
-| **Qwen3.8-Flash-Next** (119.6 GB) | 40 tok | **5.5** / 1.6 tok/s (3.4×) | **3.1** / 2.2 tok/s (1.4×) | **34 s** vs 62 s |
-| **Qwen3.8-Flash-Next** (119.6 GB) | 2,399 tok | **9.2** / 5.7 tok/s (1.6×) | **2.5** / 0.9 tok/s (**2.8×**) | **292 s** vs 502 s |
-| **Qwen4-35B-A3B** (32.9 GB) | 484 tok | **30.8** / 23.0 tok/s (1.3×) | **7.8** / 7.1 tok/s | **29 s** vs 35 s |
-| **gpt-oss-20b** (12.1 GB) | 2,383 tok | **38.6** / 25.7 tok/s (1.5×) | **10.4** / 10.1 tok/s | **70 s** vs 103 s |
-
 ### CPU Release Benchmarks: `v0.3.0` vs `v0.2.0` (16 GB AWS Graviton3)
 
 Release-to-release changes below are from the same 16 GB AWS Graviton3 CPU runs. The full report also compares `v0.3.0` with `llama.cpp v1.2.0`; selected results from that comparison follow ([v0.3.0 summary](docs/reference/benchmarks/2026-12-29-release-0.3.0-summary.md)).

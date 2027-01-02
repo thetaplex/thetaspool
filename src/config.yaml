@@ -9,6 +9,9 @@
 #             EAGLE-3 for gpt-oss. `pull <name> --mtp` gets it
 #   size_gb:  download size that `list` shows, without the draft model
 #             file (optional)
+# skills: a list of skills from ~/.agents/skills that `serve` gives to agents
+#   (optional), such as `skills: [implement, tdd]`. Run `thetaspool prime <model>`
+#   after you change it.
 models:
   qwen4:
     repo: ggml-org/Qwen4-35B-A3B-GGUF

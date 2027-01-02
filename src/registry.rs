@@ -23,6 +23,9 @@ pub struct Entry {
 #[serde(deny_unknown_fields)]
 struct Config {
     models: Models,
+    /// Skills `serve` gives to agents (ADR 54).
+    #[serde(default)]
+    skills: Vec<String>,
 }
 
 /// The `models` map as a list, in file order.
@@ -57,11 +60,20 @@ pub(crate) fn is_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Parse and check the text of a config file.
+/// Parse and check the text of a config file: the models.
 pub fn parse(yaml: &str) -> Result<Vec<Entry>, String> {
-    let Models(models) = serde_saphyr::from_str::<Config>(yaml)
-        .map_err(|e| e.to_string())?
-        .models;
+    Ok(parse_all(yaml)?.0)
+}
+
+/// The models and the skills.
+fn parse_all(yaml: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
+    let Config {
+        models: Models(models),
+        skills,
+    } = serde_saphyr::from_str(yaml).map_err(|e| e.to_string())?;
+    if let Some(s) = skills.iter().find(|s| !is_name(s)) {
+        return Err(format!("skill {s:?}: not a skill name"));
+    }
     for (i, e) in models.iter().enumerate() {
         let bad = |why: &str| Err(format!("model {:?}: {why}", e.name));
         if !is_name(&e.name) {
@@ -93,7 +105,7 @@ pub fn parse(yaml: &str) -> Result<Vec<Entry>, String> {
             return bad("`mtp` must be a .gguf file name or a path in the repo, without `..`");
         }
     }
-    Ok(models)
+    Ok((models, skills))
 }
 
 /// The shipped models.
@@ -112,7 +124,8 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn data_dir() -> Option<PathBuf> {
+/// `~/.thetaspool`.
+pub fn data_dir() -> Option<PathBuf> {
     env_path("HOME")
         .or_else(|| env_path("USERPROFILE"))
         .map(|h| h.join(".thetaspool"))
@@ -125,8 +138,17 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// The models of the config file, or the shipped ones when there is no file. Only reads.
 pub fn load() -> io::Result<Vec<Entry>> {
+    Ok(load_all()?.0)
+}
+
+/// The names of the config file's `skills`.
+pub fn skills() -> io::Result<Vec<String>> {
+    Ok(load_all()?.1)
+}
+
+fn load_all() -> io::Result<(Vec<Entry>, Vec<String>)> {
     let Some(path) = config_path() else {
-        return Ok(defaults());
+        return Ok((defaults(), vec![]));
     };
     let yaml = match std::fs::read_to_string(&path) {
         Ok(yaml) => yaml,
@@ -135,14 +157,14 @@ pub fn load() -> io::Result<Vec<Entry>> {
             if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
                 && path.symlink_metadata().is_err() =>
         {
-            return Ok(defaults());
+            return Ok((defaults(), vec![]));
         }
         Err(e) => {
             let msg = format!("cannot read {}: {e}", path.display());
             return Err(io::Error::new(e.kind(), msg));
         }
     };
-    parse(&yaml).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+    parse_all(&yaml).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
 }
 
 /// Write the shipped file, never over an existing one. The hard link makes the
@@ -208,6 +230,17 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_are_optional_names() {
+        assert_eq!(parse_all(DEFAULT).unwrap().1, [""; 0]);
+        let with = |s: &str| parse_all(&format!("skills: {s}\n{DEFAULT}"));
+        assert_eq!(
+            with("[implement, to-spec]").unwrap().1,
+            ["implement", "to-spec"]
+        );
+        assert!(with("[../x]").is_err() && with("[a/b]").is_err() && with("x").is_err());
+    }
 
     #[test]
     fn registry_quant_matches_readme_files_and_skips_mtp() {

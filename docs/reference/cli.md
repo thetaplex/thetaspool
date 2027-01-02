@@ -63,6 +63,21 @@ higher, with the finish reason `length`.
 
 Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--cpu`, `--direct-io`, `--no-lock`, `--mtp`, `--draft` as for `run`.
 
+## `thetaspool prime <model> [options] [-- agent options]`
+
+Read the config file's `skills` for a coding agent once, and keep the state in
+`~/.thetaspool/primed/<model>` for `serve`. No server may run on the port.
+[How to use it](../how-to/run-and-serve.md#start-pi-with-skills-already-read).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--agent NAME` | `pi` | The agent. Only `pi` is supported |
+| `--port P` | 8080 | The port in the agent's settings for this server |
+| `-- OPTIONS` | none | Options for the agent, such as `-e my-extension.ts`. Use the same ones later |
+
+It also takes the model options of `serve`. Pass `--cpu` and `--mtp` if you serve
+with them: a state fits only the same ones.
+
 ## `thetaspool bench-io <model> [options]`
 
 Load experts with uniformly random routing and no compute. Reports ms per token,
@@ -134,6 +149,10 @@ models:
 | `quant` | yes | Text in the file names of the quantization. Case does not matter |
 | `mtp` | no | Draft model file (MTP for Qwen4, EAGLE-3 for gpt-oss): a file name or a path in the repo, ending in `.gguf` |
 | `size_gb` | no | Download size that `list` shows, without the draft model file |
+
+`skills`, next to `models`, is optional: a list of skills from `~/.agents/skills`
+that `serve` gives to agents, such as `skills: [implement, tdd]`. Run
+[`thetaspool prime`](#thetaspool-prime-model-options----agent-options) after you change it.
 
 - A name and each half of `repo` use letters, digits, `.`, `_` and `-`. They do not start with `.` or `-`.
 - A typed name matches in any case. The folder uses the name as the file writes it.

@@ -144,6 +144,8 @@ impl<'a> Codec<'a> {
 /// The folder of state files, for one model as this process runs it.
 pub struct SavedStates {
     dir: PathBuf,
+    /// The folder of the one state that `prime` made for this model.
+    primed: PathBuf,
     /// What a state depends on besides its tokens.
     made_by: Vec<u32>,
 }
@@ -162,15 +164,33 @@ impl SavedStates {
             let t = t.unwrap_or_default().as_nanos();
             made_by += &format!("\n{} {} {t}", fs::canonicalize(p)?.display(), m.len());
         }
+        let name: String = model
+            .name()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
         Ok(Self {
+            primed: dir
+                .with_file_name("primed")
+                .join(name.trim_start_matches('.')),
             dir,
             made_by: made_by.bytes().map(u32::from).collect(),
         })
     }
 
-    fn path(&self, ids: &[u32]) -> PathBuf {
+    pub fn primed(&self) -> &Path {
+        &self.primed
+    }
+
+    fn path(&self, dir: &Path, ids: &[u32]) -> PathBuf {
         let h = mix(mix(0, as_bytes(&self.made_by)), as_bytes(ids));
-        self.dir.join(format!("{h:016x}.state"))
+        dir.join(format!("{h:016x}.state"))
     }
 
     fn walk(&self, c: &mut Codec, ids: &[u32], st: &mut State) -> io::Result<()> {
@@ -186,10 +206,16 @@ impl SavedStates {
 
     /// The state after `ids`, if a sound file holds it.
     pub fn load(&self, model: &Model, ids: &[u32]) -> Option<State> {
-        let path = self.path(ids);
-        // One that `prime` made stays for good: `prune` does not see it.
-        let primed = crate::registry::primed_dir(&self.dir).join(path.file_name()?);
-        let path = if primed.exists() { primed } else { path };
+        self.read(&self.dir, model, ids)
+    }
+
+    /// The same from what `prime` made.
+    pub fn load_primed(&self, model: &Model, ids: &[u32]) -> Option<State> {
+        self.read(&self.primed, model, ids)
+    }
+
+    fn read(&self, dir: &Path, model: &Model, ids: &[u32]) -> Option<State> {
+        let path = self.path(dir, ids);
         let file = File::options().read(true).write(true).open(&path).ok()?;
         let read = || {
             let left = file.metadata()?.len();
@@ -217,8 +243,19 @@ impl SavedStates {
     /// Write the state after `ids`. The file appears whole or not at all; the
     /// seal finds one that a power cut left incomplete.
     pub fn save(&self, ids: &[u32], st: &mut State) -> io::Result<()> {
-        private_dir(&self.dir)?;
-        let path = self.path(ids);
+        self.write(&self.dir, ids, st)?;
+        prune(&self.dir, KEEP)
+    }
+
+    /// Write the state that `prime` makes, in place of the model's last one.
+    pub fn save_primed(&self, ids: &[u32], st: &mut State) -> io::Result<()> {
+        self.write(&self.primed, ids, st)?;
+        prune(&self.primed, 1)
+    }
+
+    fn write(&self, dir: &Path, ids: &[u32], st: &mut State) -> io::Result<()> {
+        private_dir(dir)?;
+        let path = self.path(dir, ids);
         let tmp = path.with_extension("tmp");
         let written = private_file(&tmp).and_then(|f| {
             let mut w = BufWriter::new(f);
@@ -229,28 +266,28 @@ impl SavedStates {
         if done.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        done?;
-        self.prune()
+        done
     }
+}
 
-    fn prune(&self) -> io::Result<()> {
-        let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(&self.dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "state" || x == "tmp"))
-            .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
-            .collect();
-        files.sort();
-        let extra = files.len().saturating_sub(KEEP);
-        files[..extra]
-            .iter()
-            .try_for_each(|(_, p)| fs::remove_file(p))
-    }
+/// Delete all but the `keep` most recently used files.
+fn prune(dir: &Path, keep: usize) -> io::Result<()> {
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "state" || x == "tmp"))
+        .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    files.sort();
+    let extra = files.len().saturating_sub(keep);
+    files[..extra]
+        .iter()
+        .try_for_each(|(_, p)| fs::remove_file(p))
 }
 
 /// An agent's instructions can hold private text: only the user may read them.
 /// On Windows the user's profile folder already sees to that.
-pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+fn private_dir(dir: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

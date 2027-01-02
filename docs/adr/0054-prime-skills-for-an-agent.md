@@ -1,4 +1,4 @@
-# 54. Prime skills for an agent
+# 54. Skills for agents, read once
 
 Date: 2027-01-02
 
@@ -8,39 +8,45 @@ Accepted
 
 ## Context
 
-An agent reads a skill when it needs it, which takes one to four minutes each on
-a laptop CPU. `serve` saves the state after an agent's instructions (ADR 52), but
-skills are not in them, and it keeps only the four most recent states.
+An agent reads a skill when it needs it, which takes up to a few minutes on a
+laptop CPU, in every session. `serve` saves the state after an agent's
+instructions (ADR 52), but skills are not in them.
 
 ## Decision
 
-`thetaspool prime <model> --skills A,B --agent pi` is run once for a project.
-
-- It joins the full text of the skills, from the project's `.agents/skills` or
-  `~/.agents/skills`, into one file in `~/.thetaspool/primers`.
-- It starts a server, lets Pi send one request with that file in its system
-  prompt, and stops the server. So the saved tokens are exactly those Pi sends.
-- It moves the state to `~/.thetaspool/primed`. `serve` reads that folder, and
-  never writes to it or deletes from it.
-- It prints the command that starts Pi with the same file.
-- It uses only the Pi provider whose `baseUrl` is the local server, and passes it
-  by name, so the request cannot go to a cloud model.
+- `skills` in `~/.thetaspool/config.yaml` lists skills from `~/.agents/skills`.
+  `serve` puts their full text before the instructions of each request that has
+  tools. A request without tools, a plain chat, does not change.
+- `thetaspool prime <model>` is run once after the list changes. It reads the
+  skills and saves the state after them in `~/.thetaspool/primed/<model>/`. A
+  new state takes the place of the model's last one.
+- `serve` loads that state. It never makes, changes or deletes one.
+- To make the state, `prime` serves one request of the agent. Most templates put
+  the tools before the instructions, so only the agent can make the same tokens.
+- `prime` gives Pi the name of the local provider, so the request cannot go to a
+  cloud model.
 
 ## Alternatives considered
 
-- Prime inside `serve`. Each start would pay for it, or block the first user.
-- Build the prompt in ThetaSpool. Pi's prompt changes with its version, tools and
-  settings, and one different token makes the state useless.
-- Use a server that is already running. If it has read the skills, it does not
-  write them again, so `prime` could not tell that it worked.
-- Shorten the skills. That changes what they say, so it is the user's choice.
+- One state for each skill, joined as needed. A state depends on all the text
+  before it. Three of four Qwen4 layers keep a running summary, which cannot be
+  joined; attention keys and values could be, but only approximately.
+- A state for each set of skills. Sets overlap, and each takes 150 MB or more.
+- Put the skills in the agent's own settings. Then they come after text that
+  changes with the agent and project.
+- Prime inside `serve`. Each start with a new list would block the first user.
 
 ## Consequences
 
-- A state fits one model, project folder, agent setup and ThetaSpool version: Pi
-  puts the folder in its system prompt. After a change, prime again.
-- The skills are in every conversation and take up context.
-- Old states stay until the user deletes them: 285 MB for 8,107 tokens of Qwen4.
+- One state serves all project folders. It fits one agent's tools, thinking level,
+  skills, model file, backend and ThetaSpool version; after a change of these,
+  prime again. Without a fitting state `serve` still works, and says so.
+- The agent's own text after the skills is read once for each project, and then
+  kept by ADR 52. Pi lists every installed skill there: about 4,800 tokens with
+  54 skills.
+- The list is for the whole server, and a change needs a restart. The skills take
+  up context in every agent session.
 - gpt-oss's template puts the date first, so its state is of use for one day.
   `prime` warns about it.
-- The port must be free while it runs.
+- Only Pi is supported. The port must be free while `prime` runs.
+- An older ThetaSpool does not read a config file with `skills`.

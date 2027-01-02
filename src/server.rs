@@ -683,6 +683,40 @@ fn first_user(ids: &[u32], starts: &[u32], user: &[u32]) -> Option<usize> {
     })
 }
 
+/// How many of the prompt's tokens `ids` end with or before `text`, if it is
+/// there. A token that spans the end is not counted, so the number depends only
+/// on what comes up to `text` and the separator after it.
+fn tokens_to_end_of(
+    tok: &Tokenizer,
+    prompt: &str,
+    text: &str,
+    ids: &[u32],
+) -> io::Result<Option<usize>> {
+    let Some(i) = prompt.find(text) else {
+        return Ok(None);
+    };
+    let head = tok.encode(&prompt[..i + text.len()])?;
+    Ok(Some(
+        head.iter().zip(ids).take_while(|(a, b)| a == b).count(),
+    ))
+}
+
+/// Put `skills` before the instructions of `messages`.
+fn add_skills(messages: &mut Value, skills: &str) {
+    let Some(all) = messages.as_array_mut() else {
+        return;
+    };
+    match all.first_mut() {
+        Some(m) if m["role"] == "system" || m["role"] == "developer" => {
+            m["content"] = format!("{skills}\n\n{}", message_text(m.get("content"))).into();
+        }
+        _ => all.insert(
+            0,
+            json!({"role": "system", "content": format!("{skills}\n\n")}),
+        ),
+    }
+}
+
 /// Tokens that end a reply: the GGUF's EOS and the end-of-turn tokens of
 /// the supported chat formats.
 pub fn stop_tokens(model: &Model, tok: &Tokenizer) -> Vec<u32> {
@@ -717,6 +751,11 @@ pub struct Engine {
     pub draft: usize,
     /// Prompt states on disk, if `serve` keeps them.
     pub saved: Option<SavedStates>,
+    /// The text of the config's skills, put before an agent's instructions.
+    pub skills: Option<String>,
+    /// `prime` runs: keep the state after the skills, not the one after the
+    /// agent's instructions.
+    pub priming: bool,
     stop: Vec<u32>,
     /// The end tokens after which the next request goes on.
     turn_end: Vec<u32>,
@@ -767,6 +806,8 @@ impl Engine {
             name,
             draft: 0,
             saved: None,
+            skills: None,
+            priming: false,
             stop,
             turn_end,
         })
@@ -821,10 +862,25 @@ impl Engine {
             .collect();
         let mut head = first_user(&ids, &starts, &user)
             .filter(|&n| self.saved.is_some() && n > done && n >= MIN_TOKENS);
-        if let (Some(d), Some(n)) = (&self.saved, head)
+        if let (Some(d), Some(n)) = (&self.saved, head.filter(|_| !self.priming))
             && let Some(x) = d.load(&self.model, &ids[..n])
         {
             (st, done, head) = (x, n, None);
+        }
+        let skills = match &self.skills {
+            Some(s) => tokens_to_end_of(&self.tok, prompt, s, &ids)?,
+            None => None,
+        };
+        let skills = skills.filter(|&n| self.saved.is_some() && n > done && n >= MIN_TOKENS);
+        if self.priming {
+            head = skills;
+        } else if let (Some(d), Some(n)) = (&self.saved, skills) {
+            match d.load_primed(&self.model, &ids[..n]) {
+                Some(x) => (st, done) = (x, n),
+                None => eprintln!(
+                    "note: no primed state fits this request's skills: `thetaspool prime` makes one"
+                ),
+            }
         }
         s.cached_tokens = done;
         let points = snapshot_points(&ids, &starts, done);
@@ -843,7 +899,10 @@ impl Engine {
         for b in stops {
             self.prefill(&mut st, &ids[at..b])?;
             if let Some(d) = self.saved.as_ref().filter(|_| head == Some(b))
-                && let Err(e) = d.save(&ids[..b], &mut st)
+                && let Err(e) = match self.priming {
+                    true => d.save_primed(&ids[..b], &mut st),
+                    false => d.save(&ids[..b], &mut st),
+                }
             {
                 eprintln!("warning: cannot save the prompt state: {e}");
             }
@@ -935,6 +994,12 @@ impl Engine {
         let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
         normalize_messages(&mut messages);
         let tools = req.get("tools").cloned().unwrap_or(json!([]));
+        // A request with tools is an agent's; plain chats stay as they are.
+        if let Some(s) = &self.skills
+            && tools.as_array().is_some_and(|t| !t.is_empty())
+        {
+            add_skills(&mut messages, s);
+        }
         let mut opts = template_opts(req);
         let inkling = self.model.cfg.arch == Arch::Inkling;
         // Inkling 2 has no switch: its lowest effort is the number 0.
@@ -1840,6 +1905,21 @@ mod tests {
         assert_eq!(snapshot_points(&ids, &[9], 7), [0; 0]);
         assert_eq!(snapshot_points(&ids[..2], &[9], 0), [0; 0]);
         assert_eq!(snapshot_points(&ids, &[], 0), [0; 0]);
+    }
+
+    #[test]
+    fn skills_come_before_the_agents_instructions() {
+        for role in ["system", "developer"] {
+            let mut m =
+                json!([{"role": role, "content": "agent"}, {"role": "user", "content": "hi"}]);
+            add_skills(&mut m, "S");
+            assert_eq!(m[0], json!({"role": role, "content": "S\n\nagent"}));
+            assert_eq!(m.as_array().unwrap().len(), 2);
+        }
+        let mut m = json!([{"role": "user", "content": "hi"}]);
+        add_skills(&mut m, "S");
+        assert_eq!(m[0]["content"], "S\n\n");
+        assert_eq!(m[1]["content"], "hi");
     }
 
     #[test]

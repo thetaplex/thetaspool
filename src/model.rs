@@ -1291,6 +1291,12 @@ impl Model {
         len.div_ceil(len.div_ceil(cap.max(1)).max(1)).max(1)
     }
 
+    /// The GGUF's `general.name`, lower-cased with dashes.
+    pub fn name(&self) -> String {
+        let name = self.g.meta.get("general.name").and_then(|v| v.as_str());
+        name.unwrap_or("model").to_lowercase().replace(' ', "-")
+    }
+
     /// The compute backend in use: `"metal"`, `"cuda"`, `"vulkan"` or `"cpu"`.
     pub fn backend(&self) -> &'static str {
         #[cfg(target_os = "macos")]

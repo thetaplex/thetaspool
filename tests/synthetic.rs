@@ -679,25 +679,29 @@ fn saved_states_resume_exactly() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// `prime` moves a state next to `states`: it is used, and never pruned.
+/// The state that `prime` makes outlives those of `serve`; a new one takes its place.
 #[test]
-fn primed_states_stay() {
+fn a_model_has_one_primed_state_that_stays() {
     let dir = tmpdir("primed");
     let model = Model::open_cpu(&build_model(&dir, false), None, 1 << 30, 2).unwrap();
-    let states = dir.join("states");
-    let saved = SavedStates::new(states.clone(), &model).unwrap();
-    let save = |ids: &[u32]| {
+    let saved = SavedStates::new(dir.join("states"), &model).unwrap();
+    assert_eq!(saved.primed(), dir.join("primed").join(model.name()));
+    let state = |ids: &[u32]| {
         let mut st = model.new_state();
         model.forward_batch(&mut st, ids, None).unwrap();
-        saved.save(ids, &mut st).unwrap();
+        st
     };
-    save(&[3, 1, 4]);
-    std::fs::rename(&states, thetaspool::registry::primed_dir(&states)).unwrap();
+    saved
+        .save_primed(&[3, 1, 4], &mut state(&[3, 1, 4]))
+        .unwrap();
     for i in 0..6 {
-        save(&[i, 7, 8]);
+        saved.save(&[i, 7], &mut state(&[i, 7])).unwrap();
     }
-    assert!(saved.load(&model, &[0, 7, 8]).is_none());
-    assert_eq!(saved.load(&model, &[3, 1, 4]).unwrap().pos, 3);
+    assert!(saved.load(&model, &[3, 1, 4]).is_none());
+    assert_eq!(saved.load_primed(&model, &[3, 1, 4]).unwrap().pos, 3);
+    saved.save_primed(&[5, 9], &mut state(&[5, 9])).unwrap();
+    assert!(saved.load_primed(&model, &[3, 1, 4]).is_none());
+    assert_eq!(saved.load_primed(&model, &[5, 9]).unwrap().pos, 2);
     std::fs::remove_dir_all(dir).ok();
 }
 

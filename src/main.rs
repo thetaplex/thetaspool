@@ -14,7 +14,7 @@ use thetaspool::tokenizer::Tokenizer;
 const USAGE: &str = "usage:
   thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--log FILE] [model options as for run]
-  thetaspool prime <model> --skills A,B [--agent pi] [--port P] [serve options] [-- agent options]
+  thetaspool prime <model> [--agent pi] [--port P] [model options as for run] [-- agent options]
   thetaspool pull <name> [--mtp]
   thetaspool list
   thetaspool service install <model> [serve options]
@@ -139,34 +139,7 @@ fn main() {
             if let Some(log) = a.flags.get("log").filter(|s| !s.is_empty()) {
                 thetaspool::service::redirect_log(Path::new(log)).unwrap_or_else(|e| die(e));
             }
-            let (model, tok) = open_model(&p, &a, true).unwrap_or_else(|e| die(e));
-            // Default name: the GGUF's general.name, lower-cased with dashes.
-            let default_name = model
-                .g
-                .meta
-                .get("general.name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("model")
-                .to_lowercase()
-                .replace(' ', "-");
-            let name = a.get("alias", default_name);
-            let bt = batch(&a, &model);
-            let engine = thetaspool::server::Engine::new(model, tok, a.get("states", 4), bt, name)
-                .unwrap_or_else(|e| die(e));
-            let mut engine = engine;
-            engine.draft = if engine.model.mtp {
-                a.get("draft", 3)
-            } else {
-                0
-            };
-            if let Some(dir) =
-                thetaspool::registry::states_dir().filter(|_| !a.has("no-saved-states"))
-            {
-                match thetaspool::saved::SavedStates::new(dir, &engine.model) {
-                    Ok(s) => engine.saved = Some(s),
-                    Err(e) => eprintln!("warning: not saving prompt states: {e}"),
-                }
-            }
+            let engine = engine(&p, &a);
             let addr = format!(
                 "{}:{}",
                 a.get("host", "127.0.0.1".to_string()),
@@ -180,26 +153,13 @@ fn main() {
             let ids = t.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
             println!("{ids:?}\n{:?}", t.decode(&ids));
         }
-        (Some("prime"), Some(_)) => {
-            let own = ["skills", "agent", "port", "host"];
-            let serve: Vec<String> = a
-                .flags
-                .iter()
-                .filter(|(k, _)| !own.contains(&k.as_str()))
-                .flat_map(|(k, v)| [format!("--{k}"), v.clone()])
-                .filter(|s| !s.is_empty())
-                .collect();
+        (Some("prime"), Some(p)) => {
             let extra: Vec<String> = std::env::args().skip_while(|s| s != "--").skip(1).collect();
-            let text = |k: &str, d: &str| a.get(k, d.to_string());
-            thetaspool::prime::prime(
-                &a.pos[1],
-                &text("agent", "pi"),
-                &text("skills", ""),
-                a.get("port", 8080),
-                &serve,
-                &extra,
-            )
-            .unwrap_or_else(|e| die(e));
+            let port = a.get("port", 8080);
+            let agent =
+                thetaspool::prime::Agent::find(&a.get("agent", "pi".to_string()), port, &a.pos[1])
+                    .unwrap_or_else(|e| die(e));
+            agent.run(engine(&p, &a), &extra).unwrap_or_else(|e| die(e));
         }
         (Some("pull"), Some(_)) => {
             thetaspool::pull::pull(&a.pos[1], a.has("mtp")).unwrap_or_else(|e| die(e));
@@ -231,6 +191,32 @@ fn main() {
         },
         _ => die(USAGE),
     }
+}
+
+/// The engine of `serve` and `prime`.
+fn engine(p: &Path, a: &Args) -> thetaspool::server::Engine {
+    // Before the model, which takes long to open.
+    let skills = thetaspool::registry::skills()
+        .and_then(|names| thetaspool::prime::skills_text(&names))
+        .unwrap_or_else(|e| die(e));
+    let (model, tok) = open_model(p, a, true).unwrap_or_else(|e| die(e));
+    let name = a.get("alias", model.name());
+    let bt = batch(a, &model);
+    let mut engine = thetaspool::server::Engine::new(model, tok, a.get("states", 4), bt, name)
+        .unwrap_or_else(|e| die(e));
+    engine.draft = if engine.model.mtp {
+        a.get("draft", 3)
+    } else {
+        0
+    };
+    engine.skills = skills;
+    if let Some(dir) = thetaspool::registry::states_dir().filter(|_| !a.has("no-saved-states")) {
+        match thetaspool::saved::SavedStates::new(dir, &engine.model) {
+            Ok(s) => engine.saved = Some(s),
+            Err(e) => eprintln!("warning: not saving prompt states: {e}"),
+        }
+    }
+    engine
 }
 
 fn list() {

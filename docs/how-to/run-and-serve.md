@@ -349,26 +349,34 @@ uv run scripts/agent_bench.py --url http://127.0.0.1:8080/v1
 
 ## Start Pi with skills already read
 
-Skills take minutes to read on a laptop CPU. Read them once for a project, and
-Pi starts with them from then on:
+Skills take minutes to read on a laptop CPU. Read them once, and agents have them
+from then on, in every project:
 
 1. Put the server in Pi's `models.json` as a provider with `baseUrl`
    `http://127.0.0.1:8080/v1`.
-2. Stop the server: `thetaspool service stop`, or end `thetaspool serve`.
-3. In the project folder, run:
+2. List the skills in `~/.thetaspool/config.yaml`. They come from `~/.agents/skills`:
 
-   ```bash
-   thetaspool prime qwen4 --skills implement,tdd,code-review -- --thinking low
+   ```yaml
+   skills: [implement, tdd, code-review]
    ```
 
-4. Start the server again, and start Pi with the command that `prime` printed.
+3. Stop the server: `thetaspool service stop`, or end `thetaspool serve`.
+4. Prime the model, with the thinking level that you use in Pi:
 
-- The skills come from the project's `.agents/skills`, then `~/.agents/skills`.
-- Prime again after you change the skills, Pi's setup, the model file or the
-  ThetaSpool version, and once for each project folder.
+   ```bash
+   thetaspool prime qwen4 -- --thinking low
+   ```
+
+5. Start the server and Pi as usual. Name a skill to use it: "use `tdd`".
+
+- Prime again after you change the list, a skill, Pi's tools or thinking level, the
+  model file or the ThetaSpool version. The new state takes the place of the old one.
+- `serve` gives the skills only to requests with tools. Plain chats do not change.
+- The first session in a project still reads Pi's own text, which lists every
+  installed skill. Fewer installed skills make it shorter.
 - gpt-oss puts the date in its prompt, so its state is of use for one day.
-- The states are in `~/.thetaspool/primed`, about 285 MB for three skills with
-  Qwen4. ThetaSpool never deletes them; you can.
+- A state is in `~/.thetaspool/primed/<model>`, about 155 MB for three skills with
+  Qwen4. You can delete it at any time.
 
 ## Run ThetaSpool as a service
 

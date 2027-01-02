@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `serve` saves the state after an agent's instructions and tools in `~/.thetaspool/states`, and uses it after a restart (ADR 52). User messages and replies are not saved. With gpt-oss-20b on the CPU (M3 Pro), the first request after a restart, 3,882 prompt tokens, takes 2.2 s where it took 36.9 s. `--no-saved-states` turns it off.
+
 ### Changed
 
 - Windows: ThetaSpool asks Windows not to slow it down to save power (ADR 51). The text does not change.

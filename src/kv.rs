@@ -146,6 +146,15 @@ impl Kv {
         }
     }
 
+    /// Saves or loads the values (see `saved.rs`).
+    pub fn walk(&mut self, c: &mut crate::saved::Codec) -> std::io::Result<()> {
+        match self {
+            Self::Half(v) => c.vec(v),
+            Self::Device(s) => c.store(s),
+            Self::Full(v) => c.vec(v),
+        }
+    }
+
     pub fn view(&self) -> KvRef<'_> {
         match self {
             Self::Half(v) => KvRef::Half(v),

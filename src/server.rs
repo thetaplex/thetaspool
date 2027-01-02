@@ -7,6 +7,7 @@
 //! likely to diverge: at the start of the reply, and after the reply ends.
 
 use crate::model::{Arch, Model, State};
+use crate::saved::{MIN_TOKENS, SavedStates};
 use crate::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -673,6 +674,15 @@ fn snapshot_points(ids: &[u32], starts: &[u32], done: usize) -> Vec<usize> {
     v
 }
 
+/// Where the first user message of `ids` starts: at a token of `starts` that
+/// is, or comes before, one of `user`.
+fn first_user(ids: &[u32], starts: &[u32], user: &[u32]) -> Option<usize> {
+    (0..ids.len()).find(|&i| {
+        starts.contains(&ids[i])
+            && (user.contains(&ids[i]) || ids.get(i + 1).is_some_and(|t| user.contains(t)))
+    })
+}
+
 /// Tokens that end a reply: the GGUF's EOS and the end-of-turn tokens of
 /// the supported chat formats.
 pub fn stop_tokens(model: &Model, tok: &Tokenizer) -> Vec<u32> {
@@ -705,6 +715,8 @@ pub struct Engine {
     pub name: String,
     /// MTP draft tokens per step (0: no drafting).
     pub draft: usize,
+    /// Prompt states on disk, if `serve` keeps them.
+    pub saved: Option<SavedStates>,
     stop: Vec<u32>,
     /// The end tokens after which the next request goes on.
     turn_end: Vec<u32>,
@@ -754,6 +766,7 @@ impl Engine {
             batch,
             name,
             draft: 0,
+            saved: None,
             stop,
             turn_end,
         })
@@ -784,11 +797,10 @@ impl Engine {
         };
         let t0 = Instant::now();
         let b0 = self.model.experts.stats().loaded_bytes;
-        let (mut st, done) = match self.cache.lookup(&ids) {
+        let (mut st, mut done) = match self.cache.lookup(&ids) {
             Some(x) => x,
             None => (self.model.new_state(), 0),
         };
-        s.cached_tokens = done;
         // Inkling 2 has a start token for each role.
         let mut starts: Vec<u32> = ["<|message_user|>", "<|message_tool|>"]
             .iter()
@@ -802,6 +814,19 @@ impl Engine {
                     .or_else(|| self.tok.token_id("<|turn>")),
             );
         }
+        // The instructions and tools end where the first user message starts.
+        let user: Vec<u32> = ["<|message_user|>", "user"]
+            .iter()
+            .filter_map(|s| self.tok.token_id(s))
+            .collect();
+        let mut head = first_user(&ids, &starts, &user)
+            .filter(|&n| self.saved.is_some() && n > done && n >= MIN_TOKENS);
+        if let (Some(d), Some(n)) = (&self.saved, head)
+            && let Some(x) = d.load(&self.model, &ids[..n])
+        {
+            (st, done, head) = (x, n, None);
+        }
+        s.cached_tokens = done;
         let points = snapshot_points(&ids, &starts, done);
         // The states kept for later requests, and the snapshots this one adds.
         // A longer reply grows its state as it goes.
@@ -812,9 +837,19 @@ impl Engine {
         self.model
             .admit(&mut st, ids.len() - done, positions, self.batch, kept);
         let mut at = done;
-        for b in points {
+        let mut stops = points.clone();
+        stops.extend(head.filter(|n| !points.contains(n)));
+        stops.sort_unstable();
+        for b in stops {
             self.prefill(&mut st, &ids[at..b])?;
-            self.cache.insert(ids[..b].to_vec(), st.clone());
+            if let Some(d) = self.saved.as_ref().filter(|_| head == Some(b))
+                && let Err(e) = d.save(&ids[..b], &mut st)
+            {
+                eprintln!("warning: cannot save the prompt state: {e}");
+            }
+            if points.contains(&b) {
+                self.cache.insert(ids[..b].to_vec(), st.clone());
+            }
             at = b;
         }
         let logits = self.prefill(&mut st, &ids[at..])?;
@@ -1805,6 +1840,14 @@ mod tests {
         assert_eq!(snapshot_points(&ids, &[9], 7), [0; 0]);
         assert_eq!(snapshot_points(&ids[..2], &[9], 0), [0; 0]);
         assert_eq!(snapshot_points(&ids, &[], 0), [0; 0]);
+    }
+
+    #[test]
+    fn the_instructions_end_at_the_first_user_message() {
+        // 9 starts a message, 7 is "user"; 8 starts a user message by itself.
+        assert_eq!(first_user(&[9, 1, 7, 9, 7, 2, 9, 7], &[9], &[7]), Some(3));
+        assert_eq!(first_user(&[5, 7, 8, 2], &[8], &[8, 7]), Some(2));
+        assert_eq!(first_user(&[9, 1, 7, 9], &[9], &[7]), None);
     }
 
     #[test]

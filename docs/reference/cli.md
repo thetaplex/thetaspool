@@ -57,7 +57,8 @@ higher, with the finish reason `length`.
 | `--host H` | 127.0.0.1 | Address to listen on |
 | `--port P` | 8080 | Port |
 | `--alias NAME` | the GGUF's `general.name`, lower-case (`qwen4-35b-a3b`) | Model name reported by the API |
-| `--states N` | 4 | Model states kept for reuse |
+| `--states N` | 4 | Model states kept in memory for reuse |
+| `--no-saved-states` | off | Do not save or use prompt states on disk (`~/.thetaspool/states`) |
 | `--log FILE` | none | Append stdout and stderr to FILE (for services) |
 
 Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--cpu`, `--direct-io`, `--no-lock`, `--mtp`, `--draft` as for `run`.

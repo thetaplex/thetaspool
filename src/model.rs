@@ -849,6 +849,26 @@ impl LayerState {
         }
     }
 
+    fn walk(&mut self, c: &mut crate::saved::Codec) -> io::Result<()> {
+        match self {
+            Self::Linear { conv, ssm } => {
+                c.store(conv)?;
+                c.store(ssm)
+            }
+            Self::Attn {
+                k,
+                v,
+                idx_raw,
+                idx_blocks,
+            } => {
+                k.walk(c)?;
+                v.walk(c)?;
+                c.rows(idx_raw)?;
+                c.rows(&mut idx_blocks.keys)
+            }
+        }
+    }
+
     fn attn_len(&self, kvdim: usize) -> usize {
         match self {
             Self::Attn { k, .. } => k.len() / kvdim,
@@ -858,6 +878,39 @@ impl LayerState {
 }
 
 impl State {
+    /// Saves every field to `c`, or loads them over those of a new state.
+    pub(crate) fn walk(&mut self, c: &mut crate::saved::Codec) -> io::Result<()> {
+        // Named one by one, so that a new field cannot be forgotten here.
+        let Self {
+            pos,
+            layers,
+            ple,
+            short,
+            mtp,
+            tapped,
+            pending,
+            paired,
+            high,
+            routed: _, // only a guess for read-ahead; a new state has none
+        } = self;
+        let mut n = *pos as u32;
+        c.number(&mut n)?;
+        *pos = n as usize;
+        layers.iter_mut().try_for_each(|l| l.walk(c))?;
+        for p in ple.iter_mut().flatten() {
+            c.vec(&mut p.history)?;
+            c.rows(&mut p.conv)?;
+        }
+        c.rows(short)?;
+        mtp.walk(c)?;
+        c.rows(tapped)?;
+        c.option(pending)?;
+        let mut pair = paired.map(|t| vec![t]);
+        c.option(&mut pair)?;
+        *paired = pair.and_then(|p| p.first().copied());
+        c.number(high)
+    }
+
     /// Bytes held, for reporting.
     pub fn bytes(&self) -> usize {
         let f = |v: &Vec<Vec<f32>>| v.iter().map(|x| x.len() * 4).sum::<usize>();

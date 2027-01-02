@@ -183,6 +183,11 @@ pub fn models_dir() -> Option<PathBuf> {
     env_path("THETASPOOL_MODELS").or_else(|| data_dir().map(|d| d.join("models")))
 }
 
+/// Folder of `serve`'s saved prompt states: `~/.thetaspool/states`.
+pub fn states_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("states"))
+}
+
 /// One status line for `thetaspool list`, with `widths` of the name and repo columns.
 pub fn list_line(e: &Entry, widths: (usize, usize), found: Option<&Path>) -> String {
     let status = match found {

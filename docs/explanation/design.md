@@ -101,3 +101,6 @@ A sequence's state (`model::State`) is the DeltaNet states, the attention keys
 and values, and the n-gram history. Cloning it after a shared prefix, such as
 an agent's system prompt and tool definitions, lets each later turn process only
 its new tokens. The DeltaNet part has a fixed size, so the snapshot stays small.
+
+`serve` also saves the state after the instructions and tools, up to the first
+user message, on disk, so a restarted server does not read them again (ADR 52).

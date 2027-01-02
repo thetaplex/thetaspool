@@ -58,8 +58,31 @@ impl ChatTemplate {
     }
 
     /// Render a conversation. `opts` carries the request's template options
-    /// (`reasoning_effort`, `enable_thinking`, ...).
+    /// (`reasoning_effort`, `enable_thinking`, ...). Agents send levels that not
+    /// all models have, so one that the template refuses gives the model's default.
     pub fn render(&self, messages: &Value, tools: &Value, opts: &Value) -> io::Result<String> {
+        let first = self.render_exact(messages, tools, opts);
+        let effort = &opts["reasoning_effort"];
+        // Do not turn thinking on for a request that turns it off.
+        if first.is_ok()
+            || effort.is_null()
+            || effort == "off"
+            || opts["enable_thinking"] == json!(false)
+        {
+            return first;
+        }
+        let mut opts = opts.clone();
+        opts.as_object_mut().map(|o| o.remove("reasoning_effort"));
+        match self.render_exact(messages, tools, &opts) {
+            Ok(prompt) => {
+                eprintln!("the model has no thinking level {effort}: using its default");
+                Ok(prompt)
+            }
+            Err(_) => first,
+        }
+    }
+
+    fn render_exact(&self, messages: &Value, tools: &Value, opts: &Value) -> io::Result<String> {
         let mut ctx = json!({ "messages": messages, "add_generation_prompt": true });
         if tools.as_array().is_some_and(|t| !t.is_empty()) {
             ctx["tools"] = tools.clone();
@@ -2339,6 +2362,38 @@ mod tests {
             )
             .unwrap();
         assert!(opens_thinking(&low));
+    }
+
+    #[test]
+    fn a_thinking_level_the_model_lacks_gives_its_default() {
+        let t = ChatTemplate::new(
+            "{%- set e = reasoning_effort|default('high') %}\
+             {%- if e not in ('high', 'low') %}{{- raise_exception('bad effort ' ~ e) }}{%- endif %}\
+             {%- if messages[0].role == 'bad' %}{{- raise_exception('bad role') }}{%- endif %}\
+             {{- e }}",
+        )
+        .unwrap();
+        let render = |role: &str, opts: Value| {
+            let m = json!([{"role": role, "content": "hi"}]);
+            t.render(&m, &json!([]), &opts).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            render("user", json!({"reasoning_effort": "low"})).unwrap(),
+            "low"
+        );
+        assert_eq!(
+            render("user", json!({"reasoning_effort": "medium"})).unwrap(),
+            "high"
+        );
+        // The first error stays, and thinking stays off.
+        let e = render("bad", json!({"reasoning_effort": "medium"})).unwrap_err();
+        assert!(e.contains("bad effort"), "{e}");
+        render("user", json!({"reasoning_effort": "off"})).unwrap_err();
+        render(
+            "user",
+            json!({"reasoning_effort": "medium", "enable_thinking": false}),
+        )
+        .unwrap_err();
     }
 
     #[test]

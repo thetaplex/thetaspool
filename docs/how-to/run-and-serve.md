@@ -333,7 +333,8 @@ Tips for agents:
   Inkling 2 Mini. `--no-saved-states`
   turns this off; you can delete the folder at any time.
 - `reasoning_effort` controls thinking: `off` for Qwen4 gives the quickest
-  turns; gpt-oss takes `low`, `medium` or `high`.
+  turns; gpt-oss takes `low`, `medium` or `high`. A level that the model does not
+  have, such as `medium` for Qwen4, gives the model's default. The log says so.
 - Reading new text is the slow part on 8 GB: each prompt reads most of the
   model's experts from disk, so its speed follows the disk, from 1.4–2 tokens/s
   with a 0.4 GB/s disk to 13–14 tokens/s with a 4.7 GB/s one

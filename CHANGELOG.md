@@ -17,6 +17,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- `serve` no longer refuses a request with a thinking level that the model does not have. It uses the model's default and says so in the log. Before, Pi with its standard settings (`medium`) got an error from Qwen4.
 - `serve` sends a comment every 15 seconds while a streamed request waits or its prompt is read. Agents that give up on a silent server, such as Pi after 5 minutes, no longer drop long requests.
 
 ## [0.3.0] - 2026-12-29

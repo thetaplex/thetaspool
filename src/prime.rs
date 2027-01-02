@@ -52,34 +52,13 @@ pub fn skills_text(skills: &[Skill]) -> String {
     out
 }
 
-/// The config's skills `all`, or those that `serve --skills` picks from them.
-pub fn skills(all: Vec<String>, pick: Option<&str>) -> io::Result<Vec<Skill>> {
-    let names = choose(all, pick)?;
+/// The texts of the config's skills.
+pub fn skills(names: Vec<String>) -> io::Result<Vec<Skill>> {
     if names.is_empty() {
         return Ok(vec![]);
     }
     let root = home()?.join(".agents").join("skills");
     names.into_iter().map(|n| read(n, &root)).collect()
-}
-
-/// In the config's order, whatever the order of `pick`: the states depend on it.
-fn choose(mut all: Vec<String>, pick: Option<&str>) -> io::Result<Vec<String>> {
-    let Some(pick) = pick else {
-        return Ok(all);
-    };
-    let pick: Vec<&str> = match pick.trim() {
-        "none" => vec![],
-        "" => return Err(err("--skills needs names, or none")),
-        p => p.split(',').map(str::trim).collect(),
-    };
-    if let Some(p) = pick.iter().find(|p| !all.iter().any(|a| a == *p)) {
-        return Err(err(format!(
-            "--skills {p}: not in the config's skills ({})",
-            all.join(", ")
-        )));
-    }
-    all.retain(|a| pick.contains(&a.as_str()));
-    Ok(all)
 }
 
 fn read(name: String, root: &Path) -> io::Result<Skill> {
@@ -196,15 +175,6 @@ mod tests {
         assert!(!t.contains("name: a"));
         assert!(read("c".into(), &root).is_err());
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn serve_picks_from_the_configs_skills() {
-        let pick = |p| choose(["a", "b", "c"].map(String::from).to_vec(), p);
-        assert_eq!(pick(None).unwrap(), ["a", "b", "c"]);
-        assert_eq!(pick(Some("c, a")).unwrap(), ["a", "c"]);
-        assert_eq!(pick(Some("none")).unwrap(), [""; 0]);
-        assert!(pick(Some("d")).is_err() && pick(Some("")).is_err());
     }
 
     #[test]

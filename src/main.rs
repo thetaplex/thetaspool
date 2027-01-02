@@ -13,7 +13,7 @@ use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
   thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
-  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--skills A,B | none] [--log FILE] [model options as for run]
+  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--log FILE] [model options as for run]
   thetaspool prime <model> [--agent pi] [--port P] [model options as for run] [-- agent options]
   thetaspool pull <name> [--mtp]
   thetaspool list
@@ -155,9 +155,6 @@ fn main() {
         }
         (Some("prime"), Some(p)) => {
             let extra: Vec<String> = std::env::args().skip_while(|s| s != "--").skip(1).collect();
-            if a.has("skills") {
-                die("prime makes the states of all skills in the config; --skills is for serve");
-            }
             let agent = a.get("agent", "pi".to_string());
             // The agent's request first: it fails at once, and the model takes long to open.
             let req = thetaspool::prime::request(&agent, a.get("port", 8080), &a.pos[1], &extra)
@@ -204,7 +201,7 @@ fn main() {
 fn engine(p: &Path, a: &Args) -> thetaspool::server::Engine {
     // Before the model, which takes long to open.
     let skills = thetaspool::registry::skills()
-        .and_then(|all| thetaspool::prime::skills(all, a.flags.get("skills").map(String::as_str)))
+        .and_then(thetaspool::prime::skills)
         .unwrap_or_else(|e| die(e));
     let (model, tok) = open_model(p, a, true).unwrap_or_else(|e| die(e));
     let name = a.get("alias", model.name());

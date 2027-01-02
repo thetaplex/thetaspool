@@ -871,19 +871,17 @@ impl Engine {
         }
         if let Some(d) = self.saved.as_ref().filter(|_| done == 0) {
             let ends = skill_ends(&self.tok, prompt, &self.skills, &ids)?;
-            let n = ends.len().saturating_sub(1);
-            let found = (1..=n).rev().find_map(|k| {
-                let st = d.load_primed(&self.model, &ids[..ends[k]])?;
-                Some((k, st, ends[k]))
-            });
-            let k = found.as_ref().map_or(0, |f| f.0);
-            if let Some((_, x, at)) = found {
-                (st, done) = (x, at);
-            }
-            if k < n {
+            let k = match self.longest_primed(d, &ids, &ends) {
+                Some((k, x)) => {
+                    (st, done) = (x, ends[k]);
+                    k
+                }
+                None => 0,
+            };
+            if k + 1 < ends.len() {
                 let names: Vec<_> = self.skills[k..].iter().map(|s| s.name.as_str()).collect();
                 eprintln!(
-                    "reading skills without a primed state: {}",
+                    "reading skills that are not primed: {} (run `thetaspool prime`)",
                     names.join(", ")
                 );
             }
@@ -1004,61 +1002,46 @@ impl Engine {
         Ok((self.template.render(&messages, &tools, &opts)?, tools))
     }
 
-    /// Save a state for each of the skills, and one for all of them, as they
-    /// follow the tools of the agent's request `req`. States already there stay;
-    /// the model's others go.
+    /// The primed state after the most skills, and their number.
+    fn longest_primed(
+        &self,
+        saved: &SavedStates,
+        ids: &[u32],
+        ends: &[usize],
+    ) -> Option<(usize, State)> {
+        (1..ends.len())
+            .rev()
+            .find_map(|k| Some((k, saved.load_primed(&self.model, &ids[..ends[k]])?)))
+    }
+
+    /// Save the state after the skills, as they follow the tools of the agent's
+    /// request `req`, in place of the model's last one.
     pub fn prime(&self, req: &Value) -> io::Result<()> {
         let saved = self
             .saved
             .as_ref()
             .ok_or_else(|| io::Error::other("prime cannot run with --no-saved-states"))?;
-        let mut sets = vec![&self.skills[..]];
-        // The first skill's own state is on the way to the one for all.
-        sets.extend(self.skills.chunks(1).skip(1));
-        // The state before the first skill, which all sets share.
-        let mut base: Option<(Vec<u32>, State)> = None;
-        let mut keep = vec![];
-        for set in sets {
-            let prompt = self.render_chat(req, set)?.0;
-            let ids = self.tok.encode(&prompt)?;
-            let ends = skill_ends(&self.tok, &prompt, set, &ids)?;
-            let &[start, first, ..] = &ends[..] else {
-                return Err(io::Error::other("the agent's request has no tools"));
-            };
-            let last = ends[set.len()];
-            let mut wanted = vec![(first, set[0].name.as_str())];
-            if last > first {
-                wanted.push((last, "all"));
+        let prompt = self.render_chat(req, &self.skills)?.0;
+        let ids = self.tok.encode(&prompt)?;
+        let ends = skill_ends(&self.tok, &prompt, &self.skills, &ids)?;
+        let &[.., end] = &ends[..] else {
+            return Err(io::Error::other("the agent's request has no tools"));
+        };
+        let (mut st, at) = match self.longest_primed(saved, &ids, &ends) {
+            Some((k, _)) if ends[k] == end => {
+                eprintln!("already primed");
+                return Ok(());
             }
-            let (mut st, mut at) = match &base {
-                Some((b, st)) if ids.starts_with(b) => (st.clone(), b.len()),
-                _ => (self.model.new_state(), 0),
-            };
-            let mut admitted = false;
-            for (end, name) in wanted {
-                keep.push(ids[..end].to_vec());
-                if let Some(x) = saved.load_primed(&self.model, &ids[..end]) {
-                    (st, at) = (x, end);
-                    eprintln!("{name}: already primed");
-                    continue;
-                }
-                let t = Instant::now();
-                let held = base.as_ref().map_or(0, |b| b.1.bytes() as u64);
-                if !std::mem::replace(&mut admitted, true) {
-                    self.model.admit(&mut st, last - at, last, self.batch, held);
-                }
-                if at < start {
-                    self.prefill(&mut st, &ids[at..start])?;
-                    base = Some((ids[..start].to_vec(), st.clone()));
-                    at = start;
-                }
-                self.prefill(&mut st, &ids[at..end])?;
-                at = end;
-                saved.save_primed(&ids[..end], &mut st)?;
-                eprintln!("{name}: {end} tokens, {:.0} s", t.elapsed().as_secs_f64());
-            }
-        }
-        saved.keep_primed(&keep)
+            Some((k, st)) => (st, ends[k]),
+            None => (self.model.new_state(), 0),
+        };
+        eprintln!("reading {} tokens", end - at);
+        let t = Instant::now();
+        self.model.admit(&mut st, end - at, end, self.batch, 0);
+        self.prefill(&mut st, &ids[at..end])?;
+        saved.save_primed(&ids[..end], &mut st)?;
+        eprintln!("read in {:.0} s", t.elapsed().as_secs_f64());
+        Ok(())
     }
 
     /// Handle a `/v1/chat/completions` body. With `stream`, `sse` receives

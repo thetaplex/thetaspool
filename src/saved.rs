@@ -144,7 +144,7 @@ impl<'a> Codec<'a> {
 /// The folder of state files, for one model as this process runs it.
 pub struct SavedStates {
     dir: PathBuf,
-    /// The folder of the states that `prime` made for this model.
+    /// The folder of the state that `prime` made for this model.
     primed: PathBuf,
     /// What a state depends on besides its tokens.
     made_by: Vec<u32>,
@@ -247,20 +247,10 @@ impl SavedStates {
         prune(&self.dir, KEEP)
     }
 
-    /// Write one of the states that `prime` makes.
+    /// Write the state that `prime` makes, in place of the model's last one.
     pub fn save_primed(&self, ids: &[u32], st: &mut State) -> io::Result<()> {
-        self.write(&self.primed, ids, st)
-    }
-
-    /// Delete the primed states that are not for one of `keep`.
-    pub fn keep_primed(&self, keep: &[Vec<u32>]) -> io::Result<()> {
-        let keep: Vec<_> = keep.iter().map(|k| self.path(&self.primed, k)).collect();
-        fs::read_dir(&self.primed)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "state" || x == "tmp"))
-            .filter(|p| !keep.contains(p))
-            .try_for_each(fs::remove_file)
+        self.write(&self.primed, ids, st)?;
+        prune(&self.primed, 1)
     }
 
     fn write(&self, dir: &Path, ids: &[u32], st: &mut State) -> io::Result<()> {

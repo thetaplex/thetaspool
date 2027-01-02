@@ -679,9 +679,9 @@ fn saved_states_resume_exactly() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// The states that `prime` makes outlive those of `serve`, until it drops them.
+/// The state that `prime` makes outlives those of `serve`; a new one takes its place.
 #[test]
-fn primed_states_stay() {
+fn a_model_has_one_primed_state_that_stays() {
     let dir = tmpdir("primed");
     let model = Model::open_cpu(&build_model(&dir, false), None, 1 << 30, 2).unwrap();
     let saved = SavedStates::new(dir.join("states"), &model).unwrap();
@@ -700,8 +700,6 @@ fn primed_states_stay() {
     assert!(saved.load(&model, &[3, 1, 4]).is_none());
     assert_eq!(saved.load_primed(&model, &[3, 1, 4]).unwrap().pos, 3);
     saved.save_primed(&[5, 9], &mut state(&[5, 9])).unwrap();
-    assert_eq!(saved.load_primed(&model, &[3, 1, 4]).unwrap().pos, 3);
-    saved.keep_primed(&[vec![5, 9]]).unwrap();
     assert!(saved.load_primed(&model, &[3, 1, 4]).is_none());
     assert_eq!(saved.load_primed(&model, &[5, 9]).unwrap().pos, 2);
     std::fs::remove_dir_all(dir).ok();

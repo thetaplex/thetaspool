@@ -347,6 +347,29 @@ To time agent turns on your machine:
 uv run scripts/agent_bench.py --url http://127.0.0.1:8080/v1
 ```
 
+## Start Pi with skills already read
+
+Skills take minutes to read on a laptop CPU. Read them once for a project, and
+Pi starts with them from then on:
+
+1. Put the server in Pi's `models.json` as a provider with `baseUrl`
+   `http://127.0.0.1:8080/v1`.
+2. Stop the server: `thetaspool service stop`, or end `thetaspool serve`.
+3. In the project folder, run:
+
+   ```bash
+   thetaspool prime qwen4 --skills implement,tdd,code-review -- --thinking low
+   ```
+
+4. Start the server again, and start Pi with the command that `prime` printed.
+
+- The skills come from the project's `.agents/skills`, then `~/.agents/skills`.
+- Prime again after you change the skills, Pi's setup, the model file or the
+  ThetaSpool version, and once for each project folder.
+- gpt-oss puts the date in its prompt, so its state is of use for one day.
+- The states are in `~/.thetaspool/primed`, about 285 MB for three skills with
+  Qwen4. ThetaSpool never deletes them; you can.
+
 ## Run ThetaSpool as a service
 
 Register `thetaspool serve` as a per-user background service so it starts at login and restarts after a crash. On Linux, systemd stops after 5 failed starts in 60 seconds. On macOS, launchd tries again every 10 seconds. On Windows, a small supervisor process (`thetaspool service run`) starts `serve` again and stops after 5 failed starts in 60 seconds. No root or administrator rights are needed.

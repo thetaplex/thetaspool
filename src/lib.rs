@@ -10,6 +10,7 @@ pub mod io;
 pub(crate) mod kv;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod prime;
 pub mod pull;
 pub mod quant;
 pub mod registry;

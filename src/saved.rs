@@ -187,6 +187,9 @@ impl SavedStates {
     /// The state after `ids`, if a sound file holds it.
     pub fn load(&self, model: &Model, ids: &[u32]) -> Option<State> {
         let path = self.path(ids);
+        // One that `prime` made stays for good: `prune` does not see it.
+        let primed = crate::registry::primed_dir(&self.dir).join(path.file_name()?);
+        let path = if primed.exists() { primed } else { path };
         let file = File::options().read(true).write(true).open(&path).ok()?;
         let read = || {
             let left = file.metadata()?.len();
@@ -247,7 +250,7 @@ impl SavedStates {
 
 /// An agent's instructions can hold private text: only the user may read them.
 /// On Windows the user's profile folder already sees to that.
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

@@ -112,7 +112,8 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn data_dir() -> Option<PathBuf> {
+/// `~/.thetaspool`.
+pub fn data_dir() -> Option<PathBuf> {
     env_path("HOME")
         .or_else(|| env_path("USERPROFILE"))
         .map(|h| h.join(".thetaspool"))
@@ -186,6 +187,11 @@ pub fn models_dir() -> Option<PathBuf> {
 /// Folder of `serve`'s saved prompt states: `~/.thetaspool/states`.
 pub fn states_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("states"))
+}
+
+/// Folder of the states that `prime` made, next to that of `serve`'s own.
+pub fn primed_dir(states: &Path) -> PathBuf {
+    states.with_file_name("primed")
 }
 
 /// One status line for `thetaspool list`, with `widths` of the name and repo columns.

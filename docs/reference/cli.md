@@ -63,6 +63,23 @@ higher, with the finish reason `length`.
 
 Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--cpu`, `--direct-io`, `--no-lock`, `--mtp`, `--draft` as for `run`.
 
+## `thetaspool prime <model> --skills A,B [options] [-- agent options]`
+
+Read skills for a coding agent once, and keep the state in `~/.thetaspool/primed`
+for `serve`. Run it in the project folder, with no server on the port. It prints
+the command that starts the agent with these skills.
+[How to use it](../how-to/run-and-serve.md#start-pi-with-skills-already-read).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--skills A,B` | required | Skill names, looked up in the project's `.agents/skills` and then `~/.agents/skills` |
+| `--agent NAME` | `pi` | The agent. Only `pi` is supported |
+| `--port P` | 8080 | The port in the agent's settings for this server |
+| `-- OPTIONS` | none | Options for the agent. Use the same ones when you start it later |
+
+It also takes the options of `serve`. Pass those that you serve with if they
+change the backend or drafting (`--cpu`, `--mtp`): the state fits only the same ones.
+
 ## `thetaspool bench-io <model> [options]`
 
 Load experts with uniformly random routing and no compute. Reports ms per token,

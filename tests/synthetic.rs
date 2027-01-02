@@ -679,6 +679,28 @@ fn saved_states_resume_exactly() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// `prime` moves a state next to `states`: it is used, and never pruned.
+#[test]
+fn primed_states_stay() {
+    let dir = tmpdir("primed");
+    let model = Model::open_cpu(&build_model(&dir, false), None, 1 << 30, 2).unwrap();
+    let states = dir.join("states");
+    let saved = SavedStates::new(states.clone(), &model).unwrap();
+    let save = |ids: &[u32]| {
+        let mut st = model.new_state();
+        model.forward_batch(&mut st, ids, None).unwrap();
+        saved.save(ids, &mut st).unwrap();
+    };
+    save(&[3, 1, 4]);
+    std::fs::rename(&states, thetaspool::registry::primed_dir(&states)).unwrap();
+    for i in 0..6 {
+        save(&[i, 7, 8]);
+    }
+    assert!(saved.load(&model, &[0, 7, 8]).is_none());
+    assert_eq!(saved.load(&model, &[3, 1, 4]).unwrap().pos, 3);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn unsound_saved_states_are_not_used() {
     let dir = tmpdir("saved-unsound");

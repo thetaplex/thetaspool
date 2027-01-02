@@ -14,6 +14,7 @@ use thetaspool::tokenizer::Tokenizer;
 const USAGE: &str = "usage:
   thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
   thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--log FILE] [model options as for run]
+  thetaspool prime <model> --skills A,B [--agent pi] [--port P] [serve options] [-- agent options]
   thetaspool pull <name> [--mtp]
   thetaspool list
   thetaspool service install <model> [serve options]
@@ -64,7 +65,8 @@ impl Args {
     fn from(args: impl Iterator<Item = String>) -> Self {
         let mut pos = Vec::new();
         let mut flags = BTreeMap::new();
-        let mut it = args.peekable();
+        // What follows `--` is for the agent of `prime`.
+        let mut it = args.take_while(|a| a != "--").peekable();
         while let Some(a) = it.next() {
             if let Some(k) = a
                 .strip_prefix("--")
@@ -177,6 +179,27 @@ fn main() {
             let t = Tokenizer::from_gguf(&g).unwrap_or_else(|e| die(e));
             let ids = t.encode(&a.pos[2..].join(" ")).unwrap_or_else(|e| die(e));
             println!("{ids:?}\n{:?}", t.decode(&ids));
+        }
+        (Some("prime"), Some(_)) => {
+            let own = ["skills", "agent", "port", "host"];
+            let serve: Vec<String> = a
+                .flags
+                .iter()
+                .filter(|(k, _)| !own.contains(&k.as_str()))
+                .flat_map(|(k, v)| [format!("--{k}"), v.clone()])
+                .filter(|s| !s.is_empty())
+                .collect();
+            let extra: Vec<String> = std::env::args().skip_while(|s| s != "--").skip(1).collect();
+            let text = |k: &str, d: &str| a.get(k, d.to_string());
+            thetaspool::prime::prime(
+                &a.pos[1],
+                &text("agent", "pi"),
+                &text("skills", ""),
+                a.get("port", 8080),
+                &serve,
+                &extra,
+            )
+            .unwrap_or_else(|e| die(e));
         }
         (Some("pull"), Some(_)) => {
             thetaspool::pull::pull(&a.pos[1], a.has("mtp")).unwrap_or_else(|e| die(e));

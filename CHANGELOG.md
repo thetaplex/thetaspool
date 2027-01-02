@@ -15,6 +15,10 @@ All notable changes are recorded here. The format follows
 - Attention on the CPU is faster, which helps most in long conversations (ADR 53). Adding about 4,000 tokens to a 4,146-token gpt-oss-20b conversation takes 12.7 s in attention where it took 32.4 s, and the whole request 40 s where it took 59 s (M3 Pro). On an i7-1265U laptop the attention takes 37.7 s where it took 110.8 s. Prompts of about 5,000 tokens are 13% faster with Gemma 4 and 25% faster with Inkling 2 Mini (M3 Pro, one run each). The reply wording can differ from earlier versions.
 - Windows: ThetaSpool asks Windows not to slow it down to save power (ADR 51). The text does not change.
 
+### Fixed
+
+- `serve` sends a comment every 15 seconds while a streamed request waits or its prompt is read. Agents that give up on a silent server, such as Pi after 5 minutes, no longer drop long requests.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

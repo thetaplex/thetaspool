@@ -50,7 +50,7 @@ See [2026-12-18-trunk-copy.md](2026-12-18-trunk-copy.md) for agent turns with th
 
 See [2026-12-25-windows-laptop-cpu.md](2026-12-25-windows-laptop-cpu.md) for all three models against llama.cpp on a 16 GB Windows laptop.
 
-See [2026-12-31-windows-laptop-cpu.md](2026-12-31-windows-laptop-cpu.md) for five models and an agent task against llama.cpp on a 16 GB Windows laptop.
+See [2027-01-02-windows-laptop-cpu.md](2027-01-02-windows-laptop-cpu.md) for five models and an agent task against llama.cpp on a 16 GB Windows laptop.
 
 Before and after comparisons of later changes: [CUDA on a T4](2026-12-24-cuda-t4.md),
 [Metal replies](2026-12-24-metal-m3-pro.md),

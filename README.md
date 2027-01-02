@@ -27,17 +27,17 @@ https://github.com/user-attachments/assets/f004cd5f-0662-420c-a7cc-a2590fa0c281
 
 ### 3. Against `llama.cpp` on a 16 GB Windows laptop
 
-CPU only (Intel Core i7-1265U), ThetaSpool 0.3.0, one prompt of about 570 tokens and a 64-token reply, no drafts, in tok/s:
+CPU only (Intel Core i7-1265U), ThetaSpool `main` after 0.3.0, one prompt of about 570 tokens and a 64-token reply, no drafts, in tok/s:
 
 | Model | Prompt, ThetaSpool | Prompt, `llama.cpp` | Reply, ThetaSpool | Reply, `llama.cpp` |
 |---|---:|---:|---:|---:|
-| gpt-oss-20b | 33.1 | 16.8 | 9.1 | 6.6 |
-| Gemma 4 26B A4B | 25.5 | 12.0 | 6.8 | 4.7 |
-| Inkling 2 Mini | 12.8 | 7.8 | 3.7 | 2.4 |
-| Qwen4 35B A3B | 20.8 | 10.8 | 5.7 | 3.7 |
-| Qwen3.8-Flash-Next (177B) | 7.9 | 2.7 | 2.1 | 0.7 |
+| gpt-oss-20b | 36.4 | 20.0 | 10.2 | 8.8 |
+| Gemma 4 26B A4B | 25.6 | 12.8 | 6.3 | 3.9 |
+| Inkling 2 Mini | 13.1 | 8.0 | 3.8 | 2.1 |
+| Qwen4 35B A3B | 21.9 | 11.3 | 5.5 | 3.4 |
+| Qwen3.8-Flash-Next (177B) | 7.5 | 2.6 | 2.0 | 0.7 |
 
-Means of two runs, with `llama.cpp --no-repack`. The gpt-oss-20b reply lead is not stable: the second run was almost a tie. See [the setup, both runs and the limits](docs/reference/benchmarks/2026-12-31-windows-laptop-cpu.md).
+Means of two runs, with `llama.cpp --no-repack`. The gpt-oss-20b reply lead is small and changes from day to day. See [the setup, both runs and the limits](docs/reference/benchmarks/2027-01-02-windows-laptop-cpu.md).
 
 ---
 

@@ -23,4 +23,8 @@ refuses, ThetaSpool goes on without a message.
 
 - The text does not change. macOS and Linux do not change.
 - A laptop on battery can use more power while ThetaSpool computes.
-- No speed was measured for this change yet.
+- On an i7-1265U laptop (15.4 GB RAM, Windows 11, AC power), the docs task of
+  `scripts/agent_bench.py` with gpt-oss-20b on the CPU, and `serve` started by a
+  hidden scheduled task, took 64.2 and 70.9 s with this change, and 76.5 and
+  85.4 s without it (two runs each, in the order without, with, with, without).
+- On the same laptop, `run` in a desktop window in front showed no clear gain.

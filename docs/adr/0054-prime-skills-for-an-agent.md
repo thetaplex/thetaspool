@@ -15,36 +15,41 @@ instructions (ADR 52), but skills are not in them.
 ## Decision
 
 - `skills` in `~/.thetaspool/config.yaml` lists skills from `~/.agents/skills`.
-  `serve` puts their full text before the instructions of each request that has
-  tools. A request without tools, a plain chat, does not change.
-- `thetaspool prime <model>` is run once after the list changes. It reads the
-  skills and saves the state after them in `~/.thetaspool/primed/<model>/`. A
-  new state takes the place of the model's last one.
-- `serve` loads that state. It never makes, changes or deletes one.
-- To make the state, `prime` serves one request of the agent. Most templates put
-  the tools before the instructions, so only the agent can make the same tokens.
-- `prime` gives Pi the name of the local provider, so the request cannot go to a
-  cloud model.
+- `thetaspool prime <model>` saves states in `~/.thetaspool/primed/<model>/`: one
+  for each skill, and one for the whole list. It keeps states that still fit, and
+  deletes the model's others.
+- `serve` puts the full text of the skills before the instructions of each request
+  that has tools, and loads their state. `--skills A,B` picks some of the list, and
+  `--skills none` none; the default is all. A plain chat does not change.
+- `serve` never makes, changes or deletes a primed state.
+- `prime` first runs the agent once and takes the tools from its request, as most
+  templates put them before the instructions. It answers that request itself, so
+  the agent does not wait for the model. Pi gets the name of the local provider,
+  so the request cannot go to a cloud model.
 
 ## Alternatives considered
 
-- One state for each skill, joined as needed. A state depends on all the text
-  before it. Three of four Qwen4 layers keep a running summary, which cannot be
-  joined; attention keys and values could be, but only approximately.
-- A state for each set of skills. Sets overlap, and each takes 150 MB or more.
+- Join the states of the picked skills. A state depends on all the text before it.
+  Three of four Qwen4 layers keep a running summary, which cannot be joined;
+  attention keys and values could be, but only approximately.
+- A state for each set of skills. Eight skills have 255 sets, of 90 MB or more each.
 - Put the skills in the agent's own settings. Then they come after text that
   changes with the agent and project.
 - Prime inside `serve`. Each start with a new list would block the first user.
 
 ## Consequences
 
-- One state serves all project folders. It fits one agent's tools, thinking level,
-  skills, model file, backend and ThetaSpool version; after a change of these,
-  prime again. Without a fitting state `serve` still works, and says so.
+- A pick of several skills, but not all, loads the state of the first one in the
+  config's order. `serve` reads the others once, and says so; ADR 52 then keeps
+  the result.
+- The states serve all project folders. They fit one agent's tools, thinking level,
+  skill texts, model file, backend and ThetaSpool version; after a change of these,
+  prime again.
+- Three skills with Qwen4 take 490 MB in four files.
 - The agent's own text after the skills is read once for each project, and then
   kept by ADR 52. Pi lists every installed skill there: about 4,800 tokens with
   54 skills.
-- The list is for the whole server, and a change needs a restart. The skills take
+- The pick is for the whole server, and a change needs a restart. The skills take
   up context in every agent session.
 - gpt-oss's template puts the date first, so its state is of use for one day.
   `prime` warns about it.

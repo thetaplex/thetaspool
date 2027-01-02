@@ -59,14 +59,15 @@ higher, with the finish reason `length`.
 | `--alias NAME` | the GGUF's `general.name`, lower-case (`qwen4-35b-a3b`) | Model name reported by the API |
 | `--states N` | 4 | Model states kept in memory for reuse |
 | `--no-saved-states` | off | Do not save or use prompt states on disk (`~/.thetaspool/states`) |
+| `--skills A,B` | all | Which of the config file's `skills` to give to agents; `none` for none |
 | `--log FILE` | none | Append stdout and stderr to FILE (for services) |
 
 Also `--budget-gb`, `--threads`, `--batch`, `--io-threads`, `--cpu`, `--direct-io`, `--no-lock`, `--mtp`, `--draft` as for `run`.
 
 ## `thetaspool prime <model> [options] [-- agent options]`
 
-Read the config file's `skills` for a coding agent once, and keep the state in
-`~/.thetaspool/primed/<model>` for `serve`. No server may run on the port.
+Read the config file's `skills` for a coding agent once, and keep a state for each
+skill, and one for all, in `~/.thetaspool/primed/<model>` for `serve`. No server may run on the port.
 [How to use it](../how-to/run-and-serve.md#start-pi-with-skills-already-read).
 
 | Option | Default | Meaning |

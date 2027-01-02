@@ -13,7 +13,7 @@ use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
   thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
-  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--log FILE] [model options as for run]
+  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--skills A,B | none] [--log FILE] [model options as for run]
   thetaspool prime <model> [--agent pi] [--port P] [model options as for run] [-- agent options]
   thetaspool pull <name> [--mtp]
   thetaspool list
@@ -155,11 +155,18 @@ fn main() {
         }
         (Some("prime"), Some(p)) => {
             let extra: Vec<String> = std::env::args().skip_while(|s| s != "--").skip(1).collect();
-            let port = a.get("port", 8080);
-            let agent =
-                thetaspool::prime::Agent::find(&a.get("agent", "pi".to_string()), port, &a.pos[1])
-                    .unwrap_or_else(|e| die(e));
-            agent.run(engine(&p, &a), &extra).unwrap_or_else(|e| die(e));
+            if a.has("skills") {
+                die("prime makes the states of all skills in the config; --skills is for serve");
+            }
+            let agent = a.get("agent", "pi".to_string());
+            // The agent's request first: it fails at once, and the model takes long to open.
+            let req = thetaspool::prime::request(&agent, a.get("port", 8080), &a.pos[1], &extra)
+                .unwrap_or_else(|e| die(e));
+            let engine = engine(&p, &a);
+            engine.prime(&req).unwrap_or_else(|e| die(e));
+            if let Some(s) = &engine.saved {
+                println!("primed: {}", s.primed().display());
+            }
         }
         (Some("pull"), Some(_)) => {
             thetaspool::pull::pull(&a.pos[1], a.has("mtp")).unwrap_or_else(|e| die(e));
@@ -197,7 +204,7 @@ fn main() {
 fn engine(p: &Path, a: &Args) -> thetaspool::server::Engine {
     // Before the model, which takes long to open.
     let skills = thetaspool::registry::skills()
-        .and_then(|names| thetaspool::prime::skills_text(&names))
+        .and_then(|all| thetaspool::prime::skills(all, a.flags.get("skills").map(String::as_str)))
         .unwrap_or_else(|e| die(e));
     let (model, tok) = open_model(p, a, true).unwrap_or_else(|e| die(e));
     let name = a.get("alias", model.name());

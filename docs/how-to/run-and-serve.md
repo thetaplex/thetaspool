@@ -369,14 +369,22 @@ from then on, in every project:
 
 5. Start the server and Pi as usual. Name a skill to use it: "use `tdd`".
 
+To load only some of them, pick them when you start the server:
+
+```bash
+thetaspool serve qwen4 --skills tdd,code-review   # or --skills none
+```
+
+- One skill, or all of them, load from disk. For several but not all, the first in
+  the config's order does, and the others are read once.
 - Prime again after you change the list, a skill, Pi's tools or thinking level, the
-  model file or the ThetaSpool version. The new state takes the place of the old one.
+  model file or the ThetaSpool version. Only what changed is read again.
 - `serve` gives the skills only to requests with tools. Plain chats do not change.
 - The first session in a project still reads Pi's own text, which lists every
   installed skill. Fewer installed skills make it shorter.
 - gpt-oss puts the date in its prompt, so its state is of use for one day.
-- A state is in `~/.thetaspool/primed/<model>`, about 155 MB for three skills with
-  Qwen4. You can delete it at any time.
+- The states are in `~/.thetaspool/primed/<model>`, about 490 MB for three skills with
+  Qwen4. You can delete them at any time.
 
 ## Run ThetaSpool as a service
 

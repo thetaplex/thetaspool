@@ -7,6 +7,7 @@
 //! likely to diverge: at the start of the reply, and after the reply ends.
 
 use crate::model::{Arch, Model, State};
+use crate::prime::{Skill, skills_text};
 use crate::saved::{MIN_TOKENS, SavedStates};
 use crate::tokenizer::Tokenizer;
 use serde_json::{Value, json};
@@ -683,22 +684,27 @@ fn first_user(ids: &[u32], starts: &[u32], user: &[u32]) -> Option<usize> {
     })
 }
 
-/// How many of the prompt's tokens `ids` end with or before `text`, if it is
-/// there. A token that spans the end is not counted, so the number depends only
-/// on what comes up to `text` and the separator after it.
-fn tokens_to_end_of(
+/// Where in the prompt's tokens `ids` the note before the skills ends, and then
+/// each skill; empty without skills in it. A token that spans an end is not
+/// counted, so a number depends only on the text up to there and the separator.
+fn skill_ends(
     tok: &Tokenizer,
     prompt: &str,
-    text: &str,
+    skills: &[Skill],
     ids: &[u32],
-) -> io::Result<Option<usize>> {
-    let Some(i) = prompt.find(text) else {
-        return Ok(None);
+) -> io::Result<Vec<usize>> {
+    let Some(at) = prompt
+        .find(&skills_text(skills))
+        .filter(|_| !skills.is_empty())
+    else {
+        return Ok(vec![]);
     };
-    let head = tok.encode(&prompt[..i + text.len()])?;
-    Ok(Some(
-        head.iter().zip(ids).take_while(|(a, b)| a == b).count(),
-    ))
+    (0..=skills.len())
+        .map(|k| {
+            let head = tok.encode(&prompt[..at + skills_text(&skills[..k]).len()])?;
+            Ok(head.iter().zip(ids).take_while(|(a, b)| a == b).count())
+        })
+        .collect()
 }
 
 /// Put `skills` before the instructions of `messages`.
@@ -751,11 +757,8 @@ pub struct Engine {
     pub draft: usize,
     /// Prompt states on disk, if `serve` keeps them.
     pub saved: Option<SavedStates>,
-    /// The text of the config's skills, put before an agent's instructions.
-    pub skills: Option<String>,
-    /// `prime` runs: keep the state after the skills, not the one after the
-    /// agent's instructions.
-    pub priming: bool,
+    /// The skills put before an agent's instructions (ADR 54).
+    pub skills: Vec<Skill>,
     stop: Vec<u32>,
     /// The end tokens after which the next request goes on.
     turn_end: Vec<u32>,
@@ -806,8 +809,7 @@ impl Engine {
             name,
             draft: 0,
             saved: None,
-            skills: None,
-            priming: false,
+            skills: vec![],
             stop,
             turn_end,
         })
@@ -862,24 +864,28 @@ impl Engine {
             .collect();
         let mut head = first_user(&ids, &starts, &user)
             .filter(|&n| self.saved.is_some() && n > done && n >= MIN_TOKENS);
-        if let (Some(d), Some(n)) = (&self.saved, head.filter(|_| !self.priming))
+        if let (Some(d), Some(n)) = (&self.saved, head)
             && let Some(x) = d.load(&self.model, &ids[..n])
         {
             (st, done, head) = (x, n, None);
         }
-        let skills = match &self.skills {
-            Some(s) => tokens_to_end_of(&self.tok, prompt, s, &ids)?,
-            None => None,
-        };
-        let skills = skills.filter(|&n| self.saved.is_some() && n > done && n >= MIN_TOKENS);
-        if self.priming {
-            head = skills;
-        } else if let (Some(d), Some(n)) = (&self.saved, skills) {
-            match d.load_primed(&self.model, &ids[..n]) {
-                Some(x) => (st, done) = (x, n),
-                None => eprintln!(
-                    "note: no primed state fits this request's skills: `thetaspool prime` makes one"
-                ),
+        if let Some(d) = self.saved.as_ref().filter(|_| done == 0) {
+            let ends = skill_ends(&self.tok, prompt, &self.skills, &ids)?;
+            let n = ends.len().saturating_sub(1);
+            let found = (1..=n).rev().find_map(|k| {
+                let st = d.load_primed(&self.model, &ids[..ends[k]])?;
+                Some((k, st, ends[k]))
+            });
+            let k = found.as_ref().map_or(0, |f| f.0);
+            if let Some((_, x, at)) = found {
+                (st, done) = (x, at);
+            }
+            if k < n {
+                let names: Vec<_> = self.skills[k..].iter().map(|s| s.name.as_str()).collect();
+                eprintln!(
+                    "reading skills without a primed state: {}",
+                    names.join(", ")
+                );
             }
         }
         s.cached_tokens = done;
@@ -899,10 +905,7 @@ impl Engine {
         for b in stops {
             self.prefill(&mut st, &ids[at..b])?;
             if let Some(d) = self.saved.as_ref().filter(|_| head == Some(b))
-                && let Err(e) = match self.priming {
-                    true => d.save_primed(&ids[..b], &mut st),
-                    false => d.save(&ids[..b], &mut st),
-                }
+                && let Err(e) = d.save(&ids[..b], &mut st)
             {
                 eprintln!("warning: cannot save the prompt state: {e}");
             }
@@ -984,6 +987,80 @@ impl Engine {
         Ok((text, s))
     }
 
+    /// The prompt of a `/v1/chat/completions` body, and its tools.
+    fn render_chat(&self, req: &Value, skills: &[Skill]) -> io::Result<(String, Value)> {
+        let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
+        normalize_messages(&mut messages);
+        let tools = req.get("tools").cloned().unwrap_or(json!([]));
+        // A request with tools is an agent's; plain chats stay as they are.
+        if !skills.is_empty() && tools.as_array().is_some_and(|t| !t.is_empty()) {
+            add_skills(&mut messages, &skills_text(skills));
+        }
+        let mut opts = template_opts(req);
+        // Inkling 2 has no switch: its lowest effort is the number 0.
+        if self.model.cfg.arch == Arch::Inkling && opts["enable_thinking"] == json!(false) {
+            opts["reasoning_effort"] = json!("none");
+        }
+        Ok((self.template.render(&messages, &tools, &opts)?, tools))
+    }
+
+    /// Save a state for each of the skills, and one for all of them, as they
+    /// follow the tools of the agent's request `req`. States already there stay;
+    /// the model's others go.
+    pub fn prime(&self, req: &Value) -> io::Result<()> {
+        let saved = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| io::Error::other("prime cannot run with --no-saved-states"))?;
+        let mut sets = vec![&self.skills[..]];
+        // The first skill's own state is on the way to the one for all.
+        sets.extend(self.skills.chunks(1).skip(1));
+        // The state before the first skill, which all sets share.
+        let mut base: Option<(Vec<u32>, State)> = None;
+        let mut keep = vec![];
+        for set in sets {
+            let prompt = self.render_chat(req, set)?.0;
+            let ids = self.tok.encode(&prompt)?;
+            let ends = skill_ends(&self.tok, &prompt, set, &ids)?;
+            let &[start, first, ..] = &ends[..] else {
+                return Err(io::Error::other("the agent's request has no tools"));
+            };
+            let last = ends[set.len()];
+            let mut wanted = vec![(first, set[0].name.as_str())];
+            if last > first {
+                wanted.push((last, "all"));
+            }
+            let (mut st, mut at) = match &base {
+                Some((b, st)) if ids.starts_with(b) => (st.clone(), b.len()),
+                _ => (self.model.new_state(), 0),
+            };
+            let mut admitted = false;
+            for (end, name) in wanted {
+                keep.push(ids[..end].to_vec());
+                if let Some(x) = saved.load_primed(&self.model, &ids[..end]) {
+                    (st, at) = (x, end);
+                    eprintln!("{name}: already primed");
+                    continue;
+                }
+                let t = Instant::now();
+                let held = base.as_ref().map_or(0, |b| b.1.bytes() as u64);
+                if !std::mem::replace(&mut admitted, true) {
+                    self.model.admit(&mut st, last - at, last, self.batch, held);
+                }
+                if at < start {
+                    self.prefill(&mut st, &ids[at..start])?;
+                    base = Some((ids[..start].to_vec(), st.clone()));
+                    at = start;
+                }
+                self.prefill(&mut st, &ids[at..end])?;
+                at = end;
+                saved.save_primed(&ids[..end], &mut st)?;
+                eprintln!("{name}: {end} tokens, {:.0} s", t.elapsed().as_secs_f64());
+            }
+        }
+        saved.keep_primed(&keep)
+    }
+
     /// Handle a `/v1/chat/completions` body. With `stream`, `sse` receives
     /// each event's JSON.
     pub fn chat(
@@ -991,22 +1068,8 @@ impl Engine {
         req: &Value,
         mut sse: Option<&mut dyn FnMut(&Value) -> bool>,
     ) -> io::Result<Value> {
-        let mut messages = req.get("messages").cloned().unwrap_or(json!([]));
-        normalize_messages(&mut messages);
-        let tools = req.get("tools").cloned().unwrap_or(json!([]));
-        // A request with tools is an agent's; plain chats stay as they are.
-        if let Some(s) = &self.skills
-            && tools.as_array().is_some_and(|t| !t.is_empty())
-        {
-            add_skills(&mut messages, s);
-        }
-        let mut opts = template_opts(req);
+        let (prompt, tools) = self.render_chat(req, &self.skills)?;
         let inkling = self.model.cfg.arch == Arch::Inkling;
-        // Inkling 2 has no switch: its lowest effort is the number 0.
-        if inkling && opts["enable_thinking"] == json!(false) {
-            opts["reasoning_effort"] = json!("none");
-        }
-        let prompt = self.template.render(&messages, &tools, &opts)?;
         let gemma = self.model.cfg.arch == Arch::Gemma4;
         let thinking = match gemma {
             true => opens_channel(&prompt),
@@ -1869,6 +1932,35 @@ fn handle(engine: &Mutex<Engine>, stream: TcpStream) -> io::Result<()> {
             404,
             &format!("no route for {} {}", req.method, req.path),
         ),
+    }
+}
+
+/// Answer "OK" to what a coding agent sends to `listener`, and return its first
+/// request with tools. For `prime`, which needs only the request.
+pub fn agent_request(listener: &TcpListener) -> io::Result<Value> {
+    loop {
+        let mut s = listener.accept()?.0;
+        let Ok(req) = read_request(&mut BufReader::new(s.try_clone()?)) else {
+            continue;
+        };
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        if !req.path.starts_with("/v1/chat/completions") {
+            error(&mut s, 404, "not found")?;
+            continue;
+        }
+        let choice = |k: &str| {
+            json!({"id": "prime", "created": 0, "model": "prime",
+                "choices": [{"index": 0, k: {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
+        };
+        if body["stream"] == true {
+            stream_head(&mut s)?;
+            write!(s, "data: {}\n\ndata: [DONE]\n\n", choice("delta"))?;
+        } else {
+            respond(&mut s, 200, &choice("message"))?;
+        }
+        if body["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+            return Ok(body);
+        }
     }
 }
 

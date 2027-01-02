@@ -8,7 +8,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
-- `skills` in `config.yaml` lists skills from `~/.agents/skills` that `serve` gives to agents, and `thetaspool prime <model>` reads them once and keeps the state in `~/.thetaspool/primed/<model>` (ADR 54). One state serves all projects. Only Pi is supported, and a gpt-oss state is of use for one day.
+- `skills` in `config.yaml` lists skills from `~/.agents/skills` that `serve` gives to agents; `serve --skills A,B` picks some of them. `thetaspool prime <model>` reads them once and keeps a state for each skill, and one for all, in `~/.thetaspool/primed/<model>` (ADR 54). Only Pi is supported, and a gpt-oss state is of use for one day.
 - `serve` saves the state after an agent's instructions and tools in `~/.thetaspool/states`, and uses it after a restart (ADR 52). User messages and replies are not saved. With gpt-oss-20b on the CPU (M3 Pro), the first request after a restart, 3,882 prompt tokens, takes 2.2 s where it took 36.9 s. `--no-saved-states` turns it off.
 
 ### Changed

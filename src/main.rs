@@ -13,7 +13,7 @@ use thetaspool::tokenizer::Tokenizer;
 
 const USAGE: &str = "usage:
   thetaspool run <model> [-p PROMPT] [-n TOKENS] [--budget-gb GB] [--threads N] [--batch N] [--io-threads N] [--cpu] [--direct-io] [--no-lock] [--raw] [--raw-output] [--think] [--mtp [FILE]] [--draft N] [--repeat N] [--ignore-eos]
-  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--log FILE] [model options as for run]
+  thetaspool serve <model> [--host H] [--port P] [--alias NAME] [--states N] [--no-saved-states] [--log FILE] [model options as for run]
   thetaspool pull <name> [--mtp]
   thetaspool list
   thetaspool service install <model> [serve options]
@@ -41,7 +41,8 @@ struct Args {
 }
 
 /// Flags that never take a value, so the word after them stays positional.
-const SWITCHES: [&str; 11] = [
+const SWITCHES: [&str; 12] = [
+    "no-saved-states",
     "cpu",
     "ignore-eos",
     "raw",
@@ -156,6 +157,14 @@ fn main() {
             } else {
                 0
             };
+            if let Some(dir) =
+                thetaspool::registry::states_dir().filter(|_| !a.has("no-saved-states"))
+            {
+                match thetaspool::saved::SavedStates::new(dir, &engine.model) {
+                    Ok(s) => engine.saved = Some(s),
+                    Err(e) => eprintln!("warning: not saving prompt states: {e}"),
+                }
+            }
             let addr = format!(
                 "{}:{}",
                 a.get("host", "127.0.0.1".to_string()),

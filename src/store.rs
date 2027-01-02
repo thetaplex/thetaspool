@@ -35,8 +35,9 @@ struct CudaStore {
 /// # Safety
 /// Any bytes, all zeros too, must be a valid value.
 pub unsafe trait Elem: Copy + Default + Send + Sync + 'static {}
-// SAFETY: every bit pattern is an f32, and every one a `Half`'s u16.
+// SAFETY: every bit pattern is an f32 and a u32, and every one a `Half`'s u16.
 unsafe impl Elem for f32 {}
+unsafe impl Elem for u32 {}
 unsafe impl Elem for crate::kv::Half {}
 
 /// Lengths and indices count values, not bytes.

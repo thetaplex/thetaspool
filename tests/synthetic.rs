@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use thetaspool::gguf::Gguf;
 use thetaspool::model::{Model, pick};
+use thetaspool::saved::SavedStates;
 use thetaspool::tokenizer::Tokenizer;
 
 // Tiny dimensions; layer 3 is full attention, the rest DeltaNet.
@@ -634,6 +635,105 @@ fn prompt_state_snapshot_resumes_exactly() {
         .map(|&t| model.forward(&mut resumed, t, None).unwrap())
         .collect();
     assert_eq!(first, second);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Saves the state after a prefix, loads it, and goes on from both.
+fn check_saved_state(name: &str, model: &Model) {
+    let dir = tmpdir(&format!("saved-{name}"));
+    let saved = SavedStates::new(dir.join("states"), model).unwrap();
+    let ids: Vec<u32> = (0..23).map(|i| (i * 11 + 5) % I_VOCAB as u32).collect();
+    let mut st = model.new_state();
+    model.forward_batch(&mut st, &ids, None).unwrap();
+    assert!(saved.load(model, &ids).is_none());
+    saved.save(&ids, &mut st).unwrap();
+    let mut back = saved.load(model, &ids).expect("the saved state");
+    assert_eq!((back.pos, back.bytes()), (st.pos, st.bytes()), "{name}");
+    assert!(saved.load(model, &ids[..22]).is_none());
+    for t in [4, 9, 1, 30, 22] {
+        assert_eq!(
+            model.draft(&mut st, t, 3).unwrap(),
+            model.draft(&mut back, t, 3).unwrap()
+        );
+        let want = model.forward(&mut st, t, None).unwrap();
+        assert_eq!(want, model.forward(&mut back, t, None).unwrap(), "{name}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn saved_states_resume_exactly() {
+    let dir = tmpdir("saved-models");
+    let (path, mtp) = build(&dir, false, true);
+    let (oss, side) = (build_oss(&dir), build_eagle(&dir, "eagle3-oss.gguf", OSS));
+    let open = |p: &Path, m: Option<&Path>| Model::open_cpu(p, m, 1 << 30, 2).unwrap();
+    check_saved_state("qwen", &open(&path, None));
+    check_saved_state("qwen-mtp", &open(&path, mtp.as_deref()));
+    check_saved_state("oss", &open(&oss, None));
+    check_saved_state("oss-eagle", &open(&oss, Some(&side)));
+    check_saved_state("gemma4", &open(&build_gemma(&dir, false, true).0, None));
+    check_saved_state("inkling", &open(&build_inkling(&dir, true, |_| {}).0, None));
+    // The same on this machine's GPU, if it has one.
+    check_saved_state("qwen-gpu", &Model::open(&path, None, 1 << 30, 2).unwrap());
+    check_saved_state("oss-gpu", &Model::open(&oss, None, 1 << 30, 2).unwrap());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn unsound_saved_states_are_not_used() {
+    let dir = tmpdir("saved-unsound");
+    let path = build_model(&dir, false);
+    let model = Model::open_cpu(&path, None, 1 << 30, 2).unwrap();
+    let states = dir.join("states");
+    let saved = SavedStates::new(states.clone(), &model).unwrap();
+    let save = |ids: &[u32]| {
+        let mut st = model.new_state();
+        model.forward_batch(&mut st, ids, None).unwrap();
+        saved.save(ids, &mut st).unwrap();
+    };
+    let files = || -> Vec<PathBuf> {
+        let all = std::fs::read_dir(&states).unwrap();
+        all.map(|e| e.unwrap().path()).collect()
+    };
+    let ids = [3, 1, 4, 1, 5];
+    save(&ids);
+    let file = files().pop().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&states), mode(&file)), (0o700, 0o600));
+    }
+    let whole = std::fs::read(&file).unwrap();
+    // Any one damaged byte, and any cut, is noticed.
+    for i in (0..whole.len()).step_by(whole.len() / 150 + 1) {
+        let mut bad = whole.clone();
+        bad[i] ^= 0x40;
+        std::fs::write(&file, &bad).unwrap();
+        assert!(saved.load(&model, &ids).is_none(), "byte {i}");
+        std::fs::write(&file, &whole[..i]).unwrap();
+        assert!(saved.load(&model, &ids).is_none(), "cut at {i}");
+    }
+    std::fs::write(&file, &whole).unwrap();
+    assert!(saved.load(&model, &ids).is_some());
+    // A changed model file makes other states.
+    let f = std::fs::File::options().append(true).open(&path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let other = SavedStates::new(states.clone(), &model).unwrap();
+    assert!(other.load(&model, &ids).is_none());
+    // Four files stay; `ids` was used after the others were written.
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(20));
+    for t in 10..13 {
+        tick();
+        save(&[t, 2, 3]);
+    }
+    tick();
+    assert!(saved.load(&model, &ids).is_some());
+    tick();
+    save(&[13, 2, 3]);
+    assert_eq!(files().len(), 4);
+    assert!(saved.load(&model, &ids).is_some());
+    assert!(saved.load(&model, &[10, 2, 3]).is_none());
     std::fs::remove_dir_all(dir).ok();
 }
 

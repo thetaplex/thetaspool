@@ -13,6 +13,7 @@ pub mod metal;
 pub mod pull;
 pub mod quant;
 pub mod registry;
+pub mod saved;
 pub mod server;
 pub mod service;
 pub mod store;

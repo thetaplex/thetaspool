@@ -326,6 +326,12 @@ Tips for agents:
 - Requests run one at a time. The server keeps the model state of recent turns,
   so each turn processes only the new tokens; `usage.prompt_tokens_details.cached_tokens`
   shows how many were reused.
+- The state after the instructions and tools is also saved in
+  `~/.thetaspool/states`, so the first turn after a restart is quick too. Your
+  messages and the replies are not saved. It keeps four files, of about 200 MB
+  each for gpt-oss and Qwen4 and about 900 MB for Gemma 4 and
+  Inkling 2 Mini. `--no-saved-states`
+  turns this off; you can delete the folder at any time.
 - `reasoning_effort` controls thinking: `off` for Qwen4 gives the quickest
   turns; gpt-oss takes `low`, `medium` or `high`.
 - Reading new text is the slow part on 8 GB: each prompt reads most of the

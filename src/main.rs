@@ -237,8 +237,37 @@ fn thread_counts(flag: Option<usize>, reply: usize, cores: usize, cpu: bool) -> 
     }
 }
 
+/// Ask Windows not to slow this process down to save power. Windows 11 can
+/// otherwise run its threads at a low clock or on few cores (ADR 51). Older
+/// versions refuse, and nothing changes.
+#[cfg(windows)]
+fn no_power_throttling() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    // In the control mask but not in the state mask: throttling off.
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `state` lives through the call, and the size is its own.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+}
+
 /// Build the thread pool. Call before any compute.
 fn start_threads(a: &Args, cpu: bool) {
+    #[cfg(windows)]
+    no_power_throttling();
     let flag = a.has("threads").then(|| a.get("threads", 0));
     let (pool, reply) = thread_counts(flag, performance_cores(), physical_cores(), cpu);
     let built = rayon::ThreadPoolBuilder::new()

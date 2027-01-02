@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Windows: ThetaSpool asks Windows not to slow it down to save power (ADR 51). The text does not change.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
@@ -28,7 +32,7 @@ All notable changes are recorded here. The format follows
 - A reply token on the CPU sums attention values in more, smaller jobs; with one or two threads it no longer copies every key and value first (reply 9.5 to 10.4 tok/s on 2 threads, 6.6 to 7.3 on 1, M3 Pro).
 - A state with f16 keys and values is counted at its true size, so `serve` reserves half as much for saved states.
 - CPU replies are faster: each thread takes neighbouring work first (ADR 47). The text does not change.
-- On machines with two kinds of core, CPU prompts use all physical cores and replies still use the performance cores. `--threads` sets both. GPU backends do not change (ADR 49).
+- On machines with two kinds of core, CPU prompts use all physical cores. Replies still use the performance cores on macOS and Linux, and all physical cores on Windows. `--threads` sets both. GPU backends do not change (ADR 49).
 - gpt-oss on macOS uses the thread team for CPU replies, as other models do: 25.5 to 27.0 tok/s (M3 Pro, mean of 6 pairs). The text does not change (ADR 48).
 - `serve` also keeps the model state from before the last message. A chat whose last message is replaced in the next request, such as a router's note, no longer reads the whole prompt again. `--states` is now 4 by default, which holds one more state in memory.
 - x86-64 CPUs with AVX-512 use 512-bit kernels for the matrix products and attention where they are faster, timed when the model loads. The text does not change. `THETASPOOL_SIMD=avx2` or `avx512` sets the width (ADR 46). With the other CPU changes, gpt-oss-20b on an AMD Zen 5 reads a prompt at 140 tok/s where it read 123.

@@ -14,6 +14,10 @@ All notable changes are recorded here. The format follows
 
 - Windows: ThetaSpool asks Windows not to slow it down to save power (ADR 51). The text does not change.
 
+### Fixed
+
+- `serve` sends a comment every 15 seconds while a streamed request waits or its prompt is read. Agents that give up on a silent server, such as Pi after 5 minutes, no longer drop long requests.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

@@ -12,8 +12,8 @@ use crate::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The GGUF's Jinja chat template.
 pub struct ChatTemplate {
@@ -1354,6 +1354,33 @@ fn stream_head(s: &mut TcpStream) -> io::Result<()> {
     )
 }
 
+/// How often a stream says that the server is still there. Clients give up on
+/// a silent one: Pi after 5 minutes, which a long prompt takes on a laptop.
+const PING: Duration = Duration::from_secs(15);
+
+/// Send one whole event, so that a ping cannot land inside it.
+fn emit(out: &Mutex<impl Write>, event: &str) -> io::Result<()> {
+    let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+    out.write_all(event.as_bytes())?;
+    out.flush()
+}
+
+/// Run `f`, and send a comment to `out` every `every` until it returns.
+/// Clients skip the comments of an event stream.
+fn with_pings<R>(out: &Mutex<impl Write + Send>, every: Duration, f: impl FnOnce() -> R) -> R {
+    let (running, done) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            while done.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout)
+                && emit(out, ": working\n\n").is_ok()
+            {}
+        });
+        // Dropped when `f` returns or panics, which ends the thread.
+        let _running = running;
+        f()
+    })
+}
+
 // ---------- Anthropic Messages API (`POST /v1/messages`) ----------
 // A translation layer over the OpenAI chat path: requests and replies are
 // converted at the HTTP edge, so generation is the same as for chat completions.
@@ -1651,9 +1678,8 @@ impl AnthropicStream {
     }
 }
 
-fn write_event(out: &mut impl Write, name: &str, data: &Value) -> io::Result<()> {
-    write!(out, "event: {name}\ndata: {data}\n\n")?;
-    out.flush()
+fn write_event(out: &Mutex<impl Write>, name: &str, data: &Value) -> io::Result<()> {
+    emit(out, &format!("event: {name}\ndata: {data}\n\n"))
 }
 
 /// An Anthropic error body. Status 400 is a bad request; other codes are API errors.
@@ -1715,27 +1741,21 @@ fn handle(engine: &Mutex<Engine>, stream: TcpStream) -> io::Result<()> {
                 Ok(v) => v,
                 Err(e) => return error(&mut s, 400, &format!("bad JSON: {e}")),
             };
-            let mut engine = engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let engine = || engine.lock().unwrap_or_else(PoisonError::into_inner);
             if body.get("stream").and_then(Value::as_bool) == Some(true) {
                 stream_head(&mut s)?;
-                let mut out = s.try_clone()?;
-                let mut send = |v: &Value| -> bool {
-                    write!(out, "data: {v}\n\n")
-                        .and_then(|_| out.flush())
-                        .is_ok()
-                };
-                match engine.chat(&body, Some(&mut send)) {
-                    Ok(_) => write!(s, "data: [DONE]\n\n"),
-                    Err(e) => write!(
-                        s,
-                        "data: {}\n\n",
-                        json!({"error": {"message": e.to_string()}})
-                    ),
+                let out = Mutex::new(s);
+                let mut send = |v: &Value| emit(&out, &format!("data: {v}\n\n")).is_ok();
+                // The wait for an earlier request counts too.
+                match with_pings(&out, PING, || engine().chat(&body, Some(&mut send))) {
+                    Ok(_) => emit(&out, "data: [DONE]\n\n"),
+                    Err(e) => {
+                        let v = json!({"error": {"message": e.to_string()}});
+                        emit(&out, &format!("data: {v}\n\n"))
+                    }
                 }
             } else {
-                match engine.chat(&body, None) {
+                match engine().chat(&body, None) {
                     Ok(v) => respond(&mut s, 200, &v),
                     Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                         error(&mut s, 400, &e.to_string())
@@ -1750,33 +1770,36 @@ fn handle(engine: &Mutex<Engine>, stream: TcpStream) -> io::Result<()> {
                 Err(e) => return anthropic_error(&mut s, 400, &format!("bad JSON: {e}")),
             };
             let oai = anthropic_to_openai(&body);
-            let mut engine = engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let engine = || engine.lock().unwrap_or_else(PoisonError::into_inner);
             if oai.get("stream").and_then(Value::as_bool) == Some(true) {
                 stream_head(&mut s)?;
+                let out = Mutex::new(s);
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
-                let mut st = AnthropicStream::new(format!("msg_{nanos:x}"), engine.name.clone());
-                let mut out = s.try_clone()?;
-                let (name, data) = st.start();
-                write_event(&mut out, name, &data)?;
-                let mut send = |v: &Value| -> bool {
-                    st.push(v)
-                        .into_iter()
-                        .all(|(name, data)| write_event(&mut out, name, &data).is_ok())
-                };
-                match engine.chat(&oai, Some(&mut send)) {
+                let reply = with_pings(&out, PING, || {
+                    let mut engine = engine();
+                    let mut st =
+                        AnthropicStream::new(format!("msg_{nanos:x}"), engine.name.clone());
+                    let (name, data) = st.start();
+                    write_event(&out, name, &data)?;
+                    let mut send = |v: &Value| -> bool {
+                        st.push(v)
+                            .into_iter()
+                            .all(|(name, data)| write_event(&out, name, &data).is_ok())
+                    };
+                    engine.chat(&oai, Some(&mut send))
+                });
+                match reply {
                     Ok(_) => Ok(()),
                     Err(e) => write_event(
-                        &mut s,
+                        &out,
                         "error",
                         &json!({"type": "error", "error": {"type": "api_error", "message": e.to_string()}}),
                     ),
                 }
             } else {
-                match engine.chat(&oai, None) {
+                match engine().chat(&oai, None) {
                     Ok(v) => respond(&mut s, 200, &openai_to_anthropic(&v)),
                     Err(e) => anthropic_engine_error(&mut s, &e),
                 }
@@ -1840,6 +1863,27 @@ mod tests {
         assert_eq!(snapshot_points(&ids, &[9], 7), [0; 0]);
         assert_eq!(snapshot_points(&ids[..2], &[9], 0), [0; 0]);
         assert_eq!(snapshot_points(&ids, &[], 0), [0; 0]);
+    }
+
+    #[test]
+    fn pings_go_between_events_while_the_work_runs() {
+        let out = Mutex::new(vec![]);
+        let wait = || std::thread::sleep(Duration::from_millis(60));
+        let got = with_pings(&out, Duration::from_millis(5), || {
+            wait();
+            emit(&out, "data: 1\n\n").unwrap();
+            wait();
+            7
+        });
+        assert_eq!(got, 7);
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let events: Vec<&str> = text.split_terminator("\n\n").collect();
+        let at = events.iter().position(|e| *e == "data: 1").unwrap();
+        assert!(at > 0 && at + 1 < events.len(), "{text}");
+        assert!(events.iter().all(|e| ["data: 1", ": working"].contains(e)));
+        // None once the work is done.
+        wait();
+        assert_eq!(out.lock().unwrap().len(), text.len());
     }
 
     #[test]

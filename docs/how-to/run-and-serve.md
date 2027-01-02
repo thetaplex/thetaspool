@@ -361,10 +361,10 @@ from then on, in every project:
    ```
 
 3. Stop the server: `thetaspool service stop`, or end `thetaspool serve`.
-4. Prime the model, with the thinking level that you use in Pi:
+4. Prime the model. `prime` runs Pi with your usual settings:
 
    ```bash
-   thetaspool prime qwen4 -- --thinking low
+   thetaspool prime qwen4
    ```
 
 5. Start the server and Pi as usual. Name a skill to use it: "use `tdd`".

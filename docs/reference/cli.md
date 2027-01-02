@@ -73,7 +73,7 @@ Read the config file's `skills` for a coding agent once, and keep the state in
 |---|---|---|
 | `--agent NAME` | `pi` | The agent. Only `pi` is supported |
 | `--port P` | 8080 | The port in the agent's settings for this server |
-| `-- OPTIONS` | none | Options for the agent, such as `--thinking low`. Use the same ones later |
+| `-- OPTIONS` | none | Options for the agent, such as `-e my-extension.ts`. Use the same ones later |
 
 It also takes the model options of `serve`. Pass `--cpu` and `--mtp` if you serve
 with them: a state fits only the same ones.
